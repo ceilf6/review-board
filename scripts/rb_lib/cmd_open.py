@@ -524,6 +524,7 @@ def cmd_open(args: argparse.Namespace) -> int:
             seats_roster: list[dict[str, Any]] = []
             for idx, sname in enumerate(seat_names, start=1):
                 scfg = rev_cfg["seats"][sname]
+                is_dsh = scfg.get("kind") == "dsh"
                 rec = build_seat_record(
                     seat_id=f"seat-{idx:02d}",
                     seat_key=sname,
@@ -533,8 +534,11 @@ def cmd_open(args: argparse.Namespace) -> int:
                     author_vendor=author_vendor,
                     egress=str(scfg.get("egress") or "run_with_proxy"),
                     delivered=snapshot["delivered_default"],
+                    extra={"model_verified": False} if is_dsh else None,
                 )
-                if kind == "plan" and rec["independence"] == "peer" and author_vendor != "unknown":
+                if is_dsh:
+                    rec["independence"] = "peer"
+                if kind == "plan" and rec["independence"] == "peer" and author_vendor != "unknown" and not is_dsh:
                     print(f"警告: 席位 `{sname}` ({rec['model'] or 'unpinned'}) 与作者同源或未钉模型，记为 peer。", file=sys.stderr)
                 seats_roster.append(rec)
 

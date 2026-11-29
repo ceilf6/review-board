@@ -13,7 +13,7 @@ import subprocess
 import time
 from typing import Any
 
-from .locks import atomic_write_text, utc_now_iso
+from .locks import atomic_write_json, atomic_write_text, utc_now_iso
 from .parser import (
     FAILURE_SEAT_STATUSES,
     RETRYABLE_FAILURE_STATUSES,
@@ -233,6 +233,102 @@ def build_sanitized_seat_env(
     return src
 
 
+def _extract_dsh_agent_default_model(dump_text: str) -> str | None:
+    """Extract `config.model` under `- id: agent-default-model` from `dsh --dump-config` YAML output."""
+    in_entry = False
+    entry_indent = 0
+    for line in dump_text.splitlines():
+        m_id = re.match(r"^(\s*)-\s+id:\s*(['\"]?)([A-Za-z0-9._-]+)\2\s*$", line)
+        if m_id:
+            if m_id.group(3) == "agent-default-model":
+                in_entry = True
+                entry_indent = len(m_id.group(1))
+            elif in_entry and len(m_id.group(1)) <= entry_indent:
+                in_entry = False
+            continue
+        if in_entry:
+            m_other = re.match(r"^(\s*)-\s+", line)
+            if m_other and len(m_other.group(1)) <= entry_indent:
+                in_entry = False
+                continue
+            m_mod = re.match(r"^\s+model:\s*(['\"]?)([A-Za-z0-9._:/-]+)\1\s*$", line)
+            if m_mod:
+                return m_mod.group(2)
+    return None
+
+
+def prepare_and_verify_dsh_model(
+    *,
+    exe: str,
+    model: str,
+    provider: str,
+    stage_dir: Path,
+    seat_id: str,
+    child_env: dict[str, str],
+) -> tuple[Path | None, bool]:
+    """Write a Cordis `--patch` overlay pinning `agent-default-model` and verify via `dsh --dump-config`."""
+    if not model:
+        return None, False
+    if not re.fullmatch(r"[A-Za-z0-9._:/-]+", model) or not re.fullmatch(r"[A-Za-z0-9._:/-]+", provider):
+        raise ValueError(f"非法 dsh 模型或 provider 标识符: model={model!r}, provider={provider!r}")
+    patch_file = stage_dir / f"{seat_id}.dsh-model-patch.yml"
+    patch_yaml = (
+        "- id: agent-default-model\n"
+        '  name: "@deepseek-ai/dsh-agent-default-model"\n'
+        "  config:\n"
+        f"    provider: {provider}\n"
+        f"    model: {model}\n"
+    )
+    atomic_write_text(patch_file, patch_yaml, mode=0o600)
+    try:
+        probe = subprocess.run(
+            [exe, "--profile", "headless", "--patch", str(patch_file), "--dump-config"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=child_env,
+            timeout=8.0,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return patch_file, False
+    if probe.returncode != 0:
+        return patch_file, False
+    effective_model = _extract_dsh_agent_default_model(probe.stdout.decode("utf-8", "replace"))
+    return patch_file, (effective_model == model)
+
+
+def load_persisted_launch_spec(stage_dir: Path, seat_meta: dict[str, Any]) -> dict[str, Any]:
+    """Load the immutable per-attempt launch specification (`egress`, `format`, `model`, `independence`) for crash adoption."""
+    sid = str(seat_meta.get("seat_id") or "")
+    launch_file = stage_dir / f"{sid}.launch.json"
+    spec: dict[str, Any] | None = None
+    if launch_file.is_file():
+        try:
+            loaded = json.loads(launch_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                spec = loaded
+        except (OSError, ValueError):
+            spec = None
+    if spec is None and isinstance(seat_meta.get("launch_spec"), dict):
+        spec = dict(seat_meta["launch_spec"])
+    if spec is None:
+        spec = {
+            "kind": "command",
+            "egress": str(seat_meta.get("egress") or "run_with_proxy"),
+            "format": "agy-json" if (stage_dir / f"{sid}.raw.json.part").exists() or (stage_dir / f"{sid}.raw.json").exists() else "markdown",
+            "model": seat_meta.get("model"),
+            "vendor": seat_meta.get("vendor"),
+            "independence": seat_meta.get("independence"),
+            "model_verified": seat_meta.get("model_verified"),
+        }
+    for key in ("model", "vendor", "independence", "egress", "model_verified"):
+        if key in spec:
+            seat_meta[key] = spec[key]
+    seat_meta["launch_spec"] = dict(spec)
+    return spec
+
+
 def build_true_cli_command(
     *,
     seat_cfg: dict[str, Any],
@@ -241,6 +337,7 @@ def build_true_cli_command(
     snapshot_wt: Path,
     codex_out_part: Path,
     seat_id: str,
+    dsh_patch_file: Path | None = None,
 ) -> tuple[list[str], bool]:
     kind = seat_cfg.get("kind", "command")
     model = str(seat_cfg.get("model") or "").strip()
@@ -305,7 +402,11 @@ def build_true_cli_command(
         exe = resolve_cli_binary(seat_cfg.get("cli", "dsh"))
         if not exe:
             raise FileNotFoundError("未找到 dsh 可执行文件")
-        return [exe, "--profile", "headless", "--approval-policy", "never", "-"], True
+        argv = [exe, "--profile", "headless"]
+        if dsh_patch_file is not None:
+            argv.extend(["--patch", str(dsh_patch_file)])
+        argv.extend(["--approval-policy", "never", "-"])
+        return argv, True
 
     if kind == "claude":
         exe = resolve_cli_binary(seat_cfg.get("cli", "claude"))
@@ -447,6 +548,39 @@ def spawn_seat(
     (round_dir / "reviews").mkdir(parents=True, exist_ok=True)
     (round_dir / "logs").mkdir(parents=True, exist_ok=True)
 
+    child_env = build_sanitized_seat_env(seat_cfg)
+    kind = str(seat_cfg.get("kind") or "command")
+    dsh_patch_file: Path | None = None
+    if kind == "dsh":
+        dsh_exe = resolve_cli_binary(seat_cfg.get("cli", "dsh"))
+        if not dsh_exe:
+            raise FileNotFoundError("未找到 dsh 可执行文件")
+        dsh_patch_file, dsh_verified = prepare_and_verify_dsh_model(
+            exe=dsh_exe,
+            model=str(seat_cfg.get("model") or "").strip(),
+            provider=str(seat_cfg.get("dsh_provider") or "deepseek-official").strip(),
+            stage_dir=stage_dir,
+            seat_id=seat_id,
+            child_env=child_env,
+        )
+        seat_meta["model_verified"] = dsh_verified
+        if not dsh_verified:
+            seat_meta["independence"] = "peer"
+    else:
+        seat_meta["model_verified"] = bool(str(seat_cfg.get("model") or "").strip())
+
+    launch_spec = {
+        "kind": kind,
+        "egress": egress_policy,
+        "format": seat_output_format(seat_cfg),
+        "model": seat_meta.get("model"),
+        "vendor": seat_meta.get("vendor"),
+        "independence": seat_meta.get("independence"),
+        "model_verified": seat_meta.get("model_verified"),
+    }
+    seat_meta["launch_spec"] = dict(launch_spec)
+    atomic_write_json(stage_dir / f"{seat_id}.launch.json", launch_spec, mode=0o600)
+
     true_argv, uses_stdin = build_true_cli_command(
         seat_cfg=seat_cfg,
         skill_root=skill_root,
@@ -454,8 +588,8 @@ def spawn_seat(
         snapshot_wt=snapshot_wt,
         codex_out_part=handle.codex_out_part,
         seat_id=seat_id,
+        dsh_patch_file=dsh_patch_file,
     )
-    child_env = build_sanitized_seat_env(seat_cfg)
 
     if egress_policy == "run_with_proxy":
         rwp_script = resolve_rwp_script(seat_cfg, global_rwp_script)
@@ -565,6 +699,11 @@ def _fail_seat(
     seat["status"] = status
     seat["parse_state"] = "incomplete"
     seat["failure_reason"] = reason
+    if running.staged_review.exists():
+        try:
+            running.staged_review.unlink()
+        except OSError:
+            pass
     _cleanup_parts(running)
     return seat
 
@@ -601,6 +740,8 @@ def finalize_finished_seat(
         seat["egress_verified"] = None
 
     if rc != 0:
+        if running.proc is None and not running.exit_rc_file.is_file():
+            return _fail_seat(seat, running, "failed", f"missing_exit_receipt (rc={rc}): {seat['stderr_tail']}")
         return _fail_seat(seat, running, "failed", f"exit_code={rc}: {seat['stderr_tail']}")
 
     fmt = seat_output_format(running.seat_cfg)
@@ -668,22 +809,17 @@ def _cleanup_parts(running: RunningSeat) -> None:
 
 
 def poll_running_seat(running: RunningSeat) -> int | None:
-    """Return exit code if seat has terminated, or None if still running (verifies seat liveness via kernel flock)."""
+    """Return exit code if seat has terminated, or None if still running (requires persisted `exit.rc` on orphan adoption)."""
     if running.proc is not None:
         return running.proc.poll()
     if is_seat_stage_locked(running.stage_dir):
         return None
     if running.exit_rc_file.is_file():
         try:
-            return int(running.exit_rc_file.read_text(encoding="utf-8").strip())
+            lines = [ln.strip() for ln in running.exit_rc_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            return int(lines[-1], 10) if lines else 1
         except ValueError:
             return 1
-    invalid_md = running.stage_dir / f"{running.seat_id}.invalid.md"
-    if any(
-        p.is_file() and p.stat().st_size > 0
-        for p in (running.staged_review, running.staged_raw_json, invalid_md, running.fd3_part, running.codex_out_part)
-    ):
-        return 0
     return -9
 
 

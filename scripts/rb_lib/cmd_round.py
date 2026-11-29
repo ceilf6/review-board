@@ -36,6 +36,7 @@ from .runners import (
     derive_vendor,
     finalize_finished_seat,
     kill_running_seat,
+    load_persisted_launch_spec,
     load_reviewers_config,
     poll_running_seat,
     publish_persisted_staged_seats,
@@ -242,10 +243,11 @@ def _run_dispatch_locked(
                             srec["finished_at"] = utc_now_iso()
                             recovered_failures.append(srec)
                         continue
-                    if scfg and sdir_valid is not None:
+                    if sdir_valid is not None:
+                        adopted_cfg = load_persisted_launch_spec(sdir_valid, srec)
                         adopted = build_running_seat_handle(
                             seat_meta=srec,
-                            seat_cfg=scfg,
+                            seat_cfg=adopted_cfg,
                             state_root=state_root,
                             board_id=board_id,
                             round_num=round_num,
@@ -259,17 +261,22 @@ def _run_dispatch_locked(
                             active_procs[srec["seat_id"]] = adopted
                             continue
                         invalid_md = adopted.stage_dir / f"{srec['seat_id']}.invalid.md"
-                        has_staged_artifact = adopted.exit_rc_file.is_file() or any(
-                            p.is_file() and p.stat().st_size > 0
+                        launch_json = adopted.stage_dir / f"{srec['seat_id']}.launch.json"
+                        has_attempt_trace = any(
+                            p.exists()
                             for p in (
+                                adopted.exit_rc_file,
+                                adopted.alive_lock_file,
+                                launch_json,
                                 adopted.staged_review,
                                 adopted.staged_raw_json,
                                 invalid_md,
                                 adopted.fd3_part,
                                 adopted.codex_out_part,
+                                adopted.staged_stderr,
                             )
                         )
-                        if has_staged_artifact:
+                        if has_attempt_trace:
                             finalized = finalize_finished_seat(
                                 adopted,
                                 rc=rc,

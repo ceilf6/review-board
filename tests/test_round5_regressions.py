@@ -247,7 +247,8 @@ class Round5RegressionTests(unittest.TestCase):
         )
         fake_dsh = write_fake_reviewer_script(
             self.base / "fake_dsh_slow.py",
-            f"open({str(dsh_calls)!r}, 'a').write('1\\n')\n"
+            "if '--dump-config' in sys.argv:\n    sys.exit(1)\n"
+            + f"open({str(dsh_calls)!r}, 'a').write('1\\n')\n"
             "snap = re.search(r'snapshot_id:\\s*(\\S+)', sys.stdin.read()).group(1)\n"
             "time.sleep(1.1)\n"
             "print(f'## 结论: 通过\\n## 快照: {snap}')",

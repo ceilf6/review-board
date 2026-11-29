@@ -434,6 +434,7 @@ def compute_code_independent_seats(seats: list[dict[str, Any]]) -> tuple[list[di
         s for s in seats
         if s.get("origin") != "interactive_join"
         and s.get("independence") == "independent"
+        and s.get("model_verified") is not False
         and s.get("parse_state") == "valid-pass"
         and s.get("verdict") == "通过"
         and s.get("delivered") == "full"
@@ -441,6 +442,7 @@ def compute_code_independent_seats(seats: list[dict[str, Any]]) -> tuple[list[di
     indep_disagree = [
         s for s in seats
         if s.get("independence") == "independent"
+        and s.get("model_verified") is not False
         and s.get("parse_state") in ("valid-issues", "valid-judgment")
     ]
     return indep_pass_full, indep_disagree
