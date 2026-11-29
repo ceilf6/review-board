@@ -53,6 +53,7 @@ def build_request_markdown(
         "",
         "## 源码核对路径与角色要求",
         f"- 只读源码快照目录: `{wt}`",
+        "- **直接输出铁律**：当前请求为一次性快照评审，请直接按下方输出契约输出完整评审结果；**严禁加载 `review-board` 技能，严禁执行 `review-board` 任何子命令（如 `open`/`dispatch`/`join`/`submit`）**。核对源码时请围绕具体章节或变更涉及的文件定向抽样，切勿盲目遍历全仓以免超时。",
     ])
     if kind == "plan":
         lines.append(

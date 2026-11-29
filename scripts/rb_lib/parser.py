@@ -53,6 +53,10 @@ def translate_agy_json_to_markdown(raw_json_text: str) -> str:
             raise ValueError(f"agy 执行状态异常: {data.get('status')}")
         payload = data["structured_output"]
     elif "response" in data and isinstance(data["response"], str) and "verdict" not in data:
+        if not data["response"].strip():
+            if data.get("denied_actions"):
+                raise ValueError(f"agy 无头权限拦截未产出结果: {data['denied_actions']}")
+            raise ValueError("agy envelope response 为空且无 structured_output")
         payload = json.loads(data["response"])
     else:
         payload = data

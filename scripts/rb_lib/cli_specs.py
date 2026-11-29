@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import shutil
@@ -140,9 +141,30 @@ def build_true_cli_command(
             raise ValueError("agy 席位必须显式配置 model (--model)")
         schema_path = skill_root / "assets/agy-review.schema.json"
         effort = str(seat_cfg.get("effort") or "high")
+        resolved_wt = str(snapshot_wt.resolve())
+        resolved_inp = str(round_input_dir.resolve())
+        agy_settings = json.dumps(
+            {
+                "trustedWorkspaces": [resolved_wt, resolved_inp],
+                "permissions": {
+                    "allow": [
+                        f"read_file({resolved_wt})",
+                        f"read_file({resolved_inp})",
+                        f"list_dir({resolved_wt})",
+                        f"list_dir({resolved_inp})",
+                        f"find_by_name({resolved_wt})",
+                        f"find_by_name({resolved_inp})",
+                        f"grep_search({resolved_wt})",
+                        f"grep_search({resolved_inp})",
+                    ],
+                },
+            },
+            ensure_ascii=False,
+        )
         short_prompt = (
-            f"请读取 {request_md} 中的完整评审请求与快照，按需在只读源码快照 {snapshot_wt} 中抽样核对真实源码，"
-            "并严格按 JSON Schema 输出评审结果（snapshot 字段必须原样回填请求中的 snapshot_id；"
+            f"请读取 {request_md} 中的完整评审请求与快照，按需在只读源码快照 {snapshot_wt} 中定向抽样核对真实源码；"
+            "不要创建任何 artifact 或计划文档，不要加载 review-board 技能或执行任何命令，"
+            "直接严格按 JSON Schema 输出评审结果（snapshot 字段必须原样回填请求中的 snapshot_id；"
             "若 verdict 为 '通过' 且无发现，findings 置为空数组且省略 summary 或置空字符串）。"
         )
         argv = [
@@ -161,6 +183,8 @@ def build_true_cli_command(
             str(round_input_dir),
             "--add-dir",
             str(snapshot_wt),
+            "--settings",
+            agy_settings,
             f"-p={short_prompt}",
         ]
         return argv, False
@@ -189,6 +213,8 @@ def build_true_cli_command(
             "--permission-prompts",
             "none",
             "--tools",
+            "Read,Grep,Glob",
+            "--allowedTools",
             "Read,Grep,Glob",
             "--add-dir",
             str(round_input_dir),
