@@ -13,6 +13,8 @@ SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+from rb_lib.cli_specs import build_true_cli_command  # noqa: E402
+from rb_lib.parser import translate_agy_json_to_markdown  # noqa: E402
 from rb_lib.runners import build_launch_spec, build_seat_record  # noqa: E402
 
 try:
@@ -135,6 +137,72 @@ class Round12RegressionTests(unittest.TestCase):
         self.assertFalse(spec["model_verified"])
         self.assertEqual(spec["independence"], "peer")
         self.assertEqual(dsh_rec["launch_spec"], spec)
+
+    def test_02_agy_scoped_readonly_permissions_and_denied_actions_diagnostic(self) -> None:
+        """`agy` headless command injects directory-scoped read-only `--settings`, `claude` includes `--allowedTools`, `denied_actions` surfaces clear error, and `request.md` forbids recursive skill loading."""
+        fake_exe = write_fake_reviewer_script(self.base / "fake_cli.py", "print('{}')")
+        wt = (self.base / "wt").resolve()
+        inp = (self.base / "inp").resolve()
+        wt.mkdir()
+        inp.mkdir()
+        skill_root = SCRIPTS_DIR.parent
+
+        agy_argv, uses_stdin = build_true_cli_command(
+            seat_cfg={"kind": "agy", "cli": str(fake_exe), "model": "gemini-4-carbon-high"},
+            skill_root=skill_root,
+            round_input_dir=inp,
+            snapshot_wt=wt,
+            codex_out_part=self.base / "codex.part",
+            seat_id="seat-02",
+        )
+        self.assertFalse(uses_stdin)
+        self.assertNotIn("--dangerously-skip-permissions", agy_argv)
+        self.assertIn("--settings", agy_argv)
+        settings_obj = json.loads(agy_argv[agy_argv.index("--settings") + 1])
+        self.assertEqual(settings_obj["trustedWorkspaces"], [str(wt), str(inp)])
+        allow_rules = settings_obj["permissions"]["allow"]
+        self.assertEqual(
+            set(allow_rules),
+            {
+                f"read_file({wt})",
+                f"read_file({inp})",
+                f"list_dir({wt})",
+                f"list_dir({inp})",
+                f"find_by_name({wt})",
+                f"find_by_name({inp})",
+                f"grep_search({wt})",
+                f"grep_search({inp})",
+            },
+        )
+
+        claude_argv, claude_stdin = build_true_cli_command(
+            seat_cfg={"kind": "claude", "cli": str(fake_exe), "model": "claude-opus-5-5-high"},
+            skill_root=skill_root,
+            round_input_dir=inp,
+            snapshot_wt=wt,
+            codex_out_part=self.base / "codex2.part",
+            seat_id="seat-03",
+        )
+        self.assertTrue(claude_stdin)
+        self.assertIn("--allowedTools", claude_argv)
+        self.assertEqual(claude_argv[claude_argv.index("--allowedTools") + 1], "Read,Grep,Glob")
+
+        denied_raw = json.dumps({
+            "conversation_id": "conv-denied",
+            "status": "SUCCESS",
+            "response": "",
+            "denied_actions": [{"action": "read_file", "display_name": "ReadFile"}],
+        })
+        with self.assertRaisesRegex(ValueError, "agy 无头权限拦截"):
+            translate_agy_json_to_markdown(denied_raw)
+
+        op = json.loads(run_board(
+            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "no-recurse-check"],
+            state_home=self.state_home,
+            cwd=self.repo,
+        ).stdout)
+        req_text = Path(op["request_md"]).read_text(encoding="utf-8")
+        self.assertIn("严禁加载 `review-board` 技能", req_text)
 
 
 if __name__ == "__main__":
