@@ -440,11 +440,10 @@ def validate_verdicts_and_convergence(
         dup_m = DUPLICATE_VERDICT_RE.match(dec)
 
         if dup_m:
-            ref_id = dup_m.group(1)
-            if ref_id.upper().startswith("D") and ref_id.upper() not in deferred_ids:
+            ref_id = dup_m.group(1).strip().upper()
+            if not re.fullmatch(r"D\d+", ref_id) or ref_id not in deferred_ids:
                 unresolved_ids.append(eid)
-                errors.append(f"{eid}: 裁决引用了不存在的冻结编号 `{ref_id}`")
-            # Duplicate of prior frozen/rejected item without new evidence does NOT block clean (§5, §6.5)
+                errors.append(f"{eid}: `重复` 裁决仅允许引用已存在于 deferred.md 的冻结编号 `D<n>`，当前为 `{dup_m.group(1)}`")
             continue
 
         if entry_kind == "judgment":

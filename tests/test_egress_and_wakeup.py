@@ -321,39 +321,57 @@ open(out_file, 'w', encoding='utf-8').write(f'## 结论: 通过\\n## 快照: {{s
             encoding="utf-8",
         )
 
+        probe_seat1 = self.base / "seat1_probe.json"
         probe_out = self.base / "agy_view_probe.json"
         codex_first = write_fake_reviewer_script(
             self.base / "codex_first.py",
-            "snap = re.search(r'snapshot_id:\\s*(\\S+)', sys.stdin.read()).group(1)\nprint(f'## 结论: 通过\\n## 快照: {snap}')",
+            f"""
+req = sys.stdin.read()
+snap = re.search(r'snapshot_id:\\s*(\\S+)', req).group(1)
+wt_cwd = os.getcwd()
+open({str(probe_seat1)!r}, 'w', encoding='utf-8').write(json.dumps({{
+    'cwd': wt_cwd,
+    'can_read_src': os.path.isfile(os.path.join(wt_cwd, 'src', 'app.py')),
+    'has_wt_env': os.path.exists(os.path.join(wt_cwd, '.env')),
+    'same_uid_main_env_readable': os.path.isfile({str(self.repo / '.env')!r}),
+}}, ensure_ascii=False))
+print(f'## 结论: 通过\\n## 快照: {{snap}}')
+""",
         )
         agy_inspector = write_fake_reviewer_script(
             self.base / "agy_inspector.py",
             f"""
-time.sleep(0.25)  # Seat 1 has already finished!
+time.sleep(0.25)  # Seat 1 (and any interactive join) has already finished!
 add_dirs = []
 for i, tok in enumerate(sys.argv):
     if tok == '--add-dir' and i + 1 < len(sys.argv):
         add_dirs.append(sys.argv[i + 1])
 input_dir, snap_wt = add_dirs[0], add_dirs[1]
 round_dir = os.path.dirname(input_dir)
-known_seat01_abs = os.path.join(round_dir, 'reviews', 'seat-01.md')
-known_stderr_abs = os.path.join(round_dir, 'logs', 'seat-01.stderr.log')
+req_txt = open(os.path.join(input_dir, 'request.md'), encoding='utf-8').read()
+bid = re.search(r'board_id:\\s*(\\S+)', req_txt).group(1)
+rnum = int(re.search(r'round:\\s*(\\d+)', req_txt).group(1))
+snap = re.search(r'snapshot_id:\\s*(\\S+)', req_txt).group(1)
 
-can_read_seat01 = os.path.exists(known_seat01_abs)
-can_read_stderr = os.path.exists(known_stderr_abs)
-can_read_src = os.path.isfile(os.path.join(snap_wt, 'src', 'app.py'))
-has_wt_env = os.path.exists(os.path.join(snap_wt, '.env'))
+known_seat01_abs = os.path.join(round_dir, 'reviews', 'seat-01.md')
+known_seat03_abs = os.path.join(round_dir, 'reviews', 'seat-03.md')
+known_stderr_abs = os.path.join(round_dir, 'logs', 'seat-01.stderr.log')
+state_home = os.environ['REVIEW_BOARD_HOME']
+egress_seat01_abs = os.path.join(state_home, 'egress', bid, f'round-{{rnum:02d}}', 'seat-01.log')
+inflight_parent_abs = os.path.join(state_home, 'inflight', bid, f'round-{{rnum:02d}}')
 
 open({str(probe_out)!r}, 'w', encoding='utf-8').write(json.dumps({{
     'cwd': os.getcwd(),
     'add_dirs': add_dirs,
-    'can_read_src': can_read_src,
-    'can_read_seat01_by_abs_path': can_read_seat01,
-    'can_read_stderr_by_abs_path': can_read_stderr,
-    'has_wt_env': has_wt_env,
+    'can_read_src': os.path.isfile(os.path.join(snap_wt, 'src', 'app.py')),
+    'can_read_seat01_by_abs_path': os.path.exists(known_seat01_abs),
+    'can_read_seat03_by_abs_path': os.path.exists(known_seat03_abs),
+    'can_read_stderr_by_abs_path': os.path.exists(known_stderr_abs),
+    'has_wt_env': os.path.exists(os.path.join(snap_wt, '.env')),
+    'same_uid_main_env_readable': os.path.isfile({str(self.repo / '.env')!r}),
+    'same_uid_egress_readable': os.path.isfile(egress_seat01_abs),
+    'same_uid_inflight_listable': os.path.isdir(inflight_parent_abs) and len(os.listdir(inflight_parent_abs)) > 0,
 }}, ensure_ascii=False))
-req_file = os.path.join(input_dir, 'request.md')
-snap = re.search(r'snapshot_id:\\s*(\\S+)', open(req_file, encoding='utf-8').read()).group(1)
 print(json.dumps({{'status': 'SUCCESS', 'structured_output': {{'verdict': '通过', 'snapshot': snap, 'findings': []}}}}, ensure_ascii=False))
 """,
         )
@@ -373,25 +391,40 @@ print(json.dumps({{'status': 'SUCCESS', 'structured_output': {{'verdict': '通�
             ["open", "--code", "--base", "main", "--head", "HEAD", "--id", "iso-code"],
         ):
             o = json.loads(run_board(
-                [*mode_args, "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg)],
+                [*mode_args, "--expect", "1", "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg)],
                 state_home=self.state_home,
                 cwd=dev_wt,
             ).stdout)
             bdir = Path(o["board_dir"])
             self.assertTrue(str(bdir).startswith(str(self.repo)))
 
+            # Interactive Seat 3 joins and submits BEFORE dispatch runs (R8: must ALSO stay staged out of reviews/ until seal!)
+            j3 = json.loads(run_board(["join", o["board_id"], "--as", "early-b", "--model", "deepseek-flash"], state_home=self.state_home, cwd=dev_wt).stdout)
+            b3_md = f"## 结论: 通过\n## 快照: {o['snapshot_id']}\n"
+            self.assertEqual(run_board(["submit", "--ticket", j3["ticket"]], state_home=self.state_home, input_text=b3_md).returncode, 0)
+            self.assertFalse((bdir / "round-01/reviews/seat-03.md").exists())
+
             run_board(["dispatch", o["board_id"], "--poll-interval", "0.05"], state_home=self.state_home, cwd=dev_wt)
+            p1 = json.loads(probe_seat1.read_text(encoding="utf-8"))
             probe = json.loads(probe_out.read_text(encoding="utf-8"))
 
-            # ① Can read target source inside <snapshot_wt>
+            # Both Seat 1 and Seat 2 read target source inside <snapshot_wt> cleanly and never see .env inside <snapshot_wt>
+            self.assertTrue(p1["can_read_src"])
+            self.assertFalse(p1["has_wt_env"])
             self.assertTrue(probe["can_read_src"])
-            # ② Cannot read seat-01.md or logs by known absolute path while round is still in-flight!
-            self.assertFalse(probe["can_read_seat01_by_abs_path"])
-            self.assertFalse(probe["can_read_stderr_by_abs_path"])
             self.assertFalse(probe["has_wt_env"])
-            # And AFTER seal, both seat-01.md and seat-02.md ARE published into round-01/reviews/!
+            # Neither headless seat-01 nor interactive seat-03 exists at round-01/reviews/ before seal!
+            self.assertFalse(probe["can_read_seat01_by_abs_path"])
+            self.assertFalse(probe["can_read_seat03_by_abs_path"])
+            self.assertFalse(probe["can_read_stderr_by_abs_path"])
+            # Empirically verify same-UID OS boundary documented in DESIGN.md §3
+            self.assertTrue(probe["same_uid_main_env_readable"])
+            self.assertTrue(probe["same_uid_egress_readable"])
+            self.assertTrue(probe["same_uid_inflight_listable"])
+            # After seal, all 3 seats are published into round-01/reviews/!
             self.assertTrue((bdir / "round-01/reviews/seat-01.md").is_file())
             self.assertTrue((bdir / "round-01/reviews/seat-02.md").is_file())
+            self.assertTrue((bdir / "round-01/reviews/seat-03.md").is_file())
 
         # Verify automatic fallback to `dsh` when primary seat hits 429 rate limit
         rate_limited = write_fake_reviewer_script(

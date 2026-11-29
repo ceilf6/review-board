@@ -21,7 +21,7 @@ STRONG_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("github_token", re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{20,}\b")),
     ("slack_token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
     ("sk_api_key", re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b")),
-    ("deploy_host", re.compile(r"\bDEPLOY_HOST\s*[:=]\s*['\"]?(?!<|\$\{)[A-Za-z0-9]")),
+    ("deploy_host", re.compile(r"""\bDEPLOY_HOST\s*[:=]\s*(?!<|\$\{)(?:'[^']*'|"[^"]*"|[^\s#;]+)""")),
     ("pem_path", re.compile(r"(?<![A-Za-z0-9_])(?:~|/Users/|/home/|/etc/|/var/|/root/|/opt/)[\w./-]*\.pem\b")),
     (
         "sensitive_assignment",
@@ -93,10 +93,14 @@ def _is_exempt_email(full_email: str, domain: str) -> bool:
 
 def redact_snippet(text: str, start: int, end: int) -> str:
     matched = text[start:end]
-    if len(matched) <= 8:
-        masked = matched[:2] + "***"
+    sep_match = re.search(r"[:=]", matched)
+    if sep_match:
+        key_prefix = matched[: sep_match.end()]
+        masked = f"{key_prefix}<REDACTED>"
+    elif len(matched) <= 12:
+        masked = "<REDACTED>"
     else:
-        masked = matched[:4] + "..." + matched[-2:]
+        masked = matched[:3] + "...<REDACTED>"
     left = max(0, start - 16)
     right = min(len(text), end + 16)
     return (text[left:start] + f"[{masked}]" + text[end:right]).strip()

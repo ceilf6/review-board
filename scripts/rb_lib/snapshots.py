@@ -247,7 +247,11 @@ def cleanup_snapshot_worktree(
     }
 
 
-def _populate_worktree_uncommitted(live_top: Path, wt_dir: Path) -> tuple[bytes, list[str], list[str]]:
+def _populate_worktree_uncommitted(
+    live_top: Path,
+    wt_dir: Path,
+    exclude_rel_prefixes: tuple[str, ...] = (),
+) -> tuple[bytes, list[str], list[str]]:
     """Apply `git diff --binary HEAD` and copy regular untracked files; never dereference symlinks (R2)."""
     diff_res = _run_git(live_top, ["diff", "--binary", "HEAD"])
     if diff_res.returncode != 0:
@@ -268,6 +272,8 @@ def _populate_worktree_uncommitted(live_top: Path, wt_dir: Path) -> tuple[bytes,
     skipped_symlinks: list[str] = []
 
     for rel in raw_rels:
+        if any(rel == pfx or rel.startswith(pfx.rstrip("/") + "/") for pfx in exclude_rel_prefixes if pfx):
+            continue
         src = live_top / rel
         if src.is_symlink():
             skipped_symlinks.append(rel)
@@ -293,9 +299,25 @@ def get_current_head_sha(repo_dir: Path) -> str:
     return res.stdout.decode("utf-8").strip()
 
 
-def is_working_tree_dirty(repo_dir: Path) -> bool:
-    res = _run_git(repo_dir, ["status", "--porcelain"])
-    return bool(res.stdout.strip())
+def is_working_tree_dirty(repo_dir: Path, exclude_rel_prefixes: tuple[str, ...] = ()) -> bool:
+    res = _run_git(repo_dir, ["status", "--porcelain", "-z", "-uall"])
+    if not res.stdout:
+        return False
+    entries = [e.decode("utf-8", "replace") for e in res.stdout.split(b"\x00") if e]
+    idx = 0
+    while idx < len(entries):
+        entry = entries[idx]
+        idx += 1
+        if len(entry) < 4:
+            continue
+        status_xy = entry[:2]
+        rel_path = entry[3:].rstrip("/")
+        if status_xy[0] in ("R", "C") and idx < len(entries):
+            idx += 1
+        if any(rel_path == pfx.rstrip("/") or rel_path.startswith(pfx.rstrip("/") + "/") for pfx in exclude_rel_prefixes if pfx):
+            continue
+        return True
+    return False
 
 
 def create_round_snapshot(
@@ -313,6 +335,7 @@ def create_round_snapshot(
     head_ref: str = "HEAD",
     allow_dirty: bool = False,
     max_inline_bytes: int = 250_000,
+    exclude_rel_prefixes: tuple[str, ...] = ("sessions/reviews",),
 ) -> dict[str, Any]:
     """Create immutable snapshot + detached read-only worktree for round-NN (§2.1, §2.2, §8.1)."""
     wt_dir = canonical_snapshot_worktree(state_root, board_id, round_num)
@@ -358,7 +381,7 @@ def create_round_snapshot(
 
         try:
             if snapshot_type == "worktree":
-                _populate_worktree_uncommitted(live_top, wt_dir)
+                _populate_worktree_uncommitted(live_top, wt_dir, exclude_rel_prefixes)
             chmod_readonly_recursive(wt_dir)
         except Exception:
             cleanup_snapshot_worktree(main_root, wt_dir, wt_dir, trusted_worktrees_root=wt_base)
@@ -395,7 +418,7 @@ def create_round_snapshot(
 
     # code mode
     if snapshot_type == "commits":
-        if is_working_tree_dirty(live_top) and not allow_dirty:
+        if is_working_tree_dirty(live_top, exclude_rel_prefixes) and not allow_dirty:
             raise DirtyWorktreeError(
                 "检测到工作区存在未提交改动，但当前选择了 `--snapshot commits`（仅评审已提交的 base...head）。\n"
                 "请先 git commit，或改用 `--snapshot worktree` 评审本地未提交改动，或显式传 `--allow-dirty` 确认只评已提交部分。"
@@ -453,7 +476,7 @@ def create_round_snapshot(
             raise SnapshotError(f"创建只读源码 worktree 失败: {add_res.stderr.decode('utf-8', 'replace').strip()}")
 
         try:
-            patch_bytes, copied_rels, skipped_symlinks = _populate_worktree_uncommitted(live_top, wt_dir)
+            patch_bytes, copied_rels, skipped_symlinks = _populate_worktree_uncommitted(live_top, wt_dir, exclude_rel_prefixes)
             diff_txt = r_wt_diff.stdout.decode("utf-8", "replace")
             changed_files = [ln.strip() for ln in r_wt_names.stdout.decode("utf-8", "replace").splitlines() if ln.strip()]
             hasher = hashlib.sha256(patch_bytes)

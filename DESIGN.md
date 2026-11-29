@@ -110,7 +110,7 @@ A 建讨论区 → 拍快照 → 后台派发 codex（GPT）、agy（Gemini）�
 
 **评审器只能看见 `input/`。** v3 之前把 `--add-dir <round_dir>` 整个给 agy，于是两个问题：一是校验横幅里的真实出口 IP 落在 `logs/` 里被评审器读到（它还在 `open` 的隐私扫描之后才生成，扫不到）；二是**先完成的席位的评审正文躺在 `reviews/` 里，后完成的席位能读到，独立评审就不独立了**。所以 `request.md` 连同快照引用单独放 `input/`，评审器拿到的 `--add-dir` 只有这一个目录（code 模式再加只读 worktree）；`reviews/`、`logs/`、`verdict.md` 全在它视野之外。完整出口日志更进一步，放到**仓库之外**的 `~/.review-board/egress/<board_id>/round-NN/seat-NN.log`，讨论区只记校验结果与失败阶段。
 
-**这是「不递给它」，不是安全边界。** 实测 `codex exec` 的 `-s read-only` 只约束「执行模型生成的 shell 命令」时的写入与网络，它的 `--add-dir` 帮助原文是 "Additional directories that should be **writable**"——管的是可写范围，不是可读范围；帮助里另有 `-c 'sandbox_permissions=["disk-full-read-access"]'` 这样的配置示例，说明读权限是独立的一档，而 `read-only` 档下的默认可读范围帮助没有写明。所以路径隔离能消掉「主动递给它」和「顺手撞见」这两条路，但对一个能全盘读的评审器不构成阻挡（`board_id` 随机只是把门槛抬高）。结论：**隔离按「默认不暴露」设计，验收按「逐席位实测」执行**，而不是声称它不可逾越。
+**这是「不递给它 + 封轮前暂存」，不是同 UID 内核沙箱边界。** 实测：① 在途的无头与交互式评审产物在封轮前均暂存于 `~/.review-board/inflight/<board_id>/round-NN/<seat>-<nonce>/`，封轮瞬间才发布进 `<board>/round-NN/reviews/` 与 `logs/`，因此后完成席位即使按已知绝对路径直读 `<board>/round-NN/reviews/seat-01.md` 也读不到；② 但所有席位与调度器以同一操作系统 UID 运行，`codex exec` 的 `-s read-only` 仅限制写入与网络而不限制同 UID 全盘读取，无 OS 读沙箱约束的子进程若主动枚举或直读同 UID 已知路径（如 `<主工作树>/.env`、`~/.review-board/egress/<board_id>/round-NN/seat-01.log`、`~/.review-board/inflight/` 父目录），在操作系统权限层面仍可读。结论：**隔离按「默认不递交工作树根 + 封轮前不落讨论区」设计，同时据实记录同 UID 全盘读属于 CLI 自身沙箱能力边界而非文件布局可单独阻断的安全边界。**
 
 **位置：必须落在主工作树。** Harness Loop 在 `~/.config/superpowers/worktrees/<repo>/` 这类短分支 worktree 里开发，合并后销毁；讨论区落那里会跟着被删。解析办法实测可靠：`dirname(git rev-parse --git-common-dir)` —— 在 linked worktree 里它返回**主仓** `.git` 的绝对路径（临时仓库实测确认），而 `--show-toplevel` 返回的是 linked worktree 自己。
 

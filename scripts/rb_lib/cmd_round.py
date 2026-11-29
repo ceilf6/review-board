@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -30,14 +31,17 @@ from .locks import (
 from .parser import parse_review_markdown
 from .privacy import scan_text
 from .runners import (
+    RETRYABLE_FAILURE_STATUSES,
     RunningSeat,
-    compute_independence,
+    allocate_inflight_stage_dir,
+    build_seat_record,
     derive_vendor,
     finalize_finished_seat,
     kill_process_group,
     load_reviewers_config,
     should_trigger_fallback,
     spawn_seat,
+    sync_seat_config_fields,
     trigger_author_wakeup,
     try_seal_round,
 )
@@ -50,10 +54,12 @@ from .snapshots import (
     create_round_snapshot,
     find_repo_roots,
     is_git_ignored,
+    is_working_tree_dirty,
 )
 from .templates import build_request_markdown
 
 SKILL_ROOT = Path(__file__).resolve().parents[2]
+SAFE_ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 
 def detect_author_defaults(args: argparse.Namespace, preferred_cli: str = "") -> tuple[str, str, str]:
@@ -86,9 +92,15 @@ def detect_author_defaults(args: argparse.Namespace, preferred_cli: str = "") ->
     return cli, model, session
 
 
+def _validate_safe_alias(alias: str) -> None:
+    if not alias or ".." in alias or "/" in alias or "\\" in alias or not SAFE_ALIAS_RE.fullmatch(alias):
+        raise ValueError(f"非法讨论区别名 {alias!r}：必须是单个安全路径段（仅允许字母、数字、`.`、`_`、`-`，不得含 `/` 或 `..`）")
+
+
 def _derive_default_alias(kind: str, plan_paths: list[Path], live_top: Path, base_ref: str, head_ref: str) -> str:
     if kind == "plan" and plan_paths:
-        return plan_paths[0].stem
+        stem = re.sub(r"\.{2,}", "-", re.sub(r"[^A-Za-z0-9._-]+", "-", plan_paths[0].stem)).strip(".-")
+        return stem or "plan"
     res = subprocess.run(
         ["git", "-C", str(live_top), "rev-parse", "--abbrev-ref", "HEAD"],
         stdout=subprocess.PIPE,
@@ -96,11 +108,10 @@ def _derive_default_alias(kind: str, plan_paths: list[Path], live_top: Path, bas
         text=True,
         check=False,
     )
-    branch = res.stdout.strip() or "detached"
-    safe_branch = branch.replace("/", "-")
-    b_short = base_ref.replace("/", "-")[:12]
-    h_short = head_ref.replace("/", "-")[:12]
-    return f"{safe_branch}-{b_short}..{h_short}"
+    branch = re.sub(r"\.{2,}", "-", re.sub(r"[^A-Za-z0-9._-]+", "-", res.stdout.strip() or "detached")).strip(".-") or "detached"
+    b_short = re.sub(r"\.{2,}", "-", re.sub(r"[^A-Za-z0-9._-]+", "-", base_ref)).strip(".-")[:12] or "base"
+    h_short = re.sub(r"\.{2,}", "-", re.sub(r"[^A-Za-z0-9._-]+", "-", head_ref)).strip(".-")[:12] or "head"
+    return f"{branch}-{b_short}-{h_short}"
 
 
 def _collect_uningested_late_notes(
@@ -108,7 +119,6 @@ def _collect_uningested_late_notes(
     upto_round: int,
     already_ingested: list[str],
 ) -> tuple[list[tuple[str, str]], list[str]]:
-    """Collect any un-ingested late/*.md across all prior rounds 1..upto_round so none are orphaned."""
     ingested_set = set(already_ingested)
     notes: list[tuple[str, str]] = []
     newly_ingested: list[str] = []
@@ -136,7 +146,6 @@ def _parse_out_of_scope(raw_list: list[str] | None) -> list[str]:
 
 
 def _scan_round_inputs(request_md_text: str, full_scan_sources: list[tuple[str, str]]) -> list[dict[str, Any]]:
-    """Scan both `input/request.md` and un-truncated `input/target.diff` / `input/docs/*` (§10.5, R3)."""
     combined: list[dict[str, Any]] = []
     seen: set[tuple[str, int, str]] = set()
     for label, text in [("input/request.md", request_md_text), *full_scan_sources]:
@@ -146,6 +155,17 @@ def _scan_round_inputs(request_md_text: str, full_scan_sources: list[tuple[str, 
                 seen.add(key)
                 combined.append(hit)
     return combined
+
+
+def _compute_exclude_prefixes(live_top: Path, reviews_base: Path) -> tuple[str, ...]:
+    prefixes = ["sessions/reviews"]
+    try:
+        rel_reviews = str(reviews_base.resolve().relative_to(live_top.resolve()))
+        if rel_reviews and rel_reviews not in prefixes:
+            prefixes.append(rel_reviews)
+    except ValueError:
+        pass
+    return tuple(prefixes)
 
 
 def cmd_open(args: argparse.Namespace) -> int:
@@ -172,15 +192,57 @@ def cmd_open(args: argparse.Namespace) -> int:
         return 2
 
     alias = (args.id or _derive_default_alias(kind, plan_paths, live_top, args.base, args.head)).strip()
-    reviews_base = compute_board_base_dir(main_root, live_top, kind, plan_paths)
+    try:
+        _validate_safe_alias(alias)
+    except ValueError as exc:
+        print(f"错误: {exc}", file=sys.stderr)
+        return 2
 
-    board_dir = reviews_base / alias
+    reviews_base = compute_board_base_dir(main_root, live_top, kind, plan_paths)
+    exclude_prefixes = _compute_exclude_prefixes(live_top, reviews_base)
+
+    # Pre-validate reviewers config & working tree dirtiness BEFORE creating any directory/lock inside repo (R7, RG2-4)!
+    cfg_path = Path(args.reviewers_config).resolve() if args.reviewers_config else None
+    try:
+        rev_cfg = load_reviewers_config(SKILL_ROOT, state_root, cfg_path)
+    except Exception as exc:
+        print(f"错误: 读取 reviewers 配置失败: {exc}", file=sys.stderr)
+        return 2
+
+    seat_names = (
+        [s.strip() for s in args.seats.split(",") if s.strip()]
+        if args.seats
+        else list(rev_cfg.get("default_seats", ["codex", "agy"]))
+    )
+    for sname in seat_names:
+        if sname not in (rev_cfg.get("seats") or {}):
+            print(f"错误: 未在 reviewers 配置中找到席位 `{sname}`", file=sys.stderr)
+            return 2
+
+    if kind == "code" and snapshot_type == "commits" and not args.allow_dirty:
+        if is_working_tree_dirty(live_top, exclude_prefixes):
+            print(
+                "错误: 检测到工作区存在未提交改动，但当前选择了 `--snapshot commits`（仅评审已提交的 base...head）。\n"
+                "请先 git commit，或改用 `--snapshot worktree` 评审本地未提交改动，或显式传 `--allow-dirty` 确认只评已提交部分。",
+                file=sys.stderr,
+            )
+            return 2
+
+    board_dir = (reviews_base / alias).resolve()
+    if board_dir.parent != reviews_base.resolve():
+        print(f"错误: 讨论区目录越出允许范围: {board_dir}", file=sys.stderr)
+        return 2
+
     existing_board_meta: dict[str, Any] | None = None
     if (board_dir / "board.json").is_file():
         existing_board_meta = read_json(board_dir / "board.json")
         if existing_board_meta.get("repo_root") != str(main_root):
-            board_dir = reviews_base / f"{alias}-{int(time.time())}"
+            board_dir = (reviews_base / f"{alias}-{int(time.time())}").resolve()
             existing_board_meta = None
+    elif board_dir.exists() and any(board_dir.iterdir()):
+        # R1: Never clobber a non-empty pre-existing directory that lacks board.json!
+        print(f"错误: 目标讨论区路径已存在非空目录且不含 board.json，保留现场并中止: {board_dir}", file=sys.stderr)
+        return 2
 
     if not is_git_ignored(main_root, board_dir / "board.json"):
         print(
@@ -203,17 +265,16 @@ def cmd_open(args: argparse.Namespace) -> int:
     board_id = reg_info["board_id"]
 
     with board_lock(board_dir):
+        reuse_aborted_round = False
         if (board_dir / "board.json").is_file():
             board_meta = read_json(board_dir / "board.json")
             cur_round = int(board_meta.get("current_round", 0))
-            reuse_aborted_round = False
             if cur_round >= 1:
                 cur_rdir = board_dir / f"round-{cur_round:02d}"
                 cur_rfile = cur_rdir / "round.json"
                 if cur_rdir.is_dir() and not (cur_rdir / ".closed").exists():
                     cur_rmeta = read_json(cur_rfile) if cur_rfile.is_file() else {}
-                    if cur_rmeta.get("status") == "aborted:privacy":
-                        # Allow clean recovery after fixing privacy scan hit!
+                    if cur_rmeta.get("status") == "aborted:privacy" and cur_rmeta.get("board_id") == board_id:
                         reuse_aborted_round = True
                     else:
                         print(
@@ -269,8 +330,12 @@ def cmd_open(args: argparse.Namespace) -> int:
 
         round_dir = board_dir / f"round-{next_round:02d}"
         round_input_dir = round_dir / "input"
-        if round_input_dir.exists():
+        if reuse_aborted_round and round_input_dir.exists():
             shutil.rmtree(round_input_dir, ignore_errors=True)
+        elif not reuse_aborted_round and round_dir.exists() and any(round_dir.iterdir()):
+            print(f"错误: 轮次目录已存在且不可覆盖: {round_dir}", file=sys.stderr)
+            return 2
+
         for sub in ("reviews", "logs", "late", "input"):
             (round_dir / sub).mkdir(parents=True, exist_ok=True)
 
@@ -289,6 +354,7 @@ def cmd_open(args: argparse.Namespace) -> int:
                 head_ref=args.head,
                 allow_dirty=bool(args.allow_dirty),
                 max_inline_bytes=int(args.max_inline_bytes),
+                exclude_rel_prefixes=exclude_prefixes,
             )
         except (DirtyWorktreeError, SnapshotError) as exc:
             print(f"错误: {exc}", file=sys.stderr)
@@ -329,60 +395,37 @@ def cmd_open(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
 
-        cfg_path = Path(args.reviewers_config).resolve() if args.reviewers_config else None
-        canonical_wt = canonical_snapshot_worktree(state_root, board_id, next_round)
-        try:
-            rev_cfg = load_reviewers_config(SKILL_ROOT, state_root, cfg_path)
-        except Exception as exc:
-            cleanup_snapshot_worktree(main_root, canonical_wt, canonical_wt, trusted_worktrees_root=wt_base)
-            print(f"错误: 读取 reviewers 配置失败: {exc}", file=sys.stderr)
-            return 2
-
-        seat_names = (
-            [s.strip() for s in args.seats.split(",") if s.strip()]
-            if args.seats
-            else list(rev_cfg.get("default_seats", ["codex", "agy"]))
-        )
+        author_vendor = str(board_meta.get("author_vendor") or "unknown")
         seats_roster: list[dict[str, Any]] = []
         for idx, sname in enumerate(seat_names, start=1):
-            scfg = rev_cfg.get("seats", {}).get(sname)
-            if not scfg:
-                cleanup_snapshot_worktree(main_root, canonical_wt, canonical_wt, trusted_worktrees_root=wt_base)
-                print(f"错误: 未在 reviewers 配置中找到席位 `{sname}`", file=sys.stderr)
-                return 2
-            smodel = str(scfg.get("model") or "").strip()
-            svendor = derive_vendor(smodel)
-            indep = compute_independence(board_meta.get("author_vendor", "unknown"), svendor)
-            if kind == "plan" and indep == "peer" and board_meta.get("author_vendor", "unknown") != "unknown":
-                print(f"警告: 席位 `{sname}` ({smodel or 'unpinned'}) 与作者同源或未钉模型，记为 peer。", file=sys.stderr)
-            seats_roster.append({
-                "seat_id": f"seat-{idx:02d}",
-                "seat_key": sname,
-                "display_name": sname,
-                "origin": "headless",
-                "model": smodel or None,
-                "vendor": svendor,
-                "independence": indep,
-                "egress": scfg.get("egress", "run_with_proxy"),
-                "delivered": snapshot["delivered_default"],
-                "status": "pending",
-                "parse_state": None,
-                "verdict": None,
-            })
+            scfg = rev_cfg["seats"][sname]
+            rec = build_seat_record(
+                seat_id=f"seat-{idx:02d}",
+                seat_key=sname,
+                display_name=sname,
+                origin="headless",
+                model=scfg.get("model"),
+                author_vendor=author_vendor,
+                egress=str(scfg.get("egress") or "run_with_proxy"),
+                delivered=snapshot["delivered_default"],
+            )
+            if kind == "plan" and rec["independence"] == "peer" and author_vendor != "unknown":
+                print(f"警告: 席位 `{sname}` ({rec['model'] or 'unpinned'}) 与作者同源或未钉模型，记为 peer。", file=sys.stderr)
+            seats_roster.append(rec)
 
-        expect_ext = max(0, int(args.expect or 0))
-        join_grace = float(args.join_grace) if args.join_grace is not None else 0.0
-        timeout_sec = int(args.timeout or 600)
-        deadline_dt = datetime.now(timezone.utc) + timedelta(seconds=timeout_sec)
-
+        canonical_wt = canonical_snapshot_worktree(state_root, board_id, next_round)
         blocked_by_privacy = bool(hits) and not bypassed
         if blocked_by_privacy:
-            # Clean up snapshot worktree & input files immediately so nothing leaks or deadlocks!
             cleanup_snapshot_worktree(main_root, canonical_wt, canonical_wt, trusted_worktrees_root=wt_base)
             shutil.rmtree(round_input_dir, ignore_errors=True)
             round_input_dir.mkdir(parents=True, exist_ok=True)
         else:
             board_meta["ingested_late_files"] = list(board_meta.get("ingested_late_files") or []) + newly_ingested_late
+
+        expect_ext = max(0, int(args.expect or 0))
+        join_grace = float(args.join_grace) if args.join_grace is not None else 0.0
+        timeout_sec = int(args.timeout or 600)
+        deadline_dt = datetime.now(timezone.utc) + timedelta(seconds=timeout_sec)
 
         round_meta = {
             "board_id": board_id,
@@ -398,6 +441,7 @@ def cmd_open(args: argparse.Namespace) -> int:
             "head_sha": snapshot.get("head_sha"),
             "reviewed_head_sha": snapshot.get("reviewed_head_sha"),
             "endorsement_scope": snapshot["endorsement_scope"],
+            "delivered_default": snapshot["delivered_default"],
             "snapshot_worktree": None if blocked_by_privacy else snapshot["snapshot_worktree"],
             "changed_files": snapshot["changed_files"],
             "reviewers_config": str(cfg_path) if cfg_path else None,
@@ -484,6 +528,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
     global_rwp = rev_cfg.get("rwp_script")
     snapshot_wt = canonical_snapshot_worktree(state_root, board_id, round_num)
     expected_snapshot_id = str(round_meta["snapshot_id"])
+    author_vendor = str(board_meta.get("author_vendor") or "unknown")
 
     timeout_sec = int(args.timeout or round_meta.get("timeout_sec", 600))
     poll_interval = float(args.poll_interval or 1.0)
@@ -497,7 +542,6 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
     )
 
     active_procs: dict[str, RunningSeat] = {}
-    staged_completed: list[RunningSeat] = []
 
     def _launch_seat_record(srec: dict[str, Any]) -> None:
         skey = srec.get("seat_key") or srec["display_name"]
@@ -507,14 +551,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
             srec["parse_state"] = "incomplete"
             srec["failure_reason"] = f"missing seat config: {skey}"
             return
-        # R6: Re-sync model, vendor, independence, and egress from the effective runtime seat config!
-        smodel = str(scfg.get("model") or "").strip()
-        svendor = derive_vendor(smodel)
-        srec["model"] = smodel or None
-        srec["vendor"] = svendor
-        srec["independence"] = compute_independence(board_meta.get("author_vendor", "unknown"), svendor)
-        srec["egress"] = scfg.get("egress", "run_with_proxy")
-
+        sync_seat_config_fields(srec, scfg, author_vendor)
         try:
             running = spawn_seat(
                 seat_meta=srec,
@@ -542,6 +579,11 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
 
     with seal_and_board_lock(round_dir, board_dir):
         round_meta = read_json(round_file)
+        # RG2-1: Never reopen or mutate an already closed round!
+        if (round_dir / ".closed").is_file() or round_meta.get("closed_at"):
+            print(f"错误: 第 {round_num:02d} 轮已结算关闭 (.closed)，禁止重新派发或解封；请通过 open 开启新一轮。", file=sys.stderr)
+            return 2
+
         if args.retry_failed:
             round_meta["sealed"] = False
             round_meta["sealed_at"] = None
@@ -551,8 +593,8 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
             for srec in round_meta.get("seats", []):
                 if srec.get("origin") != "headless":
                     continue
-                st = srec.get("status")
-                if st == "pending" or (args.retry_failed and st != "done"):
+                st = str(srec.get("status") or "pending")
+                if st == "pending" or (args.retry_failed and st in RETRYABLE_FAILURE_STATUSES):
                     _launch_seat_record(srec)
             atomic_write_json(round_file, round_meta)
 
@@ -562,7 +604,6 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
             rc = running.proc.poll()
             killed_by_timeout = False
             if rc is None and at_deadline:
-                # Only mark timed_out=True when process had NOT exited cleanly yet (Repo Guard #3)!
                 kill_process_group(running.proc)
                 killed_by_timeout = True
                 rc = running.proc.poll()
@@ -570,15 +611,13 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
                     rc = -9
             if rc is not None:
                 active_procs.pop(sid, None)
-                updated_seat, staged_obj = finalize_finished_seat(
+                finished_updates[sid] = finalize_finished_seat(
                     running,
                     rc=rc,
                     expected_snapshot_id=expected_snapshot_id,
                     round_num=round_num,
                     timed_out=killed_by_timeout,
                 )
-                finished_updates[sid] = updated_seat
-                staged_completed.append(staged_obj)
 
         if not finished_updates:
             return
@@ -604,23 +643,17 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
                     fb_cfg = rev_cfg.get("seats", {}).get(fb_key)
                     if not fb_cfg:
                         continue
-                    smodel = str(fb_cfg.get("model") or "").strip()
-                    svendor = derive_vendor(smodel)
-                    fb_rec: dict[str, Any] = {
-                        "seat_id": f"seat-{len(seats_list) + 1:02d}",
-                        "seat_key": fb_key,
-                        "display_name": f"{fb_key}(fallback)",
-                        "origin": "headless",
-                        "is_fallback": True,
-                        "model": smodel or None,
-                        "vendor": svendor,
-                        "independence": compute_independence(board_meta.get("author_vendor", "unknown"), svendor),
-                        "egress": fb_cfg.get("egress", "run_with_proxy"),
-                        "delivered": rdata["seats"][0]["delivered"] if rdata.get("seats") else "full",
-                        "status": "pending",
-                        "parse_state": None,
-                        "verdict": None,
-                    }
+                    fb_rec = build_seat_record(
+                        seat_id=f"seat-{len(seats_list) + 1:02d}",
+                        seat_key=fb_key,
+                        display_name=f"{fb_key}(fallback)",
+                        origin="headless",
+                        model=fb_cfg.get("model"),
+                        author_vendor=author_vendor,
+                        egress=str(fb_cfg.get("egress") or "run_with_proxy"),
+                        delivered=rdata.get("delivered_default") or "full",
+                        is_fallback=True,
+                    )
                     _launch_seat_record(fb_rec)
                     seats_list.append(fb_rec)
                     rdata["fallback_triggered"] = True
@@ -634,8 +667,8 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
             board_dir=board_dir,
             round_dir=round_dir,
             round_file=round_file,
+            state_root=state_root,
             dispatch_started_monotonic=dispatch_start,
-            staged_completed=staged_completed,
             force_deadline=False,
         )
         if sealed:
@@ -646,8 +679,8 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
                 board_dir=board_dir,
                 round_dir=round_dir,
                 round_file=round_file,
+                state_root=state_root,
                 dispatch_started_monotonic=dispatch_start,
-                staged_completed=staged_completed,
                 force_deadline=True,
             )
             break
@@ -695,10 +728,11 @@ def cmd_join(args: argparse.Namespace) -> int:
             return 2
         round_dir = board_dir / f"round-{t_round:02d}"
         rdata = read_json(round_dir / "round.json")
+        is_late = bool(rdata.get("sealed")) or (round_dir / ".closed").exists()
         for s in rdata.get("seats", []):
             if s["seat_id"] == t_seat and s.get("ticket_secret") == t_secret:
                 print(json.dumps({
-                    "mode": "late" if rdata.get("sealed") else "active_round",
+                    "mode": "late" if is_late else "active_round",
                     "board_id": t_bid,
                     "round": t_round,
                     "seat_id": t_seat,
@@ -709,6 +743,21 @@ def cmd_join(args: argparse.Namespace) -> int:
                     "deadline": rdata["deadline"],
                 }, ensure_ascii=False, indent=2))
                 return 0
+        # RG2-5: Also match late_tickets!
+        late_entry = (rdata.get("late_tickets") or {}).get(t_seat)
+        if late_entry and late_entry.get("ticket_secret") == t_secret:
+            print(json.dumps({
+                "mode": "late",
+                "board_id": t_bid,
+                "round": t_round,
+                "seat_id": t_seat,
+                "ticket": args.ticket,
+                "snapshot_id": rdata["snapshot_id"],
+                "request_md": str(round_dir / "input/request.md"),
+                "snapshot_worktree": rdata["snapshot_worktree"],
+                "deadline": rdata["deadline"],
+            }, ensure_ascii=False, indent=2))
+            return 0
         print("错误: 凭据校验不匹配", file=sys.stderr)
         return 2
 
@@ -734,9 +783,10 @@ def cmd_join(args: argparse.Namespace) -> int:
             return 2
 
         display_name = (args.as_name or "interactive").strip()
-        smodel = (args.model or "").strip()
-        svendor = derive_vendor(smodel)
-        indep = compute_independence(board_meta.get("author_vendor", "unknown"), svendor)
+        smodel = (args.model or "").strip() or None
+        author_vendor = str(board_meta.get("author_vendor") or "unknown")
+        # R3: Inherit actual round delivered scope rather than hardcoding "full"!
+        delivered_scope = str(rdata.get("delivered_default") or "full")
 
         if rdata.get("sealed") or (round_dir / ".closed").exists():
             late_idx = len(rdata.get("late_tickets") or {}) + 1
@@ -745,8 +795,9 @@ def cmd_join(args: argparse.Namespace) -> int:
             late_tickets = dict(rdata.get("late_tickets") or {})
             late_tickets[seat_id] = {
                 "display_name": display_name,
-                "model": smodel or None,
-                "vendor": svendor,
+                "model": smodel,
+                "vendor": derive_vendor(smodel),
+                "delivered": delivered_scope,
                 "ticket_secret": secret,
                 "joined_at": utc_now_iso(),
             }
@@ -758,22 +809,20 @@ def cmd_join(args: argparse.Namespace) -> int:
             seats_list = rdata.get("seats", [])
             seat_id = f"seat-{len(seats_list) + 1:02d}"
             ticket, secret = make_ticket(board_id, round_num, seat_id)
-            seats_list.append({
-                "seat_id": seat_id,
-                "seat_key": "interactive",
-                "display_name": display_name,
-                "origin": "interactive_join",
-                "model": smodel or None,
-                "vendor": svendor,
-                "independence": indep,
-                "egress": "interactive",
-                "delivered": "full",
-                "status": "joined",
-                "parse_state": None,
-                "verdict": None,
-                "ticket_secret": secret,
-                "joined_at": utc_now_iso(),
-            })
+            seats_list.append(
+                build_seat_record(
+                    seat_id=seat_id,
+                    seat_key="interactive",
+                    display_name=display_name,
+                    origin="interactive_join",
+                    model=smodel,
+                    author_vendor=author_vendor,
+                    egress="interactive",
+                    delivered=delivered_scope,
+                    status="joined",
+                    extra={"ticket_secret": secret, "joined_at": utc_now_iso()},
+                )
+            )
             rdata["seats"] = seats_list
             atomic_write_json(round_file, rdata)
             mode = "active_round"
@@ -788,6 +837,7 @@ def cmd_join(args: argparse.Namespace) -> int:
         "seat_id": seat_id,
         "display_name": display_name,
         "ticket": ticket,
+        "delivered": delivered_scope,
         "snapshot_id": rdata["snapshot_id"],
         "request_md": str(round_dir / "input/request.md"),
         "snapshot_worktree": rdata["snapshot_worktree"],
@@ -886,8 +936,16 @@ def cmd_submit(args: argparse.Namespace) -> int:
             print(f"错误: 席位 {seat_id} 已完成交稿，拒绝重复覆盖（如需覆盖请显式传 --replace）", file=sys.stderr)
             return 2
 
-        review_path = round_dir / "reviews" / f"{seat_id}.md"
-        atomic_write_text(review_path, content.rstrip() + "\n")
+        # R8: Stage interactive review in inflight dir outside <board> until seal so running peers cannot read it!
+        existing_stage = matched_seat.get("staged_dir")
+        stage_dir = (
+            Path(str(existing_stage))
+            if existing_stage and Path(str(existing_stage)).is_dir()
+            else allocate_inflight_stage_dir(state_root, board_id, round_num, seat_id)
+        )
+        staged_review = stage_dir / f"{seat_id}.md"
+        atomic_write_text(staged_review, content.rstrip() + "\n")
+        matched_seat["staged_dir"] = str(stage_dir)
         matched_seat["status"] = "done"
         matched_seat["parse_state"] = parsed["seat_state"]
         matched_seat["verdict"] = parsed["verdict"]
@@ -896,11 +954,12 @@ def cmd_submit(args: argparse.Namespace) -> int:
 
     print(json.dumps({
         "destination": "reviews",
+        "staged_until_seal": True,
         "board_id": board_id,
         "round": round_num,
         "seat_id": seat_id,
         "parse_state": parsed["seat_state"],
         "verdict": parsed["verdict"],
-        "path": str(review_path),
+        "path": str(round_dir / "reviews" / f"{seat_id}.md"),
     }, ensure_ascii=False, indent=2))
     return 0

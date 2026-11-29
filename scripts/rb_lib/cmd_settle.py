@@ -30,7 +30,7 @@ from .parser import (
     validate_verdicts_and_convergence,
 )
 from .privacy import scan_repository_files
-from .runners import is_terminal_seat_status
+from .runners import is_terminal_seat_status, publish_persisted_staged_seats
 from .snapshots import (
     SnapshotError,
     canonical_snapshot_worktree,
@@ -72,12 +72,16 @@ def build_or_refresh_inbox(
     overflow_items: list[dict[str, Any]] = []
     all_items_for_dup: list[dict[str, Any]] = []
 
+    if round_meta.get("sealed"):
+        publish_persisted_staged_seats(round_dir, round_meta.get("seats", []), get_state_root())
+
     for s in round_meta.get("seats", []):
         sid = s["seat_id"]
         rfile = round_dir / "reviews" / f"{sid}.md"
-        if not rfile.is_file() or s.get("status") in ("blocked:egress", "timeout", "failed", "pending", "running", "joined"):
-            if s.get("parse_state") is None and is_terminal_seat_status(str(s.get("status", ""))):
-                s["parse_state"] = "incomplete"
+        if not rfile.is_file() or s.get("status") in ("blocked:egress", "timeout", "failed", "pending", "running", "joined", "invalid_contract"):
+            # R2: Never accept a cached valid-* parse_state when the review file on disk is absent!
+            s["parse_state"] = "incomplete" if is_terminal_seat_status(str(s.get("status", ""))) else None
+            s["verdict"] = None
             continue
 
         parsed = parse_review_markdown(
@@ -353,9 +357,15 @@ def cmd_close(args: argparse.Namespace) -> int:
                     deferred_md=deferred_now,
                     current_head_sha=cur_head,
                 )
-                cr_path = board_dir / "cr-summary.md"
-                atomic_write_text(cr_path, cr_md)
-                out_already["cr_summary_md"] = str(cr_path)
+                round_cr_path = round_dir / "cr-summary.md"
+                atomic_write_text(round_cr_path, cr_md)
+                # R5: Only update board-root cr-summary.md when closing the latest active round!
+                if round_num == int(board_meta.get("current_round", 0)):
+                    cr_path = board_dir / "cr-summary.md"
+                    atomic_write_text(cr_path, cr_md)
+                    out_already["cr_summary_md"] = str(cr_path)
+                else:
+                    out_already["cr_summary_md"] = str(round_cr_path)
             print(json.dumps(out_already, ensure_ascii=False, indent=2))
             return 0
 
@@ -404,9 +414,13 @@ def cmd_close(args: argparse.Namespace) -> int:
                 deferred_md=deferred_after,
                 current_head_sha=cur_head,
             )
-            cr_summary_path = board_dir / "cr-summary.md"
-            atomic_write_text(cr_summary_path, cr_md)
-            atomic_write_text(round_dir / "cr-summary.md", cr_md)
+            round_cr_path = round_dir / "cr-summary.md"
+            atomic_write_text(round_cr_path, cr_md)
+            if round_num == int(board_meta.get("current_round", 0)):
+                cr_summary_path = board_dir / "cr-summary.md"
+                atomic_write_text(cr_summary_path, cr_md)
+            else:
+                cr_summary_path = round_cr_path
 
         round_meta["sealed"] = True
         round_meta["closed_at"] = utc_now_iso()
