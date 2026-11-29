@@ -33,6 +33,7 @@ from .runners import (
     RunningSeat,
     allocate_inflight_stage_dir,
     archive_and_remove_stage_dir,
+    build_launch_spec,
     build_running_seat_handle,
     build_seat_record,
     derive_vendor,
@@ -43,7 +44,6 @@ from .runners import (
     poll_running_seat,
     publish_persisted_staged_seats,
     read_persisted_seat_pgid,
-    seat_output_format,
     should_trigger_fallback,
     spawn_seat,
     sync_seat_config_fields,
@@ -88,6 +88,114 @@ def _maybe_spawn_fallback_unlocked(
         rdata["fallback_triggered"] = True
         launch_fn(fb_rec)
         break
+
+
+def _recover_running_seat(
+    *,
+    srec: dict[str, Any],
+    seats_list: list[dict[str, Any]],
+    idx: int,
+    state_root: Path,
+    board_id: str,
+    round_num: int,
+    expected_snapshot_id: str,
+    dispatch_start: float,
+    retry_failed: bool,
+    active_procs: dict[str, RunningSeat],
+    recovered_failures: list[dict[str, Any]],
+    launch_fn: Any,
+) -> None:
+    """Adopt a live orphan seat, finalize a terminated orphan seat, or relaunch if interrupted before fork."""
+    sdir_raw = srec.get("staged_dir")
+    sdir_valid = validate_seat_stage_dir(state_root, board_id, round_num, srec["seat_id"], sdir_raw)
+    if sdir_raw and sdir_valid is None and Path(str(sdir_raw)).exists():
+        srec["staged_dir"] = None
+        srec["pid"] = None
+        if retry_failed:
+            launch_fn(srec)
+        else:
+            srec["status"] = "failed"
+            srec["parse_state"] = "incomplete"
+            srec["failure_reason"] = "invalid_staged_dir"
+            srec["finished_at"] = utc_now_iso()
+            recovered_failures.append(srec)
+        return
+
+    if sdir_valid is not None:
+        adopted_cfg = load_persisted_launch_spec(sdir_valid, srec)
+        recovered_pid = read_persisted_seat_pgid(sdir_valid, srec["seat_id"], int(srec.get("pid") or 0))
+        if recovered_pid > 0:
+            srec["pid"] = recovered_pid
+        adopted = build_running_seat_handle(
+            seat_meta=srec,
+            seat_cfg=adopted_cfg,
+            state_root=state_root,
+            board_id=board_id,
+            round_num=round_num,
+            stage_dir=sdir_valid,
+            proc=None,
+            pid=recovered_pid,
+            started_at=dispatch_start,
+        )
+        rc = poll_running_seat(adopted)
+        if rc is None:
+            active_procs[srec["seat_id"]] = adopted
+            return
+        invalid_md = adopted.stage_dir / f"{srec['seat_id']}.invalid.md"
+        was_spawned = adopted.exit_rc_file.is_file() or adopted.alive_lock_file.exists() or any(
+            p.is_file() and p.stat().st_size > 0
+            for p in (
+                adopted.staged_review,
+                adopted.staged_raw_json,
+                invalid_md,
+                adopted.fd3_part,
+                adopted.codex_out_part,
+                adopted.staged_stderr,
+            )
+        )
+        if was_spawned:
+            finalized = finalize_finished_seat(
+                adopted,
+                rc=rc,
+                expected_snapshot_id=expected_snapshot_id,
+                round_num=round_num,
+                timed_out=False,
+            )
+            seats_list[idx] = finalized
+            if finalized.get("status") != "done":
+                if retry_failed:
+                    launch_fn(finalized)
+                else:
+                    recovered_failures.append(finalized)
+            return
+        shutil.rmtree(sdir_valid, ignore_errors=True)
+        srec["staged_dir"] = None
+
+    launch_fn(srec)
+    if srec.get("status") in FAILURE_SEAT_STATUSES:
+        recovered_failures.append(srec)
+
+
+def _deliver_wakeup_once(
+    board_dir: Path,
+    round_file: Path,
+    round_num: int,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Idempotently deliver or retry author wakeup for the current `seal_generation` and persist receipt."""
+    board_meta_latest = read_json(board_dir / "board.json")
+    final_rdata = read_json(round_file)
+    if _needs_author_wakeup_retry(board_meta_latest, final_rdata):
+        wake_info = trigger_author_wakeup(board_meta_latest, round_num, board_dir, round_meta=final_rdata)
+        with board_lock(board_dir):
+            final_rdata = read_json(round_file)
+            if _needs_author_wakeup_retry(board_meta_latest, final_rdata):
+                final_rdata["wakeup"] = wake_info
+                atomic_write_json(round_file, final_rdata)
+            else:
+                wake_info = final_rdata["wakeup"]
+    else:
+        wake_info = final_rdata["wakeup"]
+    return board_meta_latest, final_rdata, wake_info
 
 
 def cmd_dispatch(args: argparse.Namespace) -> int:
@@ -194,22 +302,7 @@ def _run_dispatch_locked(
         srec["status"] = "running"
         srec["started_at"] = utc_now_iso()
         srec["pid"] = None
-        pre_kind = str(scfg.get("kind") or "command")
-        if pre_kind == "dsh":
-            srec["model_verified"] = False
-            srec["independence"] = "peer"
-        else:
-            srec["model_verified"] = bool(str(scfg.get("model") or "").strip())
-        srec["launch_spec"] = {
-            "kind": pre_kind,
-            "egress": srec["egress"],
-            "format": seat_output_format(scfg),
-            "model": srec.get("model"),
-            "vendor": srec.get("vendor"),
-            "author_vendor": author_vendor,
-            "independence": srec.get("independence"),
-            "model_verified": srec.get("model_verified"),
-        }
+        build_launch_spec(srec, scfg)
         # Persist attempt registration BEFORE spawning child process so mid-batch crashes never double-spawn!
         if persist_rdata is not None:
             atomic_write_json(round_file, persist_rdata)
@@ -257,6 +350,8 @@ def _run_dispatch_locked(
             if args.retry_failed:
                 round_meta["sealed"] = False
                 round_meta["sealed_at"] = None
+                round_meta["consumed_by"] = None
+                round_meta["seal_generation"] = int(round_meta.get("seal_generation") or 1) + 1
                 round_meta.pop("wakeup", None)
             round_meta["deadline"] = effective_deadline_iso
             round_meta["timeout_sec"] = timeout_sec
@@ -267,81 +362,21 @@ def _run_dispatch_locked(
                 if srec.get("origin") != "headless":
                     continue
                 st = str(srec.get("status") or "pending")
-                skey = srec.get("seat_key") or srec["display_name"]
-                scfg = rev_cfg.get("seats", {}).get(skey)
-
                 if st == "running":
-                    sdir_raw = srec.get("staged_dir")
-                    sdir_valid = validate_seat_stage_dir(
-                        state_root, board_id, round_num, srec["seat_id"], sdir_raw
+                    _recover_running_seat(
+                        srec=srec,
+                        seats_list=seats_list,
+                        idx=idx,
+                        state_root=state_root,
+                        board_id=board_id,
+                        round_num=round_num,
+                        expected_snapshot_id=expected_snapshot_id,
+                        dispatch_start=dispatch_start,
+                        retry_failed=bool(args.retry_failed),
+                        active_procs=active_procs,
+                        recovered_failures=recovered_failures,
+                        launch_fn=lambda sr: _launch_seat_record(sr, round_meta),
                     )
-                    if sdir_raw and sdir_valid is None and Path(str(sdir_raw)).exists():
-                        srec["staged_dir"] = None
-                        srec["pid"] = None
-                        if args.retry_failed:
-                            _launch_seat_record(srec, round_meta)
-                        else:
-                            srec["status"] = "failed"
-                            srec["parse_state"] = "incomplete"
-                            srec["failure_reason"] = "invalid_staged_dir"
-                            srec["finished_at"] = utc_now_iso()
-                            recovered_failures.append(srec)
-                        continue
-                    if sdir_valid is not None:
-                        adopted_cfg = load_persisted_launch_spec(sdir_valid, srec)
-                        recovered_pid = read_persisted_seat_pgid(
-                            sdir_valid, srec["seat_id"], int(srec.get("pid") or 0)
-                        )
-                        if recovered_pid > 0:
-                            srec["pid"] = recovered_pid
-                        adopted = build_running_seat_handle(
-                            seat_meta=srec,
-                            seat_cfg=adopted_cfg,
-                            state_root=state_root,
-                            board_id=board_id,
-                            round_num=round_num,
-                            stage_dir=sdir_valid,
-                            proc=None,
-                            pid=recovered_pid,
-                            started_at=dispatch_start,
-                        )
-                        rc = poll_running_seat(adopted)
-                        if rc is None:
-                            active_procs[srec["seat_id"]] = adopted
-                            continue
-                        invalid_md = adopted.stage_dir / f"{srec['seat_id']}.invalid.md"
-                        was_spawned = adopted.exit_rc_file.is_file() or adopted.alive_lock_file.exists() or any(
-                            p.is_file() and p.stat().st_size > 0
-                            for p in (
-                                adopted.staged_review,
-                                adopted.staged_raw_json,
-                                invalid_md,
-                                adopted.fd3_part,
-                                adopted.codex_out_part,
-                                adopted.staged_stderr,
-                            )
-                        )
-                        if was_spawned:
-                            finalized = finalize_finished_seat(
-                                adopted,
-                                rc=rc,
-                                expected_snapshot_id=expected_snapshot_id,
-                                round_num=round_num,
-                                timed_out=False,
-                            )
-                            seats_list[idx] = finalized
-                            if finalized.get("status") != "done":
-                                if args.retry_failed:
-                                    _launch_seat_record(finalized, round_meta)
-                                else:
-                                    recovered_failures.append(finalized)
-                            continue
-                        shutil.rmtree(sdir_valid, ignore_errors=True)
-                        srec["staged_dir"] = None
-                    # Orphan died before spawn or stage_dir missing -> relaunch cleanly
-                    _launch_seat_record(srec, round_meta)
-                    if srec.get("status") in FAILURE_SEAT_STATUSES:
-                        recovered_failures.append(srec)
                     continue
 
                 if st == "pending" or (args.retry_failed and st in RETRYABLE_FAILURE_STATUSES):
@@ -361,19 +396,7 @@ def _run_dispatch_locked(
             atomic_write_json(round_file, round_meta)
 
     if was_already_sealed:
-        board_meta_latest = read_json(board_dir / "board.json")
-        final_rdata = read_json(round_file)
-        if _needs_author_wakeup_retry(board_meta_latest, final_rdata):
-            wake_info = trigger_author_wakeup(board_meta_latest, round_num, board_dir, round_meta=final_rdata)
-            with board_lock(board_dir):
-                final_rdata = read_json(round_file)
-                if _needs_author_wakeup_retry(board_meta_latest, final_rdata):
-                    final_rdata["wakeup"] = wake_info
-                    atomic_write_json(round_file, final_rdata)
-                else:
-                    wake_info = final_rdata["wakeup"]
-        else:
-            wake_info = final_rdata["wakeup"]
+        board_meta_latest, final_rdata, wake_info = _deliver_wakeup_once(board_dir, round_file, round_num)
         _print_dispatch_summary(board_id, board_meta_latest["alias"], round_num, final_rdata, wake_info)
         return 0
 
@@ -442,13 +465,7 @@ def _run_dispatch_locked(
             break
         time.sleep(poll_interval)
 
-    board_meta_latest = read_json(board_dir / "board.json")
-    wake_info = trigger_author_wakeup(board_meta_latest, round_num, board_dir, round_meta=final_rdata)
-    with board_lock(board_dir):
-        final_rdata = read_json(round_file)
-        final_rdata["wakeup"] = wake_info
-        atomic_write_json(round_file, final_rdata)
-
+    board_meta_latest, final_rdata, wake_info = _deliver_wakeup_once(board_dir, round_file, round_num)
     _print_dispatch_summary(board_id, board_meta_latest["alias"], round_num, final_rdata, wake_info)
     return 0
 

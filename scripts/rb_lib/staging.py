@@ -176,10 +176,15 @@ def codex_receiver_has_wakeup(
     wakeup_token: str,
     round_meta: dict[str, Any] | None = None,
 ) -> str | None:
-    """Check if the Codex receiver already consumed or queued `wakeup_token` (preventing duplicate wakeup after crash)."""
+    """Check if the Codex receiver already consumed or queued `wakeup_token` for the current `seal_generation`."""
     if isinstance(round_meta, dict):
+        cur_gen = int(round_meta.get("seal_generation") or 1)
         consumed = round_meta.get("consumed_by")
-        if isinstance(consumed, dict) and consumed.get("session") == author_session:
+        if (
+            isinstance(consumed, dict)
+            and consumed.get("session") == author_session
+            and int(consumed.get("seal_generation") or 1) == cur_gen
+        ):
             return "already_consumed"
 
     codex_home_raw = os.environ.get("CODEX_HOME", "").strip()

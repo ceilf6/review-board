@@ -210,10 +210,16 @@ def cmd_collect(args: argparse.Namespace) -> int:
             existing_verdicts=existing_verdicts,
         )
 
+        cur_seal_gen = int(round_meta.get("seal_generation") or 1)
         round_meta["consumed_by"] = {
             "cli": eff_cli,
             "session": eff_session,
-            "at": prev_consumed["at"] if prev_consumed else utc_now_iso(),
+            "seal_generation": cur_seal_gen,
+            "at": (
+                prev_consumed["at"]
+                if (prev_consumed and int(prev_consumed.get("seal_generation") or 1) == cur_seal_gen)
+                else utc_now_iso()
+            ),
         }
         atomic_write_json(round_dir / "inbox.json", inbox_data, mode=0o600)
         atomic_write_text(round_dir / "inbox.md", inbox_md, mode=0o600)

@@ -128,8 +128,32 @@ def sync_seat_config_fields(srec: dict[str, Any], scfg: dict[str, Any], author_v
     svendor = derive_vendor(clean_model)
     srec["model"] = clean_model
     srec["vendor"] = svendor
+    srec["author_vendor"] = author_vendor
     srec["independence"] = compute_independence(author_vendor, svendor)
     srec["egress"] = str(scfg.get("egress") or "run_with_proxy")
+
+
+def build_launch_spec(seat_meta: dict[str, Any], seat_cfg: dict[str, Any]) -> dict[str, Any]:
+    """Single source of truth for seat `model_verified`/`independence` gating and immutable `launch_spec`."""
+    kind = str(seat_cfg.get("kind") or "command")
+    egress_policy = str(seat_cfg.get("egress") or seat_meta.get("egress") or "run_with_proxy")
+    if kind == "dsh":
+        seat_meta["model_verified"] = False
+        seat_meta["independence"] = "peer"
+    else:
+        seat_meta["model_verified"] = bool(str(seat_cfg.get("model") or seat_meta.get("model") or "").strip())
+    spec = {
+        "kind": kind,
+        "egress": egress_policy,
+        "format": seat_output_format(seat_cfg),
+        "model": seat_meta.get("model"),
+        "vendor": seat_meta.get("vendor"),
+        "author_vendor": seat_meta.get("author_vendor"),
+        "independence": seat_meta.get("independence"),
+        "model_verified": seat_meta.get("model_verified"),
+    }
+    seat_meta["launch_spec"] = dict(spec)
+    return spec
 
 
 def load_reviewers_config(skill_root: Path, state_root: Path, explicit_path: Path | None = None) -> dict[str, Any]:
@@ -324,22 +348,8 @@ def spawn_seat(
             stage_dir=stage_dir,
             seat_id=seat_id,
         )
-        seat_meta["model_verified"] = False
-        seat_meta["independence"] = "peer"
-    else:
-        seat_meta["model_verified"] = bool(str(seat_cfg.get("model") or "").strip())
 
-    launch_spec = {
-        "kind": kind,
-        "egress": egress_policy,
-        "format": seat_output_format(seat_cfg),
-        "model": seat_meta.get("model"),
-        "vendor": seat_meta.get("vendor"),
-        "author_vendor": seat_meta.get("author_vendor"),
-        "independence": seat_meta.get("independence"),
-        "model_verified": seat_meta.get("model_verified"),
-    }
-    seat_meta["launch_spec"] = dict(launch_spec)
+    launch_spec = build_launch_spec(seat_meta, seat_cfg)
     atomic_write_json(stage_dir / f"{seat_id}.launch.json", launch_spec, mode=0o600)
 
     true_argv, uses_stdin = build_true_cli_command(
@@ -589,8 +599,6 @@ def kill_running_seat(running: RunningSeat) -> None:
     proc_done = running.proc is None or running.proc.poll() is not None
     if proc_done and not is_seat_stage_locked(running.stage_dir):
         return
-    if running.proc is None and not is_seat_stage_locked(running.stage_dir):
-        return
     pid = (
         running.proc.pid
         if running.proc is not None
@@ -654,7 +662,8 @@ def trigger_author_wakeup(
     if author_cli != "codex" or not author_session:
         return {"triggered": False, "channel": author_cli or "background_exit"}
 
-    wakeup_token = f"[review-board:wakeup:{board_meta['board_id']}:r{round_num:02d}]"
+    seal_gen = int((round_meta or {}).get("seal_generation") or 1)
+    wakeup_token = f"[review-board:wakeup:{board_meta['board_id']}:r{round_num:02d}:g{seal_gen}]"
     dedupe_reason = codex_receiver_has_wakeup(author_session, wakeup_token, round_meta)
     if dedupe_reason is not None:
         return {

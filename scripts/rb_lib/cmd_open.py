@@ -28,7 +28,7 @@ from .locks import (
     utc_now_iso,
 )
 from .privacy import scan_text
-from .runners import build_seat_record, derive_vendor, load_reviewers_config
+from .runners import build_launch_spec, build_seat_record, derive_vendor, load_reviewers_config
 from .snapshots import (
     DirtyWorktreeError,
     SnapshotError,
@@ -534,10 +534,9 @@ def cmd_open(args: argparse.Namespace) -> int:
                     author_vendor=author_vendor,
                     egress=str(scfg.get("egress") or "run_with_proxy"),
                     delivered=snapshot["delivered_default"],
-                    extra={"model_verified": False} if is_dsh else None,
+                    extra={"author_vendor": author_vendor},
                 )
-                if is_dsh:
-                    rec["independence"] = "peer"
+                build_launch_spec(rec, scfg)
                 if kind == "plan" and rec["independence"] == "peer" and author_vendor != "unknown" and not is_dsh:
                     print(f"警告: 席位 `{sname}` ({rec['model'] or 'unpinned'}) 与作者同源或未钉模型，记为 peer。", file=sys.stderr)
                 seats_roster.append(rec)
@@ -581,6 +580,7 @@ def cmd_open(args: argparse.Namespace) -> int:
                 "timeout_sec": timeout_sec,
                 "deadline": deadline_dt.replace(microsecond=0).isoformat().replace("+00:00", "Z"),
                 "sealed": blocked_by_privacy,
+                "seal_generation": 1,
                 "sealed_at": utc_now_iso() if blocked_by_privacy else None,
                 "consumed_by": None,
                 "privacy_scan": {
