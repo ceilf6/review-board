@@ -9,11 +9,19 @@ import json
 import os
 from pathlib import Path
 import secrets
+import subprocess
 from typing import Any, Iterator
 
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def ensure_private_dir(path: Path) -> Path:
+    """Create directory if missing and enforce 0700 permissions regardless of process umask."""
+    path.mkdir(parents=True, exist_ok=True)
+    os.chmod(path, 0o700)
+    return path
 
 
 def get_state_root() -> Path:
@@ -22,15 +30,16 @@ def get_state_root() -> Path:
         root = Path(override).expanduser().resolve()
     else:
         root = (Path.home() / ".review-board").resolve()
-    root.mkdir(parents=True, exist_ok=True)
-    return root
+    return ensure_private_dir(root)
 
 
 def atomic_write_bytes(path: Path, data: bytes, mode: int | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     part = path.parent / f"{path.name}.{os.getpid()}.{secrets.token_hex(3)}.part"
+    open_mode = mode if mode is not None else 0o666
     try:
-        with open(part, "wb") as fh:
+        fd = os.open(str(part), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, open_mode)
+        with os.fdopen(fd, "wb") as fh:
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
@@ -49,7 +58,7 @@ def atomic_write_text(path: Path, text: str, mode: int | None = None) -> None:
     atomic_write_bytes(path, text.encode("utf-8"), mode=mode)
 
 
-def atomic_write_json(path: Path, payload: Any, mode: int | None = None) -> None:
+def atomic_write_json(path: Path, payload: Any, mode: int | None = 0o600) -> None:
     text = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=False) + "\n"
     atomic_write_text(path, text, mode=mode)
 
@@ -179,6 +188,44 @@ class BoardResolutionError(RuntimeError):
     """Raised when a board reference is missing or ambiguous."""
 
 
+def _normalize_repo_hint_candidates(repo_hint: Path) -> set[str]:
+    """Expand a repo_hint (main repo, linked worktree, subdirectory, or submodule) into candidate roots."""
+    resolved = repo_hint.expanduser().resolve()
+    candidates = {str(resolved)}
+    if not resolved.exists():
+        return candidates
+    probe_cwd = resolved if resolved.is_dir() else resolved.parent
+    p_top = subprocess.run(
+        ["git", "-C", str(probe_cwd), "rev-parse", "--show-toplevel"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if p_top.returncode == 0 and p_top.stdout.strip():
+        candidates.add(str(Path(p_top.stdout.decode("utf-8", "replace").strip()).resolve()))
+    p_common = subprocess.run(
+        ["git", "-C", str(probe_cwd), "rev-parse", "--git-common-dir"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if p_common.returncode == 0 and p_common.stdout.strip():
+        raw_common = p_common.stdout.decode("utf-8", "replace").strip()
+        common_dir = (Path(raw_common) if Path(raw_common).is_absolute() else (probe_cwd / raw_common)).resolve()
+        p_wt = subprocess.run(
+            ["git", "--git-dir", str(common_dir), "config", "--get", "core.worktree"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        if p_wt.returncode == 0 and p_wt.stdout.strip():
+            wt_cfg = p_wt.stdout.decode("utf-8", "replace").strip()
+            candidates.add(str((Path(wt_cfg) if Path(wt_cfg).is_absolute() else (common_dir / wt_cfg)).resolve()))
+        else:
+            candidates.add(str(common_dir.parent.resolve()))
+    return candidates
+
+
 def resolve_board(
     ref: str,
     repo_hint: Path | None = None,
@@ -236,8 +283,17 @@ def resolve_board(
         return bid, Path(entry["path"]), entry
 
     if repo_hint is not None:
-        hint_str = str(repo_hint.resolve())
-        scoped = [(bid, e) for bid, e in matches if e.get("repo_root") == hint_str]
+        candidate_hints = _normalize_repo_hint_candidates(repo_hint)
+        scoped = []
+        for bid, e in matches:
+            if e.get("repo_root") in candidate_hints:
+                scoped.append((bid, e))
+                continue
+            bjson = Path(e.get("path", "")) / "board.json"
+            if bjson.is_file():
+                bmeta_e = read_json(bjson)
+                if bmeta_e.get("source_worktree") in candidate_hints:
+                    scoped.append((bid, e))
         if len(scoped) == 1:
             bid, entry = scoped[0]
             return bid, Path(entry["path"]), entry

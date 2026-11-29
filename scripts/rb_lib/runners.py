@@ -3,19 +3,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import fcntl
 import json
 import os
 from pathlib import Path
 import re
-import secrets
 import shutil
 import signal
 import subprocess
 import time
 from typing import Any
 
-from .locks import atomic_write_json, atomic_write_text, seal_and_board_lock, utc_now_iso
+from .locks import atomic_write_text, utc_now_iso
 from .parser import (
     FAILURE_SEAT_STATUSES,
     RETRYABLE_FAILURE_STATUSES,
@@ -24,10 +22,32 @@ from .parser import (
     translate_agy_json_to_markdown,
 )
 from .privacy import strip_ip_literals
+from .staging import (
+    ALIVE_LOCK_MIN_FD,
+    allocate_inflight_stage_dir,
+    is_pid_alive,
+    is_seat_pid_alive,
+    is_seat_stage_locked,
+    is_terminal_seat_status,
+    open_high_alive_lock_fd,
+    publish_persisted_staged_seats,
+    try_seal_round,
+    validate_seat_stage_dir,
+)
 
 
 TRANSPARENT_BODY = 'exec "$@" >&3 2>&4 3>&- 4>&-'
 DEFAULT_XDG_RWP_PATH = Path.home() / ".local/share/run-with-proxy/run-with-proxy.sh"
+STRIPPED_SEAT_ENV_KEYS = frozenset({
+    "BASH_ENV",
+    "ENV",
+    "RUN_WITH_PROXY_BACKEND",
+    "CLAUDECODE",
+    "CODEX_THREAD_ID",
+    "CLAUDE_SESSION_ID",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "REVIEW_BOARD_AUTHOR_SESSION",
+})
 
 
 class EgressScriptMissingError(FileNotFoundError):
@@ -112,14 +132,6 @@ def sync_seat_config_fields(srec: dict[str, Any], scfg: dict[str, Any], author_v
     srec["egress"] = str(scfg.get("egress") or "run_with_proxy")
 
 
-def allocate_inflight_stage_dir(state_root: Path, board_id: str, round_num: int, seat_id: str) -> Path:
-    nonce = secrets.token_hex(8)
-    stage_dir = state_root / "inflight" / board_id / f"round-{round_num:02d}" / f"{seat_id}-{nonce}"
-    stage_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(stage_dir, 0o700)
-    return stage_dir.resolve()
-
-
 def load_reviewers_config(skill_root: Path, state_root: Path, explicit_path: Path | None = None) -> dict[str, Any]:
     default_cfg = json.loads((skill_root / "assets/reviewers.default.json").read_text(encoding="utf-8"))
     if explicit_path is not None:
@@ -187,12 +199,11 @@ def build_sanitized_seat_env(
     seat_cfg: dict[str, Any],
     base_env: dict[str, str] | None = None,
 ) -> dict[str, str]:
-    """Strip shell startup hooks and inherited RUN_WITH_PROXY_BACKEND (§8.1, §9.2)."""
+    """Strip shell startup hooks, author session IDs, and inherited RUN_WITH_PROXY_BACKEND (§8.1, §9.2)."""
     src = dict(os.environ if base_env is None else base_env)
     keys_to_remove = [
         k for k in src
-        if k in ("BASH_ENV", "ENV", "RUN_WITH_PROXY_BACKEND", "CLAUDECODE")
-        or k.startswith("BASH_FUNC_")
+        if k in STRIPPED_SEAT_ENV_KEYS or k.startswith("BASH_FUNC_")
     ]
     for k in keys_to_remove:
         src.pop(k, None)
@@ -215,7 +226,7 @@ def build_sanitized_seat_env(
                     src["DEEPSEEK_API_KEY"] = key_val
 
     for ek, ev in (seat_cfg.get("env") or {}).items():
-        if ek in ("BASH_ENV", "ENV", "RUN_WITH_PROXY_BACKEND") or ek.startswith("BASH_FUNC_"):
+        if ek in STRIPPED_SEAT_ENV_KEYS or str(ek).startswith("BASH_FUNC_"):
             continue
         src[str(ek)] = str(ev)
 
@@ -400,49 +411,6 @@ def build_running_seat_handle(
     )
 
 
-def is_pid_alive(pid: int | None) -> bool:
-    if not isinstance(pid, int) or pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-
-
-def is_seat_stage_locked(stage_dir: Path | str | None) -> bool:
-    """Check kernel flock on `<stage_dir>/*.alive.lock` (inherited across `exec`, immune to PID reuse & argv changes)."""
-    if not stage_dir:
-        return False
-    sdir = Path(stage_dir)
-    if not sdir.is_dir():
-        return False
-    for lock_p in sdir.glob("*.alive.lock"):
-        try:
-            fd = os.open(str(lock_p), os.O_RDWR)
-        except OSError:
-            continue
-        try:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return True
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
-    return False
-
-
-def is_seat_pid_alive(pid: int | None, stage_dir: Path | str | None) -> bool:
-    """Verify seat liveness via kernel-held `alive.lock` file descriptor inside `stage_dir`."""
-    _ = pid
-    return is_seat_stage_locked(stage_dir)
-
-
 def spawn_seat(
     *,
     seat_meta: dict[str, Any],
@@ -541,9 +509,7 @@ def spawn_seat(
     f_egress = os.fdopen(egress_fd_raw, "wb")
     open_handles: list[Any] = [f_egress]
 
-    alive_lock_fd = os.open(str(handle.alive_lock_file), os.O_CREAT | os.O_RDWR, 0o600)
-    fcntl.flock(alive_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    os.set_inheritable(alive_lock_fd, True)
+    alive_lock_fd = open_high_alive_lock_fd(handle.alive_lock_file)
 
     if uses_stdin:
         f_stdin = open(round_dir / "input/request.md", "rb")
@@ -610,7 +576,7 @@ def finalize_finished_seat(
     round_num: int,
     timed_out: bool = False,
 ) -> dict[str, Any]:
-    """Validate and finalize seat output inside its disk-persisted stage_dir; fail-closed on missing egress banner."""
+    """Idempotently validate and finalize seat output inside its disk-persisted stage_dir."""
     elapsed = round(time.monotonic() - running.started_at, 2)
     seat = dict(running.seat_meta)
     seat["exit_code"] = rc
@@ -638,14 +604,26 @@ def finalize_finished_seat(
         return _fail_seat(seat, running, "failed", f"exit_code={rc}: {seat['stderr_tail']}")
 
     fmt = seat_output_format(running.seat_cfg)
+    invalid_md_path = running.stage_dir / f"{seat['seat_id']}.invalid.md"
+    already_staged = running.staged_review.is_file() and running.staged_review.stat().st_size > 0
+
     try:
-        if fmt == "agy-json":
-            if not running.fd3_part.is_file():
+        if already_staged:
+            _cleanup_parts(running)
+        elif invalid_md_path.is_file() and invalid_md_path.stat().st_size > 0 and not running.fd3_part.is_file() and not running.codex_out_part.is_file():
+            os.replace(invalid_md_path, running.staged_review)
+            _cleanup_parts(running)
+        elif fmt == "agy-json":
+            if running.fd3_part.is_file():
+                raw_json = running.fd3_part.read_text(encoding="utf-8", errors="replace")
+                os.replace(running.fd3_part, running.staged_raw_json)
+            elif running.staged_raw_json.is_file():
+                raw_json = running.staged_raw_json.read_text(encoding="utf-8", errors="replace")
+            else:
                 raise ValueError("agy 未产出 JSON 文件")
-            raw_json = running.fd3_part.read_text(encoding="utf-8", errors="replace")
-            os.replace(running.fd3_part, running.staged_raw_json)
             md_text = translate_agy_json_to_markdown(raw_json)
-            atomic_write_text(running.staged_review, md_text)
+            atomic_write_text(running.staged_review, md_text, mode=0o600)
+            _cleanup_parts(running)
         else:
             source_part = None
             if running.codex_out_part.is_file() and running.codex_out_part.stat().st_size > 0:
@@ -675,68 +653,13 @@ def finalize_finished_seat(
     if parsed["seat_state"] == "incomplete":
         seat["failure_reason"] = parsed["reason"]
         if running.staged_review.exists():
-            os.replace(running.staged_review, running.stage_dir / f"{seat['seat_id']}.invalid.md")
+            os.replace(running.staged_review, invalid_md_path)
     return seat
 
 
-def publish_persisted_staged_seats(round_dir: Path, seats: list[dict[str, Any]], state_root: Path) -> None:
-    """Publish staged files recorded in `round.json` (`staged_dir`) into `round_dir/{reviews,logs}/` (crash-recoverable)."""
-    board_id = ""
-    bjson = round_dir.parent / "board.json"
-    rjson = round_dir / "round.json"
-    if bjson.is_file():
-        board_id = str(json.loads(bjson.read_text(encoding="utf-8")).get("board_id") or "")
-    elif rjson.is_file():
-        board_id = str(json.loads(rjson.read_text(encoding="utf-8")).get("board_id") or "")
-    inflight_base = (
-        (state_root / "inflight" / board_id / round_dir.name).resolve()
-        if board_id
-        else (state_root / "inflight").resolve()
-    )
-    reviews_dir = round_dir / "reviews"
-    logs_dir = round_dir / "logs"
-    reviews_dir.mkdir(parents=True, exist_ok=True)
-    logs_dir.mkdir(parents=True, exist_ok=True)
-
-    for s in seats:
-        sdir_raw = s.get("staged_dir")
-        if not sdir_raw:
-            continue
-        sdir = Path(str(sdir_raw))
-        if not sdir.is_dir():
-            s["staged_dir"] = None
-            continue
-        sdir_resolved = sdir.resolve()
-        try:
-            sdir_resolved.relative_to(inflight_base)
-        except ValueError:
-            continue
-
-        if is_seat_pid_alive(s.get("pid"), sdir_resolved):
-            continue
-
-        sid = s["seat_id"]
-        st_err = sdir_resolved / f"{sid}.stderr.log"
-        st_raw = sdir_resolved / f"{sid}.raw.json"
-        st_inv = sdir_resolved / f"{sid}.invalid.md"
-        st_rev = sdir_resolved / f"{sid}.md"
-
-        if st_err.is_file():
-            atomic_write_text(logs_dir / f"{sid}.stderr.log", st_err.read_text(encoding="utf-8", errors="replace"))
-        if st_raw.is_file():
-            atomic_write_text(logs_dir / f"{sid}.raw.json", st_raw.read_text(encoding="utf-8", errors="replace"))
-        if st_inv.is_file():
-            atomic_write_text(logs_dir / f"{sid}.invalid.md", st_inv.read_text(encoding="utf-8", errors="replace"))
-        if st_rev.is_file() and s.get("status") == "done":
-            atomic_write_text(reviews_dir / f"{sid}.md", st_rev.read_text(encoding="utf-8", errors="replace"))
-
-        shutil.rmtree(sdir_resolved, ignore_errors=True)
-        s["staged_dir"] = None
-        s["pid"] = None
-
-
 def _cleanup_parts(running: RunningSeat) -> None:
-    for p in (running.fd3_part, running.codex_out_part, running.exit_rc_file, running.alive_lock_file):
+    """Remove transient `.part` files while keeping `exit.rc` and staged artifacts for crash-safe idempotency."""
+    for p in (running.fd3_part, running.codex_out_part):
         if p.exists():
             try:
                 p.unlink()
@@ -755,29 +678,25 @@ def poll_running_seat(running: RunningSeat) -> int | None:
             return int(running.exit_rc_file.read_text(encoding="utf-8").strip())
         except ValueError:
             return 1
+    invalid_md = running.stage_dir / f"{running.seat_id}.invalid.md"
     if any(
         p.is_file() and p.stat().st_size > 0
-        for p in (running.staged_review, running.staged_raw_json, running.fd3_part, running.codex_out_part)
+        for p in (running.staged_review, running.staged_raw_json, invalid_md, running.fd3_part, running.codex_out_part)
     ):
         return 0
     return -9
 
 
 def kill_running_seat(running: RunningSeat) -> None:
-    """Terminate a verified live or adopted seat process group and reap owned child process."""
-    if running.proc is not None and running.proc.poll() is not None:
+    """Terminate a verified live or adopted seat process group (including SIGTERM-ignoring grandchildren) and reap."""
+    proc_done = running.proc is None or running.proc.poll() is not None
+    if proc_done and not is_seat_stage_locked(running.stage_dir):
         return
     pid = running.proc.pid if running.proc is not None else running.pid
     if pid <= 0:
         return
-    if running.proc is None:
-        if not is_seat_stage_locked(running.stage_dir) or not is_pid_alive(pid):
-            return
-        try:
-            if os.getpgid(pid) != pid:
-                return
-        except OSError:
-            return
+    if running.proc is None and not is_seat_stage_locked(running.stage_dir):
+        return
     try:
         os.killpg(pid, signal.SIGTERM)
     except ProcessLookupError:
@@ -792,21 +711,23 @@ def kill_running_seat(running: RunningSeat) -> None:
             running.proc.terminate()
     deadline = time.monotonic() + 2.0
     while time.monotonic() < deadline:
-        if running.proc is not None and running.proc.poll() is not None:
+        proc_done = running.proc is None or running.proc.poll() is not None
+        if proc_done and not is_seat_stage_locked(running.stage_dir):
             return
-        if running.proc is None and not is_seat_pid_alive(pid, running.stage_dir):
-            return
-        time.sleep(0.1)
+        time.sleep(0.05)
     try:
         os.killpg(pid, signal.SIGKILL)
     except OSError:
-        if running.proc is not None:
+        if running.proc is not None and running.proc.poll() is None:
             running.proc.kill()
     if running.proc is not None:
         try:
             running.proc.wait(timeout=2.0)
         except subprocess.TimeoutExpired:
             pass
+    reap_deadline = time.monotonic() + 1.5
+    while is_seat_stage_locked(running.stage_dir) and time.monotonic() < reap_deadline:
+        time.sleep(0.05)
 
 
 def should_trigger_fallback(seat: dict[str, Any]) -> bool:
@@ -859,60 +780,3 @@ def trigger_author_wakeup(
         "rc": res.returncode,
         "stderr": res.stderr.decode("utf-8", "replace").strip()[:300],
     }
-
-
-def is_terminal_seat_status(status: str) -> bool:
-    return status in TERMINAL_SEAT_STATUSES
-
-
-def try_seal_round(
-    *,
-    board_dir: Path,
-    round_dir: Path,
-    round_file: Path,
-    state_root: Path,
-    dispatch_started_monotonic: float,
-    force_deadline: bool = False,
-) -> tuple[bool, dict[str, Any]]:
-    """Atomically inspect roster under `.seal.lock` -> `<board>/.lock`, publish persisted staged outputs, and seal."""
-    with seal_and_board_lock(round_dir, board_dir):
-        rdata = json.loads(round_file.read_text(encoding="utf-8"))
-        seats: list[dict[str, Any]] = rdata.get("seats", [])
-        if rdata.get("sealed"):
-            publish_persisted_staged_seats(round_dir, seats, state_root)
-            atomic_write_json(round_file, rdata)
-            return True, rdata
-
-        join_grace = float(rdata.get("join_grace_sec", 0))
-        expected_external = int(rdata.get("expect_external", 0))
-        joined_external = sum(1 for s in seats if s.get("origin") == "interactive_join")
-
-        if force_deadline:
-            for s in seats:
-                if not is_terminal_seat_status(str(s.get("status", ""))):
-                    s["status"] = "timeout"
-                    s["parse_state"] = "incomplete"
-                    s["failure_reason"] = "deadline_timeout"
-                    s["finished_at"] = utc_now_iso()
-            publish_persisted_staged_seats(round_dir, seats, state_root)
-            rdata["sealed"] = True
-            rdata["sealed_at"] = utc_now_iso()
-            rdata["seal_reason"] = "deadline"
-            atomic_write_json(round_file, rdata)
-            return True, rdata
-
-        if joined_external < expected_external:
-            return False, rdata
-
-        if (time.monotonic() - dispatch_started_monotonic) < join_grace:
-            return False, rdata
-
-        if seats and all(is_terminal_seat_status(str(s.get("status", ""))) for s in seats):
-            publish_persisted_staged_seats(round_dir, seats, state_root)
-            rdata["sealed"] = True
-            rdata["sealed_at"] = utc_now_iso()
-            rdata["seal_reason"] = "all_seats_terminal"
-            atomic_write_json(round_file, rdata)
-            return True, rdata
-
-        return False, rdata

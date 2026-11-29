@@ -44,6 +44,7 @@ from .runners import (
     sync_seat_config_fields,
     trigger_author_wakeup,
     try_seal_round,
+    validate_seat_stage_dir,
 )
 from .snapshots import SnapshotError, canonical_snapshot_worktree, find_repo_roots
 
@@ -226,14 +227,29 @@ def _run_dispatch_locked(
 
                 if st == "running":
                     sdir_raw = srec.get("staged_dir")
-                    if scfg and sdir_raw and Path(str(sdir_raw)).is_dir():
+                    sdir_valid = validate_seat_stage_dir(
+                        state_root, board_id, round_num, srec["seat_id"], sdir_raw
+                    )
+                    if sdir_raw and sdir_valid is None and Path(str(sdir_raw)).exists():
+                        srec["staged_dir"] = None
+                        srec["pid"] = None
+                        if args.retry_failed:
+                            _launch_seat_record(srec)
+                        else:
+                            srec["status"] = "failed"
+                            srec["parse_state"] = "incomplete"
+                            srec["failure_reason"] = "invalid_staged_dir"
+                            srec["finished_at"] = utc_now_iso()
+                            recovered_failures.append(srec)
+                        continue
+                    if scfg and sdir_valid is not None:
                         adopted = build_running_seat_handle(
                             seat_meta=srec,
                             seat_cfg=scfg,
                             state_root=state_root,
                             board_id=board_id,
                             round_num=round_num,
-                            stage_dir=Path(str(sdir_raw)),
+                            stage_dir=sdir_valid,
                             proc=None,
                             pid=int(srec.get("pid") or 0),
                             started_at=dispatch_start,
@@ -242,9 +258,16 @@ def _run_dispatch_locked(
                         if rc is None:
                             active_procs[srec["seat_id"]] = adopted
                             continue
+                        invalid_md = adopted.stage_dir / f"{srec['seat_id']}.invalid.md"
                         has_staged_artifact = adopted.exit_rc_file.is_file() or any(
                             p.is_file() and p.stat().st_size > 0
-                            for p in (adopted.staged_review, adopted.staged_raw_json, adopted.fd3_part, adopted.codex_out_part)
+                            for p in (
+                                adopted.staged_review,
+                                adopted.staged_raw_json,
+                                invalid_md,
+                                adopted.fd3_part,
+                                adopted.codex_out_part,
+                            )
                         )
                         if has_staged_artifact:
                             finalized = finalize_finished_seat(
@@ -596,7 +619,7 @@ def cmd_submit(args: argparse.Namespace) -> int:
             if late_path.is_file() and not args.replace:
                 print(f"错误: 迟到席位报告 {late_path} 已存在；如需覆盖请传 --replace", file=sys.stderr)
                 return 2
-            atomic_write_text(late_path, content.rstrip() + "\n")
+            atomic_write_text(late_path, content.rstrip() + "\n", mode=0o600)
             late_subs = list(rdata.get("late_submissions") or [])
             late_subs.append({
                 "seat_id": seat_id,
@@ -620,13 +643,20 @@ def cmd_submit(args: argparse.Namespace) -> int:
             return 2
 
         existing_stage = matched_seat.get("staged_dir")
-        stage_dir = (
-            Path(str(existing_stage))
-            if existing_stage and Path(str(existing_stage)).is_dir()
-            else allocate_inflight_stage_dir(state_root, board_id, round_num, seat_id)
-        )
+        if existing_stage:
+            raw_existing = Path(str(existing_stage))
+            if raw_existing.exists() or raw_existing.is_symlink():
+                validated_stage = validate_seat_stage_dir(state_root, board_id, round_num, seat_id, existing_stage)
+                if validated_stage is None:
+                    print(f"错误: 席位 {seat_id} 的暂存目录归属校验失败，拒绝写入", file=sys.stderr)
+                    return 2
+                stage_dir = validated_stage
+            else:
+                stage_dir = allocate_inflight_stage_dir(state_root, board_id, round_num, seat_id)
+        else:
+            stage_dir = allocate_inflight_stage_dir(state_root, board_id, round_num, seat_id)
         staged_review = stage_dir / f"{seat_id}.md"
-        atomic_write_text(staged_review, content.rstrip() + "\n")
+        atomic_write_text(staged_review, content.rstrip() + "\n", mode=0o600)
         matched_seat["staged_dir"] = str(stage_dir)
         matched_seat["status"] = "done"
         matched_seat["parse_state"] = parsed["seat_state"]

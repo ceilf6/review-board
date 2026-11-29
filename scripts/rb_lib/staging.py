@@ -1,0 +1,270 @@
+"""Per-seat staging directory ownership, high-fd kernel liveness locks, and round sealing."""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import time
+from typing import Any
+
+from .locks import atomic_write_json, atomic_write_text, seal_and_board_lock, utc_now_iso
+from .parser import TERMINAL_SEAT_STATUSES
+
+ALIVE_LOCK_MIN_FD = 199
+
+
+def allocate_inflight_stage_dir(state_root: Path, board_id: str, round_num: int, seat_id: str) -> Path:
+    """Allocate a canonical 0700 per-seat staging directory under `<state_root>/inflight/<board_id>/round-NN/`."""
+    nonce = secrets.token_hex(8)
+    stage_dir = state_root.resolve() / "inflight" / board_id / f"round-{int(round_num):02d}" / f"{seat_id}-{nonce}"
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(stage_dir, 0o700)
+    return stage_dir.resolve()
+
+
+def validate_seat_stage_dir(
+    state_root: Path,
+    board_id: str,
+    round_num: int,
+    seat_id: str,
+    staged_dir_raw: Any,
+) -> Path | None:
+    """Verify `staged_dir_raw` is a non-symlink direct child `<seat_id>-<nonce>` of this round's inflight dir."""
+    if not board_id or not seat_id or not staged_dir_raw or not isinstance(staged_dir_raw, (str, Path)):
+        return None
+    raw_str = str(staged_dir_raw).strip()
+    if not raw_str:
+        return None
+    cand = Path(raw_str)
+    if cand.is_symlink() or not cand.is_dir():
+        return None
+    inflight_base = (state_root.resolve() / "inflight" / board_id / f"round-{int(round_num):02d}").resolve()
+    sdir_resolved = cand.resolve()
+    prefix = f"{seat_id}-"
+    if sdir_resolved.parent != inflight_base:
+        return None
+    if not sdir_resolved.name.startswith(prefix) or len(sdir_resolved.name) <= len(prefix):
+        return None
+    return sdir_resolved
+
+
+def open_high_alive_lock_fd(alive_lock_file: Path) -> int:
+    """Open and lock `alive_lock_file` duplicated onto an fd >= 199 so shell fd 3/4 redirects never close it."""
+    raw_fd = os.open(str(alive_lock_file), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        high_fd = fcntl.fcntl(raw_fd, fcntl.F_DUPFD, ALIVE_LOCK_MIN_FD)
+    finally:
+        os.close(raw_fd)
+    try:
+        fcntl.flock(high_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.set_inheritable(high_fd, True)
+        return high_fd
+    except Exception:
+        os.close(high_fd)
+        raise
+
+
+def is_pid_alive(pid: int | None) -> bool:
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def is_seat_stage_locked(stage_dir: Path | str | None) -> bool:
+    """Return True if an active seat process (or child) still holds an exclusive flock on `alive.lock`."""
+    if not stage_dir:
+        return False
+    sdir = Path(stage_dir)
+    if not sdir.is_dir():
+        return False
+    for lock_p in sdir.glob("*.alive.lock"):
+        try:
+            fd = os.open(str(lock_p), os.O_RDWR)
+        except OSError:
+            continue
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+    return False
+
+
+def is_seat_pid_alive(pid: int | None, stage_dir: Path | str | None) -> bool:
+    """Verify seat liveness via kernel-held `alive.lock` file descriptor inside `stage_dir`."""
+    _ = pid
+    return is_seat_stage_locked(stage_dir)
+
+
+def _infer_board_and_round(round_dir: Path) -> tuple[str, int]:
+    board_id = ""
+    round_num = 0
+    bjson = round_dir.parent / "board.json"
+    rjson = round_dir / "round.json"
+    if rjson.is_file():
+        rdata = json.loads(rjson.read_text(encoding="utf-8"))
+        board_id = str(rdata.get("board_id") or "")
+        round_num = int(rdata.get("round") or 0)
+    if (not board_id) and bjson.is_file():
+        board_id = str(json.loads(bjson.read_text(encoding="utf-8")).get("board_id") or "")
+    if round_num <= 0 and round_dir.name.startswith("round-"):
+        try:
+            round_num = int(round_dir.name.split("-", 1)[1], 10)
+        except ValueError:
+            round_num = 0
+    return board_id, round_num
+
+
+def read_staged_seat_review_readonly(
+    round_dir: Path,
+    seat: dict[str, Any],
+    state_root: Path,
+    board_id: str,
+    round_num: int,
+) -> str | None:
+    """Read a completed seat's staged review without mutating `reviews/`, `logs/`, or `inflight/`."""
+    sid = str(seat.get("seat_id") or "")
+    rfile = round_dir / "reviews" / f"{sid}.md"
+    if rfile.is_file():
+        return rfile.read_text(encoding="utf-8", errors="replace")
+    if seat.get("status") != "done":
+        return None
+    sdir_resolved = validate_seat_stage_dir(state_root, board_id, round_num, sid, seat.get("staged_dir"))
+    if sdir_resolved is None or is_seat_pid_alive(seat.get("pid"), sdir_resolved):
+        return None
+    st_rev = sdir_resolved / f"{sid}.md"
+    if st_rev.is_file():
+        return st_rev.read_text(encoding="utf-8", errors="replace")
+    return None
+
+
+def publish_persisted_staged_seats(round_dir: Path, seats: list[dict[str, Any]], state_root: Path) -> None:
+    """Publish validated per-seat staged files into `round_dir/{reviews,logs}/` and clean only owned dirs."""
+    board_id, round_num = _infer_board_and_round(round_dir)
+    if not board_id or round_num <= 0:
+        return
+    reviews_dir = round_dir / "reviews"
+    logs_dir = round_dir / "logs"
+    reviews_dir.mkdir(parents=True, exist_ok=True)
+    logs_dir.mkdir(parents=True, exist_ok=True)
+
+    for s in seats:
+        sdir_raw = s.get("staged_dir")
+        if not sdir_raw:
+            continue
+        raw_path = Path(str(sdir_raw))
+        if not raw_path.exists() and not raw_path.is_symlink():
+            s["staged_dir"] = None
+            continue
+        sid = str(s.get("seat_id") or "")
+        sdir_resolved = validate_seat_stage_dir(state_root, board_id, round_num, sid, sdir_raw)
+        if sdir_resolved is None:
+            # Refuse unowned / cross-seat / parent-dir paths without deleting anything
+            continue
+
+        if is_seat_pid_alive(s.get("pid"), sdir_resolved):
+            continue
+
+        st_err = sdir_resolved / f"{sid}.stderr.log"
+        st_raw = sdir_resolved / f"{sid}.raw.json"
+        st_inv = sdir_resolved / f"{sid}.invalid.md"
+        st_rev = sdir_resolved / f"{sid}.md"
+
+        if st_err.is_file():
+            atomic_write_text(
+                logs_dir / f"{sid}.stderr.log",
+                st_err.read_text(encoding="utf-8", errors="replace"),
+                mode=0o600,
+            )
+        if st_raw.is_file():
+            atomic_write_text(
+                logs_dir / f"{sid}.raw.json",
+                st_raw.read_text(encoding="utf-8", errors="replace"),
+                mode=0o600,
+            )
+        if st_inv.is_file():
+            atomic_write_text(
+                logs_dir / f"{sid}.invalid.md",
+                st_inv.read_text(encoding="utf-8", errors="replace"),
+                mode=0o600,
+            )
+        if st_rev.is_file() and s.get("status") == "done":
+            atomic_write_text(
+                reviews_dir / f"{sid}.md",
+                st_rev.read_text(encoding="utf-8", errors="replace"),
+                mode=0o600,
+            )
+
+        shutil.rmtree(sdir_resolved, ignore_errors=True)
+        s["staged_dir"] = None
+        s["pid"] = None
+
+
+def is_terminal_seat_status(status: str) -> bool:
+    return status in TERMINAL_SEAT_STATUSES
+
+
+def try_seal_round(
+    *,
+    board_dir: Path,
+    round_dir: Path,
+    round_file: Path,
+    state_root: Path,
+    dispatch_started_monotonic: float,
+    force_deadline: bool = False,
+) -> tuple[bool, dict[str, Any]]:
+    """Atomically inspect roster under `.seal.lock` -> `<board>/.lock`, publish persisted staged outputs, and seal."""
+    with seal_and_board_lock(round_dir, board_dir):
+        rdata = json.loads(round_file.read_text(encoding="utf-8"))
+        seats: list[dict[str, Any]] = rdata.get("seats", [])
+        if rdata.get("sealed"):
+            publish_persisted_staged_seats(round_dir, seats, state_root)
+            atomic_write_json(round_file, rdata)
+            return True, rdata
+
+        join_grace = float(rdata.get("join_grace_sec", 0))
+        expected_external = int(rdata.get("expect_external", 0))
+        joined_external = sum(1 for s in seats if s.get("origin") == "interactive_join")
+
+        if force_deadline:
+            for s in seats:
+                if not is_terminal_seat_status(str(s.get("status", ""))):
+                    s["status"] = "timeout"
+                    s["parse_state"] = "incomplete"
+                    s["failure_reason"] = "deadline_timeout"
+                    s["finished_at"] = utc_now_iso()
+            publish_persisted_staged_seats(round_dir, seats, state_root)
+            rdata["sealed"] = True
+            rdata["sealed_at"] = utc_now_iso()
+            rdata["seal_reason"] = "deadline"
+            atomic_write_json(round_file, rdata)
+            return True, rdata
+
+        if joined_external < expected_external:
+            return False, rdata
+
+        if (time.monotonic() - dispatch_started_monotonic) < join_grace:
+            return False, rdata
+
+        if seats and all(is_terminal_seat_status(str(s.get("status", ""))) for s in seats):
+            publish_persisted_staged_seats(round_dir, seats, state_root)
+            rdata["sealed"] = True
+            rdata["sealed_at"] = utc_now_iso()
+            rdata["seal_reason"] = "all_seats_terminal"
+            atomic_write_json(round_file, rdata)
+            return True, rdata
+
+        return False, rdata

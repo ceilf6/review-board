@@ -19,6 +19,7 @@ from .locks import (
     atomic_write_json,
     atomic_write_text,
     board_lock,
+    ensure_private_dir,
     get_state_root,
     load_registry_unlocked,
     read_json,
@@ -338,7 +339,7 @@ def cmd_open(args: argparse.Namespace) -> int:
         if existing_board_meta
         else (recovered_bid or allocate_board_id(state_root))
     )
-    board_dir.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(board_dir)
 
     rollback_new_board_dir = False
     try:
@@ -458,7 +459,7 @@ def cmd_open(args: argparse.Namespace) -> int:
                     max_inline_bytes=int(args.max_inline_bytes),
                     exclude_rel_prefixes=exclude_prefixes,
                 )
-            except (DirtyWorktreeError, SnapshotError) as exc:
+            except (DirtyWorktreeError, SnapshotError, OSError) as exc:
                 canonical_wt = canonical_snapshot_worktree(state_root, board_id, next_round)
                 cleanup_snapshot_worktree(main_root, canonical_wt, canonical_wt, trusted_worktrees_root=wt_base)
                 if created_round_dir and round_dir.exists():
@@ -469,8 +470,9 @@ def cmd_open(args: argparse.Namespace) -> int:
                 print(f"错误: {exc}", file=sys.stderr)
                 return 2
 
+            ensure_private_dir(round_dir)
             for sub in ("reviews", "logs", "late", "input"):
-                (round_dir / sub).mkdir(parents=True, exist_ok=True)
+                ensure_private_dir(round_dir / sub)
 
             reg_info = register_board(
                 board_dir=board_dir,
@@ -501,7 +503,7 @@ def cmd_open(args: argparse.Namespace) -> int:
                 extra_probe_instruction=args.probe_instruction or "",
             )
             request_md_path = round_input_dir / "request.md"
-            atomic_write_text(request_md_path, request_md_text)
+            atomic_write_text(request_md_path, request_md_text, mode=0o600)
 
             hits = _scan_round_inputs(request_md_text, snapshot.get("full_scan_sources") or [])
             bypassed = False

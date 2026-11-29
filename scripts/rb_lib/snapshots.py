@@ -41,7 +41,17 @@ def find_repo_roots(cwd: Path) -> tuple[Path, Path]:
         raise SnapshotError(f"无法解析 git-common-dir: {p_common.stderr.decode('utf-8', 'replace').strip()}")
     raw_common = p_common.stdout.decode("utf-8").strip()
     common_dir = (Path(raw_common) if Path(raw_common).is_absolute() else (cwd / raw_common)).resolve()
-    main_root = common_dir.parent.resolve()
+    p_wt = subprocess.run(
+        ["git", "--git-dir", str(common_dir), "config", "--get", "core.worktree"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if p_wt.returncode == 0 and p_wt.stdout.strip():
+        wt_cfg = p_wt.stdout.decode("utf-8", "replace").strip()
+        main_root = (Path(wt_cfg) if Path(wt_cfg).is_absolute() else (common_dir / wt_cfg)).resolve()
+    else:
+        main_root = common_dir.parent.resolve()
     return live_top, main_root
 
 
@@ -385,9 +395,12 @@ def create_round_snapshot(
             if snapshot_type == "worktree":
                 _populate_worktree_uncommitted(live_top, wt_dir, exclude_rel_prefixes)
             chmod_readonly_recursive(wt_dir)
-        except Exception:
+        except SnapshotError:
             cleanup_snapshot_worktree(main_root, wt_dir, wt_dir, trusted_worktrees_root=wt_base)
             raise
+        except Exception as exc:
+            cleanup_snapshot_worktree(main_root, wt_dir, wt_dir, trusted_worktrees_root=wt_base)
+            raise SnapshotError(f"初始化 plan 快照 worktree 失败: {exc}") from exc
 
         wt_resolved = wt_dir.resolve()
         snapshot_id = f"docs-r{round_num:02d}-{combined_sha[:12]}"
@@ -452,7 +465,11 @@ def create_round_snapshot(
         add_res = _run_git(live_top, ["worktree", "add", "--detach", str(wt_dir), head_sha])
         if add_res.returncode != 0:
             raise SnapshotError(f"创建只读源码 worktree 失败: {add_res.stderr.decode('utf-8', 'replace').strip()}")
-        chmod_readonly_recursive(wt_dir)
+        try:
+            chmod_readonly_recursive(wt_dir)
+        except Exception as exc:
+            cleanup_snapshot_worktree(main_root, wt_dir, wt_dir, trusted_worktrees_root=wt_base)
+            raise SnapshotError(f"设置只读源码 worktree 权限失败: {exc}") from exc
 
         diff_sha = hashlib.sha256(diff_bin).hexdigest()
         snapshot_id = f"commits-r{round_num:02d}-{head_sha[:10]}-{diff_sha[:8]}"
@@ -505,9 +522,12 @@ def create_round_snapshot(
                 untracked_sections.append(f"diff --untracked a/{srel} b/{srel}\n[untracked symlink skipped without dereferencing target]")
 
             chmod_readonly_recursive(wt_dir)
-        except Exception:
+        except SnapshotError:
             cleanup_snapshot_worktree(main_root, wt_dir, wt_dir, trusted_worktrees_root=wt_base)
             raise
+        except Exception as exc:
+            cleanup_snapshot_worktree(main_root, wt_dir, wt_dir, trusted_worktrees_root=wt_base)
+            raise SnapshotError(f"初始化 worktree 快照失败: {exc}") from exc
 
         if untracked_sections:
             diff_txt = (diff_txt + "\n\n" + "\n\n".join(untracked_sections)).strip()

@@ -31,6 +31,7 @@ from .parser import (
 )
 from .privacy import scan_repository_files
 from .runners import is_terminal_seat_status, publish_persisted_staged_seats
+from .staging import read_staged_seat_review_readonly
 from .snapshots import (
     SnapshotError,
     canonical_snapshot_worktree,
@@ -61,8 +62,12 @@ def build_or_refresh_inbox(
     board_meta: dict[str, Any],
     round_dir: Path,
     round_meta: dict[str, Any],
+    *,
+    publish: bool = True,
 ) -> tuple[dict[str, Any], dict[str, dict[str, str]]]:
     round_num = int(round_meta["round"])
+    board_id = str(board_meta["board_id"])
+    state_root = get_state_root()
     expected_snapshot_id = str(round_meta["snapshot_id"])
     deferred_md = (board_dir / "deferred.md").read_text(encoding="utf-8") if (board_dir / "deferred.md").is_file() else ""
     deferred_entries = parse_deferred_entries(deferred_md)
@@ -72,20 +77,29 @@ def build_or_refresh_inbox(
     overflow_items: list[dict[str, Any]] = []
     all_items_for_dup: list[dict[str, Any]] = []
 
-    if round_meta.get("sealed"):
-        publish_persisted_staged_seats(round_dir, round_meta.get("seats", []), get_state_root())
+    if publish and round_meta.get("sealed"):
+        publish_persisted_staged_seats(round_dir, round_meta.get("seats", []), state_root)
 
     for s in round_meta.get("seats", []):
         sid = s["seat_id"]
         rfile = round_dir / "reviews" / f"{sid}.md"
-        if not rfile.is_file() or s.get("status") in ("blocked:egress", "timeout", "failed", "pending", "running", "joined", "invalid_contract"):
+        seat_status = str(s.get("status", ""))
+        blocked_or_failed = seat_status in ("blocked:egress", "timeout", "failed", "pending", "running", "joined", "invalid_contract")
+        review_text: str | None = None
+        if not blocked_or_failed:
+            if rfile.is_file():
+                review_text = rfile.read_text(encoding="utf-8", errors="replace")
+            elif not publish and round_meta.get("sealed"):
+                review_text = read_staged_seat_review_readonly(round_dir, s, state_root, board_id, round_num)
+
+        if review_text is None:
             # R2: Never accept a cached valid-* parse_state when the review file on disk is absent!
-            s["parse_state"] = "incomplete" if is_terminal_seat_status(str(s.get("status", ""))) else None
+            s["parse_state"] = "incomplete" if is_terminal_seat_status(seat_status) else None
             s["verdict"] = None
             continue
 
         parsed = parse_review_markdown(
-            rfile.read_text(encoding="utf-8", errors="replace"),
+            review_text,
             expected_snapshot_id=expected_snapshot_id,
             round_num=round_num,
             seat_id=sid,
@@ -198,10 +212,10 @@ def cmd_collect(args: argparse.Namespace) -> int:
             "session": eff_session,
             "at": prev_consumed["at"] if prev_consumed else utc_now_iso(),
         }
-        atomic_write_json(round_dir / "inbox.json", inbox_data)
-        atomic_write_text(round_dir / "inbox.md", inbox_md)
-        atomic_write_text(round_dir / "verdict.md", verdict_md)
-        atomic_write_json(round_file, round_meta)
+        atomic_write_json(round_dir / "inbox.json", inbox_data, mode=0o600)
+        atomic_write_text(round_dir / "inbox.md", inbox_md, mode=0o600)
+        atomic_write_text(round_dir / "verdict.md", verdict_md, mode=0o600)
+        atomic_write_json(round_file, round_meta, mode=0o600)
 
     print(json.dumps({
         "board_id": board_id,
@@ -240,8 +254,8 @@ def cmd_check(args: argparse.Namespace) -> int:
             return 2
         round_meta = read_json(round_file)
 
-        # R4: Always refresh from live reviews/ rather than trusting stale inbox.json!
-        inbox_data, _ = build_or_refresh_inbox(board_dir, board_meta, round_dir, round_meta)
+        # R4: Always refresh from live reviews/ without mutating disk (check is strictly read-only)
+        inbox_data, _ = build_or_refresh_inbox(board_dir, board_meta, round_dir, round_meta, publish=False)
         verdict_path = round_dir / "verdict.md"
         verdicts = parse_verdict_markdown(verdict_path.read_text(encoding="utf-8")) if verdict_path.is_file() else {}
         deferred_md = (board_dir / "deferred.md").read_text(encoding="utf-8") if (board_dir / "deferred.md").is_file() else ""
@@ -294,8 +308,8 @@ def cmd_close(args: argparse.Namespace) -> int:
         canonical_wt = canonical_snapshot_worktree(state_root, board_id, round_num)
 
         # R4: Always rebuild inbox from live reviews/ and sync missing items into verdict.md under lock!
-        inbox_data, existing_verdicts = build_or_refresh_inbox(board_dir, board_meta, round_dir, round_meta)
-        atomic_write_json(round_dir / "inbox.json", inbox_data)
+        inbox_data, existing_verdicts = build_or_refresh_inbox(board_dir, board_meta, round_dir, round_meta, publish=True)
+        atomic_write_json(round_dir / "inbox.json", inbox_data, mode=0o600)
         atomic_write_text(
             round_dir / "inbox.md",
             render_inbox_markdown(
@@ -305,6 +319,7 @@ def cmd_close(args: argparse.Namespace) -> int:
                 non_blocking_items=inbox_data["non_blocking_items"],
                 overflow_items=inbox_data["overflow_items"],
             ),
+            mode=0o600,
         )
         atomic_write_text(
             round_dir / "verdict.md",
@@ -314,6 +329,7 @@ def cmd_close(args: argparse.Namespace) -> int:
                 blocking_entries=inbox_data["blocking_entries"],
                 existing_verdicts=existing_verdicts,
             ),
+            mode=0o600,
         )
 
         verdicts = parse_verdict_markdown((round_dir / "verdict.md").read_text(encoding="utf-8"))
