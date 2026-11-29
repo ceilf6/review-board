@@ -27,7 +27,7 @@
     "claude": {
       "kind": "claude",
       "cli": "claude",
-      "model": "claude-opus-4-6",
+      "model": "claude-opus-5-5-high",
       "egress": "run_with_proxy",
       "format": "markdown"
     }

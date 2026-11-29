@@ -52,7 +52,7 @@ class Round4RegressionTests(unittest.TestCase):
 
         # 1. Round 1 with nonexistent base -> fails and leaves no orphan board dir or registry entry
         r_fail1 = run_board(
-            ["open", "--code", "--base", "nonexistent-branch", "--head", "HEAD", "--id", "retry-me", "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg)],
+            ["open", "--code", "--base", "nonexistent-branch", "--head", "HEAD", "--id", "retry-me", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)],
             state_home=self.state_home,
             cwd=self.repo,
         )
@@ -61,7 +61,7 @@ class Round4RegressionTests(unittest.TestCase):
 
         # Immediate retry with valid base `main` on SAME alias -> succeeds on round 1!
         r_ok1 = run_board(
-            ["open", "--code", "--base", "main", "--head", "HEAD", "--id", "retry-me", "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg)],
+            ["open", "--code", "--base", "main", "--head", "HEAD", "--id", "retry-me", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)],
             state_home=self.state_home,
             cwd=self.repo,
         )
@@ -74,7 +74,7 @@ class Round4RegressionTests(unittest.TestCase):
 
         # 2. Round 2 with nonexistent base -> fails and cleans up round-02 so retry opens round 2 cleanly!
         r_fail2 = run_board(
-            ["open", "--code", "--base", "still-nonexistent", "--head", "HEAD", "--id", "retry-me", "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg)],
+            ["open", "--code", "--base", "still-nonexistent", "--head", "HEAD", "--id", "retry-me", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)],
             state_home=self.state_home,
             cwd=self.repo,
         )
@@ -82,7 +82,7 @@ class Round4RegressionTests(unittest.TestCase):
         self.assertFalse((self.repo / "sessions/reviews/retry-me/round-02").exists())
 
         r_ok2 = run_board(
-            ["open", "--code", "--base", "main", "--head", "HEAD", "--id", "retry-me", "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg)],
+            ["open", "--code", "--base", "main", "--head", "HEAD", "--id", "retry-me", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)],
             state_home=self.state_home,
             cwd=self.repo,
         )
@@ -91,7 +91,7 @@ class Round4RegressionTests(unittest.TestCase):
 
         # 3. `--snapshot worktree` with unresolvable `--base` MUST fail closed instead of silently falling back to HEAD
         r_wt_bad = run_board(
-            ["open", "--code", "--snapshot", "worktree", "--base", "bad-origin-main", "--id", "wt-bad", "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg)],
+            ["open", "--code", "--snapshot", "worktree", "--base", "bad-origin-main", "--id", "wt-bad", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)],
             state_home=self.state_home,
             cwd=self.repo,
         )
@@ -104,8 +104,8 @@ class Round4RegressionTests(unittest.TestCase):
         plan_cn_a.write_text("# 主题切换\n", encoding="utf-8")
         plan_cn_b.write_text("# 权限治理\n", encoding="utf-8")
 
-        oa = json.loads(run_board(["open", str(plan_cn_a), "--author-model", "claude-opus-4-6"], state_home=self.state_home, cwd=self.repo).stdout)
-        ob = json.loads(run_board(["open", str(plan_cn_b), "--author-model", "claude-opus-4-6"], state_home=self.state_home, cwd=self.repo).stdout)
+        oa = json.loads(run_board(["open", str(plan_cn_a), "--author-model", "claude-opus-5-5-high"], state_home=self.state_home, cwd=self.repo).stdout)
+        ob = json.loads(run_board(["open", str(plan_cn_b), "--author-model", "claude-opus-5-5-high"], state_home=self.state_home, cwd=self.repo).stdout)
         self.assertNotEqual(oa["board_id"], ob["board_id"])
         self.assertNotEqual(oa["alias"], ob["alias"])
         self.assertEqual(oa["round"], 1)
@@ -113,7 +113,7 @@ class Round4RegressionTests(unittest.TestCase):
 
         # Mismatched kind (`--code` on a `plan` alias) -> rejected
         r_kind_mismatch = run_board(
-            ["open", "--code", "--base", "HEAD", "--head", "HEAD", "--id", oa["alias"], "--allow-dirty", "--author-model", "claude-opus-4-6"],
+            ["open", "--code", "--base", "HEAD", "--head", "HEAD", "--id", oa["alias"], "--allow-dirty", "--author-model", "claude-opus-5-5-high"],
             state_home=self.state_home,
             cwd=self.repo,
         )
@@ -121,7 +121,7 @@ class Round4RegressionTests(unittest.TestCase):
 
         # Mismatched plan target with explicit `--id` -> rejected
         r_target_mismatch = run_board(
-            ["open", str(plan_cn_b), "--id", oa["alias"], "--author-model", "claude-opus-4-6"],
+            ["open", str(plan_cn_b), "--id", oa["alias"], "--author-model", "claude-opus-5-5-high"],
             state_home=self.state_home,
             cwd=self.repo,
         )
@@ -144,7 +144,7 @@ class Round4RegressionTests(unittest.TestCase):
             "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(passer)]}},
         }), encoding="utf-8")
 
-        o = json.loads(run_board(["open", "--code", "--base", "main", "--head", "HEAD", "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg)], state_home=self.state_home, cwd=self.repo).stdout)
+        o = json.loads(run_board(["open", "--code", "--base", "main", "--head", "HEAD", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)], state_home=self.state_home, cwd=self.repo).stdout)
         bid = o["board_id"]
         bdir = Path(o["board_dir"])
         run_board(["dispatch", bid, "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
@@ -202,7 +202,7 @@ class Round4RegressionTests(unittest.TestCase):
             "fallback_seats": [],
             "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(blocker)]}},
         }), encoding="utf-8")
-        o1 = json.loads(run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "j-guard", "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg_r1)], state_home=self.state_home, cwd=self.repo).stdout)
+        o1 = json.loads(run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "j-guard", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_r1)], state_home=self.state_home, cwd=self.repo).stdout)
         bid = o1["board_id"]
         bdir = Path(o1["board_dir"])
         run_board(["dispatch", bid, "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
@@ -223,7 +223,7 @@ class Round4RegressionTests(unittest.TestCase):
             "fallback_seats": [],
             "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(judger)]}},
         }), encoding="utf-8")
-        run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "j-guard", "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg_r2)], state_home=self.state_home, cwd=self.repo)
+        run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "j-guard", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_r2)], state_home=self.state_home, cwd=self.repo)
         run_board(["dispatch", bid, "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
         run_board(["collect", bid], state_home=self.state_home, cwd=self.repo)
         vf2 = bdir / "round-02/verdict.md"
@@ -259,7 +259,7 @@ class Round4RegressionTests(unittest.TestCase):
         snap_id = o["snapshot_id"]
 
         # Interactive seat joins and tests `submit --replace`
-        jb = json.loads(run_board(["join", bid, "--as", "b", "--model", "claude-opus-4-6"], state_home=self.state_home, cwd=self.repo).stdout)
+        jb = json.loads(run_board(["join", bid, "--as", "b", "--model", "claude-opus-5-5-high"], state_home=self.state_home, cwd=self.repo).stdout)
         self.assertEqual(run_board(["submit", "--ticket", jb["ticket"]], state_home=self.state_home, input_text=f"## 结论: 请求修改\n## 快照: {snap_id}\n\n### [R1] Draft\n- 严重度: minor\n- 依据: x:1\n- 影响: y\n- 建议: z\n").returncode, 0)
         self.assertEqual(run_board(["submit", "--ticket", jb["ticket"], "--replace"], state_home=self.state_home, input_text=f"## 结论: 通过\n## 快照: {snap_id}\n").returncode, 0)
 
@@ -347,7 +347,7 @@ class Round4RegressionTests(unittest.TestCase):
             }), encoding="utf-8")
 
             o = json.loads(run_board(
-                ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "pid-guard", "--author-cli", "codex", "--author-session", "th-bf", "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg)],
+                ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "pid-guard", "--author-cli", "codex", "--author-session", "th-bf", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)],
                 state_home=self.state_home,
                 cwd=self.repo,
             ).stdout)
@@ -405,7 +405,7 @@ class Round4RegressionTests(unittest.TestCase):
             "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(stubborn)]}},
         }), encoding="utf-8")
         o_st = json.loads(run_board(
-            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "stubborn-b", "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg_stub)],
+            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "stubborn-b", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_stub)],
             state_home=self.state_home,
             cwd=self.repo,
         ).stdout)
@@ -449,7 +449,7 @@ class Round4RegressionTests(unittest.TestCase):
                 "dsh": {"kind": "command", "model": "deepseek-flash", "egress": "none", "argv": [sys.executable, str(fb_passer)]},
             },
         }), encoding="utf-8")
-        o_done = json.loads(run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "noisy-ok", "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg_done)], state_home=self.state_home, cwd=self.repo).stdout)
+        o_done = json.loads(run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "noisy-ok", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_done)], state_home=self.state_home, cwd=self.repo).stdout)
         d_done = json.loads(run_board(["dispatch", o_done["board_id"], "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo).stdout)
         self.assertEqual(len(d_done["seats"]), 1)
         self.assertFalse(fb_marker.exists())
@@ -468,7 +468,7 @@ class Round4RegressionTests(unittest.TestCase):
             (["site/sessions/plans/2026-11-28-theme-switching.md"], "launch-fb-plan"),
             (["--code", "--base", "main", "--head", "HEAD"], "launch-fb-code"),
         ):
-            o_m = json.loads(run_board(["open", *mode_args, "--id", alias, "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg_missing)], state_home=self.state_home, cwd=self.repo).stdout)
+            o_m = json.loads(run_board(["open", *mode_args, "--id", alias, "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_missing)], state_home=self.state_home, cwd=self.repo).stdout)
             d_m = json.loads(run_board(["dispatch", o_m["board_id"], "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo).stdout)
             self.assertEqual([s["display_name"] for s in d_m["seats"]], ["agy", "dsh(fallback)"])
             self.assertEqual(d_m["seats"][1]["status"], "done")

@@ -81,7 +81,7 @@ class Round2RegressionTests(unittest.TestCase):
         os.symlink(self.base / "nonexistent_target.txt", self.repo / "src/broken_link.txt")
 
         r_open = run_board(
-            ["open", "--code", "--snapshot", "worktree", "--base", "HEAD", "--author-model", "claude-opus-4-6"],
+            ["open", "--code", "--snapshot", "worktree", "--base", "HEAD", "--author-model", "claude-opus-5-5-high"],
             state_home=self.state_home,
             cwd=self.repo,
         )
@@ -107,7 +107,7 @@ class Round2RegressionTests(unittest.TestCase):
                 str(big_plan),
                 "--id", "recover-test",
                 "--max-inline-bytes", "1024",
-                "--author-model", "claude-opus-4-6",
+                "--author-model", "claude-opus-5-5-high",
             ],
             state_home=self.state_home,
             cwd=self.repo,
@@ -128,7 +128,7 @@ class Round2RegressionTests(unittest.TestCase):
                 str(big_plan),
                 "--id", "recover-test",
                 "--max-inline-bytes", "1024",
-                "--author-model", "claude-opus-4-6",
+                "--author-model", "claude-opus-5-5-high",
             ],
             state_home=self.state_home,
             cwd=self.repo,
@@ -150,7 +150,7 @@ class Round2RegressionTests(unittest.TestCase):
         }), encoding="utf-8")
 
         o = json.loads(run_board(
-            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--expect", "1", "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg)],
+            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--expect", "1", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)],
             state_home=self.state_home,
             cwd=self.repo,
         ).stdout)
@@ -198,7 +198,7 @@ class Round2RegressionTests(unittest.TestCase):
         }), encoding="utf-8")
 
         o = json.loads(run_board(
-            ["open", "--code", "--base", "main", "--head", "HEAD", "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg)],
+            ["open", "--code", "--base", "main", "--head", "HEAD", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)],
             state_home=self.state_home,
             cwd=linked_wt,
         ).stdout)
@@ -240,7 +240,7 @@ class Round2RegressionTests(unittest.TestCase):
         }), encoding="utf-8")
 
         o = json.loads(run_board(
-            ["open", "--code", "--base", "main", "--head", "HEAD", "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg_open)],
+            ["open", "--code", "--base", "main", "--head", "HEAD", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_open)],
             state_home=self.state_home,
             cwd=self.repo,
         ).stdout)
@@ -253,7 +253,7 @@ class Round2RegressionTests(unittest.TestCase):
 
         # R7: require_clean=2 across two distinct rounds
         o_clean = json.loads(run_board(
-            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "streak2", "--require-clean", "2", "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg_open)],
+            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "streak2", "--require-clean", "2", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_open)],
             state_home=self.state_home,
             cwd=self.repo,
         ).stdout)
@@ -268,7 +268,7 @@ class Round2RegressionTests(unittest.TestCase):
         self.assertFalse(cls_again["converged"])
 
         # Open & run Round 2 -> reaches 2/2 and converges!
-        run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "streak2", "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg_open)], state_home=self.state_home, cwd=self.repo)
+        run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "streak2", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_open)], state_home=self.state_home, cwd=self.repo)
         run_board(["dispatch", bid_s, "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
         cls_r2 = json.loads(run_board(["close", bid_s], state_home=self.state_home, cwd=self.repo).stdout)
         self.assertTrue(cls_r2["converged"])
@@ -282,7 +282,7 @@ class Round2RegressionTests(unittest.TestCase):
         subprocess.run(["git", "-C", str(self.repo), "commit", "-m", "orphan root"], check=True, stdout=subprocess.PIPE)
 
         r_orphan = run_board(
-            ["open", "--code", "--base", "main", "--head", "HEAD", "--author-model", "claude-opus-4-6"],
+            ["open", "--code", "--base", "main", "--head", "HEAD", "--author-model", "claude-opus-5-5-high"],
             state_home=self.state_home,
             cwd=self.repo,
         )
@@ -291,7 +291,7 @@ class Round2RegressionTests(unittest.TestCase):
         # Legitimate empty diff (HEAD...HEAD on main) succeeds cleanly
         subprocess.run(["git", "-C", str(self.repo), "checkout", "main"], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         r_empty_ok = run_board(
-            ["open", "--code", "--base", "main", "--head", "HEAD", "--id", "empty-ok", "--author-model", "claude-opus-4-6"],
+            ["open", "--code", "--base", "main", "--head", "HEAD", "--id", "empty-ok", "--author-model", "claude-opus-5-5-high"],
             state_home=self.state_home,
             cwd=self.repo,
         )
@@ -314,7 +314,7 @@ class Round2RegressionTests(unittest.TestCase):
         }), encoding="utf-8")
 
         o_jit = json.loads(run_board(
-            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "jit-board", "--timeout", "1", "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg_jit)],
+            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "jit-board", "--timeout", "1", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_jit)],
             state_home=self.state_home,
             cwd=self.repo,
         ).stdout)

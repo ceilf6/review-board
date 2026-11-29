@@ -40,11 +40,11 @@
 
 ```bash
 # 1. 作者侧开启方案评审讨论区并后台派发
-review-board open site/sessions/plans/my-plan.md --author-cli claude --author-model claude-opus-4-6
+review-board open site/sessions/plans/my-plan.md --author-cli claude --author-model claude-opus-5-5-high
 review-board dispatch my-plan
 
 # 2. 另一终端的交互式 Agent 临时加入评审
-review-board join my-plan --as claude-b --model claude-opus-4-6
+review-board join my-plan --as claude-b --model claude-opus-5-5-high
 review-board submit --ticket "<ticket>" --file /tmp/review.md
 
 # 3. 作者被唤醒后汇总、填写 verdict.md 裁决并结算收敛

@@ -148,7 +148,7 @@ subprocess.run([{sys.executable!r}, {str(BOARD_PY)!r}, 'collect', bid], env=env,
         }), encoding="utf-8")
 
         o = json.loads(run_board(
-            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg)],
+            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)],
             state_home=self.state_home,
             cwd=self.repo,
         ).stdout)
@@ -228,7 +228,7 @@ subprocess.run([{sys.executable!r}, {str(BOARD_PY)!r}, 'collect', bid], env=env,
                 "RUN_WITH_PROXY_EXPECTED_IP": "203.0.113.99",
             })
             o2 = json.loads(run_board(
-                ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg)],
+                ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)],
                 state_home=self.state_home,
                 cwd=self.repo,
             ).stdout)
@@ -286,7 +286,7 @@ open(out_file, 'w', encoding='utf-8').write(f'## 结论: 通过\\n## 快照: {{s
         }), encoding="utf-8")
 
         o = json.loads(run_board(
-            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg)],
+            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)],
             state_home=self.state_home,
             cwd=self.repo,
         ).stdout)
@@ -391,7 +391,7 @@ print(json.dumps({{'status': 'SUCCESS', 'structured_output': {{'verdict': '通�
             ["open", "--code", "--base", "main", "--head", "HEAD", "--id", "iso-code"],
         ):
             o = json.loads(run_board(
-                [*mode_args, "--expect", "1", "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg)],
+                [*mode_args, "--expect", "1", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)],
                 state_home=self.state_home,
                 cwd=dev_wt,
             ).stdout)
@@ -450,7 +450,7 @@ print(f'## 结论: 通过\\n## 快照: {snap}')
         }), encoding="utf-8")
 
         o_fb = json.loads(run_board(
-            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "fb-test", "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg_fb)],
+            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "fb-test", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_fb)],
             state_home=self.state_home,
             cwd=self.repo,
         ).stdout)

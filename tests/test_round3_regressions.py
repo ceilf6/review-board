@@ -52,7 +52,7 @@ class Round3RegressionTests(unittest.TestCase):
             },
         }), encoding="utf-8")
 
-        o = json.loads(run_board(["open", "--code", "--base", "main", "--head", "HEAD", "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg)], state_home=self.state_home, cwd=self.repo).stdout)
+        o = json.loads(run_board(["open", "--code", "--base", "main", "--head", "HEAD", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)], state_home=self.state_home, cwd=self.repo).stdout)
         bid = o["board_id"]
         bdir = Path(o["board_dir"])
         run_board(["dispatch", bid, "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
@@ -84,7 +84,7 @@ class Round3RegressionTests(unittest.TestCase):
             "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "run_with_proxy", "argv": [sys.executable, str(passer)]}},
         }), encoding="utf-8")
 
-        o = json.loads(run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg)], state_home=self.state_home, cwd=self.repo).stdout)
+        o = json.loads(run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)], state_home=self.state_home, cwd=self.repo).stdout)
         bid = o["board_id"]
         disp = json.loads(run_board(["dispatch", bid, "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo, extra_env={"REVIEW_BOARD_RWP_SCRIPT": str(silent_rwp)}).stdout)
         self.assertEqual(disp["seats"][0]["status"], "blocked:egress")
@@ -107,7 +107,7 @@ class Round3RegressionTests(unittest.TestCase):
             "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(passer)]}},
         }), encoding="utf-8")
 
-        o = json.loads(run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg)], state_home=self.state_home, cwd=self.repo).stdout)
+        o = json.loads(run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)], state_home=self.state_home, cwd=self.repo).stdout)
         bid = o["board_id"]
         run_board(["dispatch", bid, "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
 
@@ -140,13 +140,13 @@ class Round3RegressionTests(unittest.TestCase):
     def test_r2_1_to_r2_7_alias_safety_missing_review_truncated_join_dup_ref_old_cr_redact_and_unignored_repo(self) -> None:
         """Covers codex Round 2 R1, R2, R3, R4, R5, R6, and R7 end-to-end."""
         # R1: Path traversal alias rejected; pre-existing non-board directory preserved
-        bad_alias = run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "../escape", "--author-model", "claude-opus-4-6"], state_home=self.state_home, cwd=self.repo)
+        bad_alias = run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "../escape", "--author-model", "claude-opus-5-5-high"], state_home=self.state_home, cwd=self.repo)
         self.assertEqual(bad_alias.returncode, 2)
 
         preexisting = self.repo / "site/sessions/reviews/user-folder/round-01/input"
         preexisting.mkdir(parents=True, exist_ok=True)
         (preexisting / "user_notes.txt").write_text("KEEP_USER_FILE\n", encoding="utf-8")
-        refused = run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "user-folder", "--author-model", "claude-opus-4-6"], state_home=self.state_home, cwd=self.repo)
+        refused = run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "user-folder", "--author-model", "claude-opus-5-5-high"], state_home=self.state_home, cwd=self.repo)
         self.assertEqual(refused.returncode, 2)
         self.assertTrue((preexisting / "user_notes.txt").is_file())
 
@@ -182,7 +182,7 @@ class Round3RegressionTests(unittest.TestCase):
 
         # R3 + R7: Open with small max-inline-bytes (512) on unignored repo -> succeeds (only warns about gitignore), and interactive join inherits `truncated:512`!
         r_unig = run_board(
-            ["open", "--code", "--base", "main", "--head", "HEAD", "--id", "pr-unig", "--max-inline-bytes", "512", "--expect", "1", "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg)],
+            ["open", "--code", "--base", "main", "--head", "HEAD", "--id", "pr-unig", "--max-inline-bytes", "512", "--expect", "1", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)],
             state_home=self.state_home,
             cwd=clean_repo,
         )
@@ -199,7 +199,7 @@ class Round3RegressionTests(unittest.TestCase):
 
         # R2 + R5 + R4: Round 2 on clean_repo with full inline bytes -> passes -> delete review file -> check fails (`R2`); restore & close Round 2 -> open Round 3 with blocker -> `重复 R99` rejected (`R4`) -> `close --round 2` does NOT overwrite root cr-summary.md (`R5`)!
         o_r2 = json.loads(run_board(
-            ["open", "--code", "--base", "main", "--head", "HEAD", "--id", "pr-unig", "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg)],
+            ["open", "--code", "--base", "main", "--head", "HEAD", "--id", "pr-unig", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)],
             state_home=self.state_home,
             cwd=clean_repo,
         ).stdout)
@@ -228,7 +228,7 @@ class Round3RegressionTests(unittest.TestCase):
             "fallback_seats": [],
             "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(blocker_s)]}},
         }), encoding="utf-8")
-        run_board(["open", "--code", "--base", "main", "--head", "HEAD", "--id", "pr-unig", "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg_blk)], state_home=self.state_home, cwd=clean_repo)
+        run_board(["open", "--code", "--base", "main", "--head", "HEAD", "--id", "pr-unig", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_blk)], state_home=self.state_home, cwd=clean_repo)
         run_board(["dispatch", bid_u, "--poll-interval", "0.05"], state_home=self.state_home, cwd=clean_repo)
         run_board(["collect", bid_u], state_home=self.state_home, cwd=clean_repo)
 

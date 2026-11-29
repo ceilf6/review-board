@@ -103,7 +103,7 @@ class ReviewBoardCoreAcceptanceTests(unittest.TestCase):
                 "open",
                 "site/sessions/plans/2026-11-28-theme-switching.md",
                 "--author-cli", "claude",
-                "--author-model", "claude-opus-4-6",
+                "--author-model", "claude-opus-5-5-high",
                 "--reviewers-config", str(cfg_file),
                 "--timeout", "1",
             ],
@@ -155,7 +155,7 @@ print(f"## 结论: 通过\\n## 快照: {snap}\\n")
             plan_p = self.repo / f"site/sessions/plans/race-{idx}.md"
             plan_p.write_text(f"# Race {idx}\n", encoding="utf-8")
             r_open = run_board(
-                ["open", str(plan_p), "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg_file)],
+                ["open", str(plan_p), "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_file)],
                 state_home=self.state_home,
                 cwd=self.repo,
             )
@@ -177,7 +177,7 @@ print(f"## 结论: 通过\\n## 快照: {snap}\\n")
             t.start()
             time.sleep(0.17 + (idx % 3) * 0.02)
 
-            r_join = run_board(["join", bid, "--as", "b-agent", "--model", "claude-opus-4-6"], state_home=self.state_home, cwd=self.repo)
+            r_join = run_board(["join", bid, "--as", "b-agent", "--model", "claude-opus-5-5-high"], state_home=self.state_home, cwd=self.repo)
             self.assertEqual(r_join.returncode, 0, r_join.stderr)
             j_info = json.loads(r_join.stdout)
 
@@ -212,8 +212,8 @@ print(f"## 结论: 通过\\n## 快照: {snap}\\n")
             (rp / "src/app.py").write_text(f"X = {val}\n", encoding="utf-8")
             subprocess.run(["git", "-C", str(rp), "commit", "-am", "feat"], check=True, stdout=subprocess.PIPE)
 
-        o_a = json.loads(run_board(["open", "--code", "--base", "main", "--head", "HEAD", "--id", "pr-65", "--author-model", "claude-opus-4-6"], state_home=self.state_home, cwd=repo_a).stdout)
-        o_b = json.loads(run_board(["open", "--code", "--base", "main", "--head", "HEAD", "--id", "pr-65", "--author-model", "claude-opus-4-6"], state_home=self.state_home, cwd=repo_b).stdout)
+        o_a = json.loads(run_board(["open", "--code", "--base", "main", "--head", "HEAD", "--id", "pr-65", "--author-model", "claude-opus-5-5-high"], state_home=self.state_home, cwd=repo_a).stdout)
+        o_b = json.loads(run_board(["open", "--code", "--base", "main", "--head", "HEAD", "--id", "pr-65", "--author-model", "claude-opus-5-5-high"], state_home=self.state_home, cwd=repo_b).stdout)
         self.assertNotEqual(o_a["board_id"], o_b["board_id"])
 
         # Ambiguous bare alias from third directory MUST fail closed and list both candidates
@@ -250,7 +250,7 @@ print(f"## 结论: 通过\\n## 快照: {snap}\\n")
             "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(passer)]}},
         }), encoding="utf-8")
 
-        o = json.loads(run_board(["open", "--code", "--base", "main", "--head", "HEAD", "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg)], state_home=self.state_home, cwd=self.repo).stdout)
+        o = json.loads(run_board(["open", "--code", "--base", "main", "--head", "HEAD", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)], state_home=self.state_home, cwd=self.repo).stdout)
         bid = o["board_id"]
         run_board(["dispatch", bid, "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
         run_board(["collect", bid], state_home=self.state_home, cwd=self.repo)
@@ -282,7 +282,7 @@ print(f"## 结论: 请求修改\\n## 快照: {snap}\\n\\n### [R1] 缺少边界�
             "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(passer)]}},
         }), encoding="utf-8")
 
-        o1 = json.loads(run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg), "--expect", "1", "--timeout", "1"], state_home=self.state_home, cwd=self.repo).stdout)
+        o1 = json.loads(run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg), "--expect", "1", "--timeout", "1"], state_home=self.state_home, cwd=self.repo).stdout)
         bid = o1["board_id"]
         bdir = Path(o1["board_dir"])
 
@@ -298,7 +298,7 @@ print(f"## 结论: 请求修改\\n## 快照: {snap}\\n\\n### [R1] 缺少边界�
         self.assertEqual(run_board(["close", bid], state_home=self.state_home, cwd=self.repo).returncode, 0)
 
         # Round 2 is now open!
-        o2 = json.loads(run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg)], state_home=self.state_home, cwd=self.repo).stdout)
+        o2 = json.loads(run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)], state_home=self.state_home, cwd=self.repo).stdout)
         self.assertEqual(o2["round"], 2)
 
         # B submits using its Round 1 ticket!
@@ -336,7 +336,7 @@ print(f"## 结论: 请求修改\\n## 快照: {snap}\\n\\n### [R1] 极端旧浏�
             "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(reviewer)]}},
         }), encoding="utf-8")
 
-        o = json.loads(run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg)], state_home=self.state_home, cwd=self.repo).stdout)
+        o = json.loads(run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)], state_home=self.state_home, cwd=self.repo).stdout)
         bid = o["board_id"]
         bdir = Path(o["board_dir"])
         run_board(["dispatch", bid, "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
@@ -389,13 +389,13 @@ print(f"## 结论: 请求修改\\n## 快照: {snap}\\n\\n### [R1] 极端旧浏�
             "dev `127.0.0.1:8000`, doc IP `192.0.2.10`, test mail `alice@example.com`.\n",
             encoding="utf-8",
         )
-        ok_open = run_board(["open", str(safe_plan), "--author-model", "claude-opus-4-6"], state_home=self.state_home, cwd=self.repo)
+        ok_open = run_board(["open", str(safe_plan), "--author-model", "claude-opus-5-5-high"], state_home=self.state_home, cwd=self.repo)
         self.assertEqual(ok_open.returncode, 0, ok_open.stderr)
 
         leaky_plan = self.repo / "site/sessions/plans/leaky-plan.md"
         # Construct non-exempt benchmarking IP literal dynamically for scanner test
         leaky_plan.write_text("# Leaky\nDEPLOY_" + "HOST=" + "198.18" + ".0.42\n", encoding="utf-8")
-        bad_open = run_board(["open", str(leaky_plan), "--id", "leaky-board", "--author-model", "claude-opus-4-6"], state_home=self.state_home, cwd=self.repo)
+        bad_open = run_board(["open", str(leaky_plan), "--id", "leaky-board", "--author-model", "claude-opus-5-5-high"], state_home=self.state_home, cwd=self.repo)
         self.assertEqual(bad_open.returncode, 2)
         self.assertIn("deploy_host", bad_open.stderr)
 
@@ -427,7 +427,7 @@ print(f"## 结论: 请求修改\\n## 快照: {snap}\\n\\n### [R1] 极端旧浏�
             },
         }), encoding="utf-8")
 
-        o = json.loads(run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg)], state_home=self.state_home, cwd=self.repo).stdout)
+        o = json.loads(run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)], state_home=self.state_home, cwd=self.repo).stdout)
         bid = o["board_id"]
         bdir = Path(o["board_dir"])
         run_board(["dispatch", bid, "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
@@ -488,7 +488,7 @@ print(json.dumps(env, ensure_ascii=False))
             },
         }), encoding="utf-8")
 
-        o = json.loads(run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg)], state_home=self.state_home, cwd=self.repo).stdout)
+        o = json.loads(run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)], state_home=self.state_home, cwd=self.repo).stdout)
         bid = o["board_id"]
         bdir = Path(o["board_dir"])
         run_board(["dispatch", bid, "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
@@ -532,7 +532,7 @@ print(json.dumps(env, ensure_ascii=False))
         }), encoding="utf-8")
 
         o = json.loads(run_board(
-            ["open", "--code", "--snapshot", "worktree", "--base", "HEAD", "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg)],
+            ["open", "--code", "--snapshot", "worktree", "--base", "HEAD", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)],
             state_home=self.state_home,
             cwd=self.repo,
         ).stdout)
@@ -589,11 +589,11 @@ print(json.dumps(env, ensure_ascii=False))
             "fallback_seats": [],
             "seats": {
                 "claude_seat": {"kind": "command", "model": "claude-sonnet-4-6", "egress": "none", "argv": [sys.executable, str(passer)]},
-                "judgment_seat": {"kind": "command", "model": "claude-opus-4-6", "egress": "none", "argv": [sys.executable, str(judger)]},
+                "judgment_seat": {"kind": "command", "model": "claude-opus-5-5-high", "egress": "none", "argv": [sys.executable, str(judger)]},
             },
         }), encoding="utf-8")
 
-        o = json.loads(run_board(["open", "--code", "--base", "main", "--head", "HEAD", "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg)], state_home=self.state_home, cwd=self.repo).stdout)
+        o = json.loads(run_board(["open", "--code", "--base", "main", "--head", "HEAD", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)], state_home=self.state_home, cwd=self.repo).stdout)
         bid = o["board_id"]
         bdir = Path(o["board_dir"])
         run_board(["dispatch", bid, "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
@@ -659,7 +659,7 @@ print("\\n".join(lines))
         }), encoding="utf-8")
 
         # Round 1: mark item as 不触达 -> freezes as D1
-        o1 = json.loads(run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg1)], state_home=self.state_home, cwd=self.repo).stdout)
+        o1 = json.loads(run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg1)], state_home=self.state_home, cwd=self.repo).stdout)
         bid = o1["board_id"]
         bdir = Path(o1["board_dir"])
         run_board(["dispatch", bid, "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
@@ -676,7 +676,7 @@ print("\\n".join(lines))
         self.assertIn("### [D1]", (bdir / "deferred.md").read_text(encoding="utf-8"))
 
         # Round 2: 6 minor items before [R9] blocker rewording D1
-        run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg2)], state_home=self.state_home, cwd=self.repo)
+        run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg2)], state_home=self.state_home, cwd=self.repo)
         run_board(["dispatch", bid, "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
         col2 = json.loads(run_board(["collect", bid], state_home=self.state_home, cwd=self.repo).stdout)
 
