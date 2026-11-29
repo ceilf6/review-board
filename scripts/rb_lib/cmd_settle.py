@@ -1,0 +1,454 @@
+"""Handlers for `collect`, `check`, `close`, `status`, and `self-scan` subcommands."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import sys
+from typing import Any
+
+from .cmd_round import detect_author_defaults
+from .locks import (
+    BoardResolutionError,
+    atomic_write_json,
+    atomic_write_text,
+    board_lock,
+    get_state_root,
+    load_registry_unlocked,
+    read_json,
+    registry_lock,
+    resolve_board,
+    utc_now_iso,
+)
+from .parser import (
+    annotate_suspected_duplicates,
+    parse_deferred_entries,
+    parse_review_markdown,
+    parse_verdict_markdown,
+    validate_verdicts_and_convergence,
+)
+from .privacy import scan_repository_files
+from .runners import is_terminal_seat_status
+from .snapshots import SnapshotError, cleanup_snapshot_worktree, find_repo_roots, get_current_head_sha
+from .templates import (
+    append_ledgers_idempotent,
+    render_cr_summary_markdown,
+    render_inbox_markdown,
+    render_verdict_markdown,
+)
+
+
+def build_or_refresh_inbox(
+    board_dir: Path,
+    board_meta: dict[str, Any],
+    round_dir: Path,
+    round_meta: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, dict[str, str]]]:
+    round_num = int(round_meta["round"])
+    expected_snapshot_id = str(round_meta["snapshot_id"])
+    deferred_md = (board_dir / "deferred.md").read_text(encoding="utf-8") if (board_dir / "deferred.md").is_file() else ""
+    deferred_entries = parse_deferred_entries(deferred_md)
+
+    blocking_entries: list[dict[str, Any]] = []
+    non_blocking_items: list[dict[str, Any]] = []
+    overflow_items: list[dict[str, Any]] = []
+    all_items_for_dup: list[dict[str, Any]] = []
+
+    for s in round_meta.get("seats", []):
+        sid = s["seat_id"]
+        rfile = round_dir / "reviews" / f"{sid}.md"
+        if not rfile.is_file() or s.get("status") in ("blocked:egress", "timeout", "failed", "pending", "joined"):
+            if s.get("parse_state") is None and is_terminal_seat_status(str(s.get("status", ""))):
+                s["parse_state"] = "incomplete"
+            continue
+
+        parsed = parse_review_markdown(
+            rfile.read_text(encoding="utf-8", errors="replace"),
+            expected_snapshot_id=expected_snapshot_id,
+            round_num=round_num,
+            seat_id=sid,
+            seat_label=s.get("display_name", sid),
+        )
+        s["parse_state"] = parsed["seat_state"]
+        s["verdict"] = parsed["verdict"]
+        if parsed["seat_state"] == "incomplete":
+            continue
+
+        for it in parsed["items"]:
+            all_items_for_dup.append(it)
+            if it["severity"] in ("blocker", "major"):
+                it["entry_kind"] = "finding"
+                blocking_entries.append(it)
+            else:
+                non_blocking_items.append(it)
+
+        overflow_items.extend(parsed["overflow_items"])
+
+        if parsed["seat_state"] == "valid-judgment":
+            if not any(b["seat_id"] == sid for b in blocking_entries):
+                j_id = f"r{round_num:02d}-{sid.replace('-', '')}-JUDGMENT"
+                blocking_entries.append({
+                    "id": j_id,
+                    "entry_kind": "judgment",
+                    "round": round_num,
+                    "seat_id": sid,
+                    "seat_label": s.get("display_name", sid),
+                    "severity": "judgment",
+                    "title": f"席位 {s.get('display_name', sid)} 请求人工判断",
+                    "evidence": parsed.get("summary_note") or "详见该席位评审正文",
+                    "impact": "涉及产品取舍或人工判断，未裁决前不可结算",
+                    "suggestion": "请在 verdict.md 中填写 `已裁决` / `采纳` / `驳回` 或 `升级站主`",
+                    "reopen_ref": None,
+                })
+
+    annotate_suspected_duplicates(all_items_for_dup, deferred_entries)
+
+    verdict_path = round_dir / "verdict.md"
+    existing_verdicts = (
+        parse_verdict_markdown(verdict_path.read_text(encoding="utf-8"))
+        if verdict_path.is_file()
+        else {}
+    )
+
+    inbox_data = {
+        "board_id": board_meta["board_id"],
+        "round": round_num,
+        "snapshot_id": expected_snapshot_id,
+        "blocking_entries": blocking_entries,
+        "non_blocking_items": non_blocking_items,
+        "overflow_items": overflow_items,
+        "updated_at": utc_now_iso(),
+    }
+    return inbox_data, existing_verdicts
+
+
+def cmd_collect(args: argparse.Namespace) -> int:
+    state_root = get_state_root()
+    repo_hint: Path | None = None
+    try:
+        _, repo_hint = find_repo_roots(Path.cwd())
+    except SnapshotError:
+        pass
+
+    try:
+        board_id, board_dir, _ = resolve_board(args.board, repo_hint=repo_hint, state_root=state_root)
+    except BoardResolutionError as exc:
+        print(f"错误: {exc}", file=sys.stderr)
+        return 2
+
+    with board_lock(board_dir):
+        board_meta = read_json(board_dir / "board.json")
+        author_cli, _, author_session = detect_author_defaults(args, preferred_cli=str(board_meta.get("author_cli") or ""))
+        round_num = int(args.round or board_meta["current_round"])
+        round_dir = board_dir / f"round-{round_num:02d}"
+        round_file = round_dir / "round.json"
+        if not round_file.is_file():
+            print(f"错误: 未找到第 {round_num:02d} 轮: {round_file}", file=sys.stderr)
+            return 2
+
+        round_meta = read_json(round_file)
+        prev_consumed = round_meta.get("consumed_by")
+        eff_cli = author_cli or board_meta.get("author_cli") or "cli"
+        eff_session = author_session or board_meta.get("author_session") or ""
+        if prev_consumed and prev_consumed.get("session") and eff_session and prev_consumed["session"] != eff_session:
+            print(
+                f"错误: 第 {round_num:02d} 轮已被另一作者会话消费 ({prev_consumed})，禁止两个作者会话争抢同一轮。",
+                file=sys.stderr,
+            )
+            return 2
+
+        inbox_data, existing_verdicts = build_or_refresh_inbox(board_dir, board_meta, round_dir, round_meta)
+        inbox_md = render_inbox_markdown(
+            board_meta=board_meta,
+            round_meta=round_meta,
+            blocking_entries=inbox_data["blocking_entries"],
+            non_blocking_items=inbox_data["non_blocking_items"],
+            overflow_items=inbox_data["overflow_items"],
+        )
+        verdict_md = render_verdict_markdown(
+            board_meta=board_meta,
+            round_num=round_num,
+            blocking_entries=inbox_data["blocking_entries"],
+            existing_verdicts=existing_verdicts,
+        )
+
+        round_meta["consumed_by"] = {
+            "cli": eff_cli,
+            "session": eff_session,
+            "at": prev_consumed["at"] if prev_consumed else utc_now_iso(),
+        }
+        atomic_write_json(round_dir / "inbox.json", inbox_data)
+        atomic_write_text(round_dir / "inbox.md", inbox_md)
+        atomic_write_text(round_dir / "verdict.md", verdict_md)
+        atomic_write_json(round_file, round_meta)
+
+    print(json.dumps({
+        "board_id": board_id,
+        "round": round_num,
+        "inbox_md": str(round_dir / "inbox.md"),
+        "verdict_md": str(round_dir / "verdict.md"),
+        "blocking_count": len(inbox_data["blocking_entries"]),
+        "non_blocking_count": len(inbox_data["non_blocking_items"]),
+        "overflow_count": len(inbox_data["overflow_items"]),
+        "consumed_by": round_meta["consumed_by"],
+    }, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    state_root = get_state_root()
+    repo_hint: Path | None = None
+    try:
+        _, repo_hint = find_repo_roots(Path.cwd())
+    except SnapshotError:
+        pass
+
+    try:
+        _, board_dir, _ = resolve_board(args.board, repo_hint=repo_hint, state_root=state_root)
+    except BoardResolutionError as exc:
+        print(f"错误: {exc}", file=sys.stderr)
+        return 2
+
+    board_meta = read_json(board_dir / "board.json")
+    round_num = int(args.round or board_meta["current_round"])
+    round_dir = board_dir / f"round-{round_num:02d}"
+    round_meta = read_json(round_dir / "round.json")
+
+    inbox_json_path = round_dir / "inbox.json"
+    if inbox_json_path.is_file():
+        inbox_data = read_json(inbox_json_path)
+    else:
+        inbox_data, _ = build_or_refresh_inbox(board_dir, board_meta, round_dir, round_meta)
+
+    verdict_path = round_dir / "verdict.md"
+    verdicts = parse_verdict_markdown(verdict_path.read_text(encoding="utf-8")) if verdict_path.is_file() else {}
+    deferred_md = (board_dir / "deferred.md").read_text(encoding="utf-8") if (board_dir / "deferred.md").is_file() else ""
+    deferred_ids = {d["id"] for d in parse_deferred_entries(deferred_md)}
+
+    res = validate_verdicts_and_convergence(
+        board_meta=board_meta,
+        round_meta=round_meta,
+        inbox_data=inbox_data,
+        verdicts=verdicts,
+        deferred_ids=deferred_ids,
+    )
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+
+    if res["status"] == "incomplete":
+        return 2
+    if res["converged"]:
+        return 0
+    return 1
+
+
+def cmd_close(args: argparse.Namespace) -> int:
+    state_root = get_state_root()
+    repo_hint: Path | None = None
+    try:
+        _, repo_hint = find_repo_roots(Path.cwd())
+    except SnapshotError:
+        pass
+
+    try:
+        board_id, board_dir, _ = resolve_board(args.board, repo_hint=repo_hint, state_root=state_root)
+    except BoardResolutionError as exc:
+        print(f"错误: {exc}", file=sys.stderr)
+        return 2
+
+    with board_lock(board_dir):
+        board_meta = read_json(board_dir / "board.json")
+        round_num = int(args.round or board_meta["current_round"])
+        round_dir = board_dir / f"round-{round_num:02d}"
+        round_file = round_dir / "round.json"
+        round_meta = read_json(round_file)
+        closed_marker = round_dir / ".closed"
+        repo_root = Path(board_meta["repo_root"])
+
+        if not (round_dir / "inbox.json").is_file():
+            inbox_data, existing_verdicts = build_or_refresh_inbox(board_dir, board_meta, round_dir, round_meta)
+            atomic_write_json(round_dir / "inbox.json", inbox_data)
+            if not (round_dir / "verdict.md").is_file():
+                atomic_write_text(
+                    round_dir / "verdict.md",
+                    render_verdict_markdown(
+                        board_meta=board_meta,
+                        round_num=round_num,
+                        blocking_entries=inbox_data["blocking_entries"],
+                        existing_verdicts=existing_verdicts,
+                    ),
+                )
+        else:
+            inbox_data = read_json(round_dir / "inbox.json")
+
+        verdict_path = round_dir / "verdict.md"
+        verdicts = parse_verdict_markdown(verdict_path.read_text(encoding="utf-8")) if verdict_path.is_file() else {}
+        deferred_md_before = (board_dir / "deferred.md").read_text(encoding="utf-8") if (board_dir / "deferred.md").is_file() else ""
+        deferred_ids = {d["id"] for d in parse_deferred_entries(deferred_md_before)}
+
+        check_res = validate_verdicts_and_convergence(
+            board_meta=board_meta,
+            round_meta=round_meta,
+            inbox_data=inbox_data,
+            verdicts=verdicts,
+            deferred_ids=deferred_ids,
+        )
+
+        if closed_marker.is_file():
+            wt_str = round_meta.get("snapshot_worktree")
+            cleanup_info = (
+                cleanup_snapshot_worktree(repo_root, Path(wt_str), wt_str)
+                if wt_str
+                else {"cleaned": True, "status": "none"}
+            )
+            out_already: dict[str, Any] = {
+                "board_id": board_id,
+                "round": round_num,
+                "already_closed": True,
+                "check_status": check_res["status"],
+                "converged": check_res["converged"],
+                "worktree_cleanup": cleanup_info,
+            }
+            if board_meta["kind"] == "code":
+                deferred_now = (board_dir / "deferred.md").read_text(encoding="utf-8") if (board_dir / "deferred.md").is_file() else ""
+                cur_head = get_current_head_sha(repo_root)
+                cr_md = render_cr_summary_markdown(
+                    board_meta=board_meta,
+                    round_meta=round_meta,
+                    inbox_data=inbox_data,
+                    verdicts=verdicts,
+                    check_result=check_res,
+                    deferred_md=deferred_now,
+                    current_head_sha=cur_head,
+                )
+                cr_path = board_dir / "cr-summary.md"
+                atomic_write_text(cr_path, cr_md)
+                out_already["cr_summary_md"] = str(cr_path)
+            print(json.dumps(out_already, ensure_ascii=False, indent=2))
+            return 0
+
+        if check_res["status"] == "incomplete":
+            print(f"错误: {check_res['message']}", file=sys.stderr)
+            return 2
+
+        if not check_res["all_resolved"]:
+            print("错误: 尚有阻塞项或人工判断项未完成裁决，无法 close 本轮：", file=sys.stderr)
+            for err in check_res["errors"]:
+                print(f"  - {err}", file=sys.stderr)
+            return 1
+
+        crash_hook = os.environ.get("REVIEW_BOARD_CRASH_AFTER_FIRST_LEDGER", "").strip() == "1"
+        append_ledgers_idempotent(
+            board_dir=board_dir,
+            board_meta=board_meta,
+            round_meta=round_meta,
+            inbox_data=inbox_data,
+            verdicts=verdicts,
+            crash_after_first_ledger=crash_hook,
+        )
+
+        board_meta["clean_streak"] = check_res["effective_clean_streak"]
+        board_meta["converged"] = check_res["converged"]
+        board_meta["updated_at"] = utc_now_iso()
+        atomic_write_json(board_dir / "board.json", board_meta)
+
+        cr_summary_path: Path | None = None
+        if board_meta["kind"] == "code":
+            deferred_after = (board_dir / "deferred.md").read_text(encoding="utf-8") if (board_dir / "deferred.md").is_file() else ""
+            cur_head = get_current_head_sha(repo_root)
+            cr_md = render_cr_summary_markdown(
+                board_meta=board_meta,
+                round_meta=round_meta,
+                inbox_data=inbox_data,
+                verdicts=verdicts,
+                check_result=check_res,
+                deferred_md=deferred_after,
+                current_head_sha=cur_head,
+            )
+            cr_summary_path = board_dir / "cr-summary.md"
+            atomic_write_text(cr_summary_path, cr_md)
+            atomic_write_text(round_dir / "cr-summary.md", cr_md)
+
+        round_meta["sealed"] = True
+        round_meta["closed_at"] = utc_now_iso()
+        atomic_write_text(closed_marker, f"closed_at={round_meta['closed_at']}\n")
+
+        wt_str = round_meta.get("snapshot_worktree")
+        cleanup_info = (
+            cleanup_snapshot_worktree(repo_root, Path(wt_str), wt_str)
+            if wt_str
+            else {"cleaned": True, "status": "none"}
+        )
+        round_meta["worktree_cleanup"] = cleanup_info
+        atomic_write_json(round_file, round_meta)
+
+    out = {
+        "board_id": board_id,
+        "round": round_num,
+        "already_closed": False,
+        "check_status": check_res["status"],
+        "clean": check_res["clean"],
+        "converged": check_res["converged"],
+        "worktree_cleanup": cleanup_info,
+    }
+    if cr_summary_path:
+        out["cr_summary_md"] = str(cr_summary_path)
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    state_root = get_state_root()
+    if not args.board:
+        with registry_lock(state_root) as reg_file:
+            reg = load_registry_unlocked(reg_file)
+        items = []
+        for bid, entry in sorted(reg["boards"].items(), key=lambda x: x[1].get("updated_at", ""), reverse=True):
+            bdir = Path(entry.get("path", ""))
+            exists = (bdir / "board.json").is_file()
+            bmeta = read_json(bdir / "board.json") if exists else {}
+            items.append({
+                "board_id": bid,
+                "aliases": entry.get("aliases", []),
+                "kind": entry.get("kind"),
+                "repo_root": entry.get("repo_root"),
+                "current_round": bmeta.get("current_round", 0),
+                "converged": bmeta.get("converged", False),
+                "path": entry.get("path"),
+                "exists": exists,
+            })
+        print(json.dumps({"boards": items}, ensure_ascii=False, indent=2))
+        return 0
+
+    repo_hint: Path | None = None
+    try:
+        _, repo_hint = find_repo_roots(Path.cwd())
+    except SnapshotError:
+        pass
+
+    try:
+        board_id, board_dir, _ = resolve_board(args.board, repo_hint=repo_hint, state_root=state_root)
+    except BoardResolutionError as exc:
+        print(f"错误: {exc}", file=sys.stderr)
+        return 2
+
+    bmeta = read_json(board_dir / "board.json")
+    cur_round = int(args.round or bmeta.get("current_round", 0))
+    rdata = {}
+    if cur_round >= 1 and (board_dir / f"round-{cur_round:02d}/round.json").is_file():
+        rdata = read_json(board_dir / f"round-{cur_round:02d}/round.json")
+    print(json.dumps({"board_id": board_id, "board": bmeta, "current_round_detail": rdata}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_self_scan(args: argparse.Namespace) -> int:
+    target = Path(args.path or ".").resolve()
+    hits = scan_repository_files(target)
+    if hits:
+        print(f"隐私自检失败: 在 {target} 中发现 {len(hits)} 处疑似真实敏感信息：", file=sys.stderr)
+        for h in hits:
+            print(f"  - {h['source']}:{h['line']} [{h['rule']}]: {h['excerpt']}", file=sys.stderr)
+        return 1
+    print(f"隐私自检通过: {target}")
+    return 0

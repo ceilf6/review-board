@@ -1,0 +1,4 @@
+interface:
+  display_name: "Review Board"
+  short_description: "Cross-CLI multi-agent plan & code review workspace with convergence ledger"
+  default_prompt: "Use $review-board to open, dispatch, join, submit, collect, check, or close a multi-agent plan or code review round."

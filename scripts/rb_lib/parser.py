@@ -1,0 +1,527 @@
+"""Output contract parser, agy JSON translator, sort-before-truncate, and convergence rules (§5, §6)."""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Any
+
+
+VALID_VERDICTS = ("通过", "请求修改", "需人工判断")
+SEVERITY_ORDER = {
+    "blocker": 0,
+    "major": 1,
+    "minor": 2,
+    "nit": 3,
+    "out-of-scope": 4,
+}
+MAX_TOTAL_ITEMS = 8
+MAX_MINOR_NIT_ITEMS = 3
+
+DEFERRED_REASONS = (
+    "无可达代码路径",
+    "无设备环境可复现",
+    "修复成本高于风险且风险已记录",
+)
+
+VERDICT_LINE_RE = re.compile(r"^##\s*结论\s*[:：]\s*(.+?)\s*$", re.MULTILINE)
+SNAPSHOT_LINE_RE = re.compile(r"^##\s*快照\s*[:：]\s*(\S+)\s*$", re.MULTILINE)
+ITEM_HEADING_RE = re.compile(r"^###\s*\[([A-Za-z0-9_-]+)\]\s*(.+?)\s*$", re.MULTILINE)
+REOPEN_TAG_RE = re.compile(r"\[reopen\s*:\s*(D\d+)\]", re.IGNORECASE)
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def strip_ansi(text: str) -> str:
+    return ANSI_ESCAPE_RE.sub("", text).replace("\r\n", "\n")
+
+
+def translate_agy_json_to_markdown(raw_json_text: str) -> str:
+    """Parse agy `--output-format json --json-schema` envelope and render §5 Markdown (§8.1)."""
+    cleaned = raw_json_text.strip()
+    if not cleaned:
+        raise ValueError("agy 输出为空")
+    data = json.loads(cleaned)
+    if not isinstance(data, dict):
+        raise ValueError("agy JSON 顶层不是对象")
+
+    # Unwrap Antigravity CLI envelope (`{"status": "SUCCESS", "structured_output": {...}}`)
+    if "structured_output" in data and isinstance(data["structured_output"], dict):
+        if data.get("status") not in (None, "SUCCESS"):
+            raise ValueError(f"agy 执行状态异常: {data.get('status')}")
+        payload = data["structured_output"]
+    elif "response" in data and isinstance(data["response"], str) and "verdict" not in data:
+        payload = json.loads(data["response"])
+    else:
+        payload = data
+
+    if not isinstance(payload, dict):
+        raise ValueError("agy structured_output 不是对象")
+
+    verdict = str(payload.get("verdict") or "").strip()
+    snapshot = str(payload.get("snapshot") or "").strip()
+    findings = payload.get("findings")
+    if verdict not in VALID_VERDICTS:
+        raise ValueError(f"agy verdict 非法: {verdict!r}")
+    if not snapshot:
+        raise ValueError("agy snapshot 缺失")
+    if not isinstance(findings, list):
+        raise ValueError("agy findings 不是数组")
+
+    lines = [
+        f"## 结论: {verdict}",
+        f"## 快照: {snapshot}",
+        "",
+    ]
+    summary = str(payload.get("summary") or "").strip()
+    if summary:
+        lines.append(summary)
+        lines.append("")
+
+    for idx, item in enumerate(findings, start=1):
+        if not isinstance(item, dict):
+            raise ValueError(f"agy finding #{idx} 不是对象")
+        title = str(item.get("title") or "").strip()
+        sev = str(item.get("severity") or "").strip().lower()
+        evidence = str(item.get("evidence") or "").strip()
+        impact = str(item.get("impact") or "").strip()
+        suggestion = str(item.get("suggestion") or "").strip()
+        if not title or sev not in SEVERITY_ORDER:
+            raise ValueError(f"agy finding #{idx} 缺少合法 title 或 severity: {sev!r}")
+        lines.extend([
+            f"### [R{idx}] {title}",
+            f"- 严重度: {sev}",
+            f"- 依据: {evidence or '无'}",
+            f"- 影响: {impact or '无'}",
+            f"- 建议: {suggestion or '无'}",
+            "",
+        ])
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _extract_field(block: str, label: str) -> str:
+    pat = re.compile(rf"^\s*-\s*{label}\s*[:：]\s*(.+?)\s*$", re.MULTILINE)
+    m = pat.search(block)
+    return m.group(1).strip() if m else ""
+
+
+def parse_review_markdown(
+    text: str,
+    *,
+    expected_snapshot_id: str,
+    round_num: int,
+    seat_id: str,
+    seat_label: str,
+) -> dict[str, Any]:
+    """Parse a single seat review file into structured state + sorted/truncated items (§5, §6.3)."""
+    cleaned = strip_ansi(text).strip()
+    if not cleaned:
+        return {
+            "seat_state": "incomplete",
+            "reason": "empty_output",
+            "verdict": None,
+            "snapshot_id": None,
+            "items": [],
+            "overflow_items": [],
+            "warnings": ["输出为空"],
+        }
+
+    m_verdict = VERDICT_LINE_RE.search(cleaned)
+    if not m_verdict:
+        return {
+            "seat_state": "incomplete",
+            "reason": "missing_verdict_header",
+            "verdict": None,
+            "snapshot_id": None,
+            "items": [],
+            "overflow_items": [],
+            "warnings": ["缺少合法 `## 结论:` 行"],
+        }
+    verdict = m_verdict.group(1).strip()
+    if verdict not in VALID_VERDICTS:
+        return {
+            "seat_state": "incomplete",
+            "reason": f"invalid_verdict:{verdict}",
+            "verdict": verdict,
+            "snapshot_id": None,
+            "items": [],
+            "overflow_items": [],
+            "warnings": [f"非法结论枚举: {verdict}"],
+        }
+
+    m_snap = SNAPSHOT_LINE_RE.search(cleaned)
+    if not m_snap:
+        return {
+            "seat_state": "incomplete",
+            "reason": "missing_snapshot_header",
+            "verdict": verdict,
+            "snapshot_id": None,
+            "items": [],
+            "overflow_items": [],
+            "warnings": ["缺少 `## 快照:` 行"],
+        }
+    snap_id = m_snap.group(1).strip()
+    if snap_id != expected_snapshot_id:
+        return {
+            "seat_state": "incomplete",
+            "reason": f"snapshot_mismatch:{snap_id}!={expected_snapshot_id}",
+            "verdict": verdict,
+            "snapshot_id": snap_id,
+            "items": [],
+            "overflow_items": [],
+            "warnings": [f"快照 ID 不匹配: 收到 {snap_id}，期望 {expected_snapshot_id}"],
+        }
+
+    # Strip the two header lines to inspect body
+    body_wo_headers = VERDICT_LINE_RE.sub("", SNAPSHOT_LINE_RE.sub("", cleaned, count=1), count=1).strip()
+
+    matches = list(ITEM_HEADING_RE.finditer(cleaned))
+    raw_items: list[dict[str, Any]] = []
+    seat_compact = seat_id.replace("-", "")
+    warnings: list[str] = []
+
+    if matches:
+        for idx, m in enumerate(matches):
+            local_code = m.group(1).strip()
+            title = m.group(2).strip()
+            start = m.end()
+            end = matches[idx + 1].start() if idx + 1 < len(matches) else len(cleaned)
+            block = cleaned[start:end].strip()
+            sev = _extract_field(block, "严重度").lower()
+            unparsed_flag = False
+            if sev not in SEVERITY_ORDER:
+                warnings.append(f"条目 [{local_code}] 严重度 `{sev}` 非法，按 major 待人工处理")
+                sev = "major"
+                unparsed_flag = True
+            reopen_m = REOPEN_TAG_RE.search(title)
+            stable_id = f"r{round_num:02d}-{seat_compact}-{local_code}"
+            raw_items.append({
+                "id": stable_id,
+                "round": round_num,
+                "seat_id": seat_id,
+                "seat_label": seat_label,
+                "local_id": local_code,
+                "title": title,
+                "severity": sev,
+                "evidence": _extract_field(block, "依据") or block,
+                "impact": _extract_field(block, "影响"),
+                "suggestion": _extract_field(block, "建议"),
+                "reopen_ref": reopen_m.group(1).upper() if reopen_m else None,
+                "unparsed": unparsed_flag,
+                "raw_block": f"### [{local_code}] {title}\n{block}".strip(),
+                "original_order": idx,
+            })
+    elif body_wo_headers and verdict in ("请求修改", "需人工判断"):
+        # Unparsed non-empty body -> keep verbatim as 1 item (§5: 宁可吵，不可静默丢)
+        stable_id = f"r{round_num:02d}-{seat_compact}-UNPARSED"
+        raw_items.append({
+            "id": stable_id,
+            "round": round_num,
+            "seat_id": seat_id,
+            "seat_label": seat_label,
+            "local_id": "UNPARSED",
+            "title": "未按条目结构化输出的评审正文（待人工阅读）",
+            "severity": "major" if verdict == "请求修改" else "minor",
+            "evidence": body_wo_headers,
+            "impact": "格式未按 ### [R1] 契约拆分，整段保留防漏",
+            "suggestion": "请人工阅读原文并给出裁决",
+            "reopen_ref": None,
+            "unparsed": True,
+            "raw_block": body_wo_headers,
+            "original_order": 0,
+        })
+    elif not body_wo_headers and verdict == "请求修改":
+        return {
+            "seat_state": "incomplete",
+            "reason": "changes_requested_without_items",
+            "verdict": verdict,
+            "snapshot_id": snap_id,
+            "items": [],
+            "overflow_items": [],
+            "warnings": ["结论为请求修改但未提供任何条目或正文"],
+        }
+
+    # Sort BEFORE truncation (§5): blocker > major > minor > nit > out-of-scope
+    sorted_items = sorted(raw_items, key=lambda it: (SEVERITY_ORDER[it["severity"]], it["original_order"]))
+
+    kept_items: list[dict[str, Any]] = []
+    overflow_items: list[dict[str, Any]] = []
+    minor_nit_count = 0
+
+    for it in sorted_items:
+        sev = it["severity"]
+        if sev in ("blocker", "major"):
+            # Never truncate blocker/major (§5)
+            kept_items.append(it)
+            continue
+        if sev == "out-of-scope":
+            kept_items.append(it)
+            continue
+        # minor / nit budget: <= 3 minor+nit AND total non-out-of-scope <= 8
+        active_count = sum(1 for k in kept_items if k["severity"] != "out-of-scope")
+        if minor_nit_count < MAX_MINOR_NIT_ITEMS and active_count < MAX_TOTAL_ITEMS:
+            minor_nit_count += 1
+            kept_items.append(it)
+        else:
+            overflow_items.append(it)
+
+    blocking_count = sum(1 for k in kept_items if k["severity"] in ("blocker", "major"))
+    if blocking_count > MAX_TOTAL_ITEMS:
+        warnings.append(f"阻塞项数量 ({blocking_count}) 超出单席位 8 条预算，已按规则全量保留未截断")
+    if overflow_items:
+        warnings.append(f"已按严重度预算截断 {len(overflow_items)} 条 minor/nit，原文保留在 inbox.md 末尾")
+
+    # Determine 4-state seat status (§5 table)
+    if verdict == "需人工判断":
+        seat_state = "valid-judgment"
+    elif verdict == "请求修改" or blocking_count > 0:
+        seat_state = "valid-issues"
+    else:
+        seat_state = "valid-pass"
+
+    return {
+        "seat_state": seat_state,
+        "reason": "ok",
+        "verdict": verdict,
+        "snapshot_id": snap_id,
+        "summary_note": body_wo_headers if (verdict == "需人工判断" and not matches) else "",
+        "items": kept_items,
+        "overflow_items": overflow_items,
+        "warnings": warnings,
+    }
+
+
+TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_./:-]{2,}|[\u4e00-\u9fff]{2,}")
+STOPWORDS = frozenset({
+    "方案", "代码", "问题", "建议", "修改", "需要", "可能", "如果", "没有", "一个", "文件", "行号", "导致", "处理",
+    "the", "and", "for", "with", "that", "this", "from", "should", "when", "into",
+})
+
+
+def _significant_tokens(text: str) -> set[str]:
+    tokens: set[str] = set()
+    for raw in TOKEN_RE.findall(text.lower()):
+        if raw in STOPWORDS:
+            continue
+        if re.fullmatch(r"[\u4e00-\u9fff]{4,}", raw):
+            # Add Chinese 2-character bigrams so reworded phrases sharing core domain nouns match reliably
+            for i in range(len(raw) - 1):
+                bg = raw[i : i + 2]
+                if bg not in STOPWORDS:
+                    tokens.add(bg)
+        tokens.add(raw)
+    return tokens
+
+
+def parse_deferred_entries(deferred_md: str) -> list[dict[str, str]]:
+    """Extract D1, D2... entries from deferred.md."""
+    entries: list[dict[str, str]] = []
+    pat = re.compile(r"^###\s*\[(D\d+)\]\s*(.+?)\s*$", re.MULTILINE)
+    matches = list(pat.finditer(deferred_md))
+    for idx, m in enumerate(matches):
+        did = m.group(1)
+        title = m.group(2)
+        start = m.end()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(deferred_md)
+        body = deferred_md[start:end].strip()
+        entries.append({"id": did, "title": title, "body": body})
+    return entries
+
+
+def annotate_suspected_duplicates(items: list[dict[str, Any]], deferred_entries: list[dict[str, str]]) -> None:
+    """Flag items that overlap frozen deferred entries without `[reopen:Dk]` (§5)."""
+    if not deferred_entries:
+        return
+    def_tokens = [
+        (d["id"], _significant_tokens(d["title"] + " " + d["body"]))
+        for d in deferred_entries
+    ]
+    for it in items:
+        if it.get("reopen_ref"):
+            it["suspected_duplicate_of"] = None
+            continue
+        it_toks = _significant_tokens(it["title"] + " " + it.get("evidence", ""))
+        best_id = None
+        best_overlap = 0
+        for did, dtoks in def_tokens:
+            overlap = len(it_toks & dtoks)
+            if overlap >= 2 and overlap > best_overlap:
+                best_overlap = overlap
+                best_id = did
+        it["suspected_duplicate_of"] = best_id
+
+
+VERDICT_SECTION_RE = re.compile(r"^###\s+(\S+)\s*$", re.MULTILINE)
+DUPLICATE_VERDICT_RE = re.compile(r"^重复\s+([A-Za-z0-9_-]+)\s*$")
+
+
+def parse_verdict_markdown(verdict_md: str) -> dict[str, dict[str, str]]:
+    """Parse round-NN/verdict.md into `{entry_id: {decision, reason_category, note}}`."""
+    if not verdict_md.strip():
+        return {}
+    result: dict[str, dict[str, str]] = {}
+    matches = list(VERDICT_SECTION_RE.finditer(verdict_md))
+    for idx, m in enumerate(matches):
+        entry_id = m.group(1).strip()
+        start = m.end()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(verdict_md)
+        block = verdict_md[start:end]
+        decision = _extract_field(block, "裁决")
+        category = _extract_field(block, "理由类别")
+        note = _extract_field(block, "说明")
+        result[entry_id] = {
+            "decision": decision,
+            "reason_category": category,
+            "note": note,
+        }
+    return result
+
+
+def validate_verdicts_and_convergence(
+    *,
+    board_meta: dict[str, Any],
+    round_meta: dict[str, Any],
+    inbox_data: dict[str, Any],
+    verdicts: dict[str, dict[str, str]],
+    deferred_ids: set[str],
+) -> dict[str, Any]:
+    """Evaluate blocking item verdicts, valid-judgment settlement, quorum, and convergence (§5, §6)."""
+    kind = board_meta["kind"]
+    seats: list[dict[str, Any]] = round_meta.get("seats", [])
+    valid_seats = [
+        s for s in seats
+        if s.get("parse_state") in ("valid-pass", "valid-issues", "valid-judgment")
+    ]
+
+    if not valid_seats:
+        return {
+            "status": "incomplete",
+            "message": "评审未完成：本轮没有任何有效席位报告（全员超时、失败或出口拦截）",
+            "quorum_met": False,
+            "all_resolved": False,
+            "clean": False,
+            "converged": False,
+            "unresolved_ids": [],
+            "errors": ["全员 incomplete，禁止判定 clean 或结算"],
+        }
+
+    errors: list[str] = []
+    unresolved_ids: list[str] = []
+    new_blocking_count = 0
+
+    required_entries: list[dict[str, Any]] = list(inbox_data.get("blocking_entries", []))
+    for entry in required_entries:
+        eid = entry["id"]
+        entry_kind = entry.get("entry_kind", "finding")  # finding | judgment
+        v = verdicts.get(eid)
+        if not v or not v["decision"] or v["decision"] == "待填写":
+            unresolved_ids.append(eid)
+            errors.append(f"未裁决条目: {eid} ({entry.get('title', '')})")
+            continue
+
+        dec = v["decision"].strip()
+        cat = v["reason_category"].strip()
+        note = v["note"].strip()
+        dup_m = DUPLICATE_VERDICT_RE.match(dec)
+
+        if dup_m:
+            ref_id = dup_m.group(1)
+            if ref_id.upper().startswith("D") and ref_id.upper() not in deferred_ids:
+                unresolved_ids.append(eid)
+                errors.append(f"{eid}: 裁决引用了不存在的冻结编号 `{ref_id}`")
+            # Duplicate of prior frozen/rejected item without new evidence does NOT block clean (§5, §6.5)
+            continue
+
+        if entry_kind == "judgment":
+            if dec not in ("已裁决", "采纳", "驳回", "升级站主"):
+                unresolved_ids.append(eid)
+                errors.append(f"{eid}: `需人工判断` 席位裁决必须为 `采纳 | 驳回 | 已裁决 | 升级站主`，当前为 `{dec}`")
+            elif not note or note == "待填写":
+                unresolved_ids.append(eid)
+                errors.append(f"{eid}: 请在 `说明` 中填写裁决依据或提交给站主的问题摘要")
+            elif dec == "升级站主":
+                # Explicitly escalated to owner -> still unsettled until owner decides!
+                unresolved_ids.append(eid)
+                errors.append(f"{eid}: 已标记 `升级站主`，待站主拍板后再结算")
+            continue
+
+        # Standard blocker / major finding
+        new_blocking_count += 1
+        if dec in ("采纳", "驳回"):
+            if not note or note == "待填写":
+                unresolved_ids.append(eid)
+                errors.append(f"{eid}: 裁决为 `{dec}` 时必须填写非空 `说明`")
+        elif dec == "不触达":
+            if cat not in DEFERRED_REASONS:
+                unresolved_ids.append(eid)
+                errors.append(
+                    f"{eid}: 裁决为 `不触达` 时 `理由类别` 必须三选一 ({' / '.join(DEFERRED_REASONS)})，当前为 `{cat}`"
+                )
+            elif not note or note == "待填写":
+                unresolved_ids.append(eid)
+                errors.append(f"{eid}: 裁决为 `不触达` 时必须在 `说明` 中给出具体原因")
+        else:
+            unresolved_ids.append(eid)
+            errors.append(f"{eid}: 未知裁决类型 `{dec}`（允许：采纳 | 驳回 | 不触达 | 重复 D<n>）")
+
+    all_resolved = len(unresolved_ids) == 0 and len(errors) == 0
+
+    # Quorum check (§6.5 & §2.2 delivered scope)
+    if kind == "plan":
+        quorum_met = len(valid_seats) >= 1
+    else:
+        indep_full_pass = [
+            s for s in valid_seats
+            if s.get("independence") == "independent"
+            and s.get("parse_state") == "valid-pass"
+            and s.get("verdict") == "通过"
+            and s.get("delivered") == "full"
+        ]
+        quorum_met = len(indep_full_pass) >= 1
+
+    has_unsettled_judgment = any(
+        e.get("entry_kind") == "judgment" and e["id"] in unresolved_ids
+        for e in required_entries
+    )
+    clean = all_resolved and new_blocking_count == 0 and quorum_met and (not has_unsettled_judgment)
+
+    prior_clean_streak = int(board_meta.get("clean_streak", 0))
+    effective_streak = (prior_clean_streak + 1) if clean else 0
+    require_clean = int(board_meta.get("require_clean", 1))
+    max_rounds = int(board_meta.get("max_rounds", 4))
+    current_round = int(round_meta["round"])
+
+    converged = clean and effective_streak >= require_clean
+    reached_max_rounds = (not converged) and current_round >= max_rounds
+
+    if not all_resolved:
+        status = "needs_verdict"
+        msg = f"存在 {len(unresolved_ids)} 条未完成裁决或需人工拍板项"
+    elif converged:
+        status = "converged"
+        msg = f"可收敛（连续 clean {effective_streak}/{require_clean} 轮）"
+    elif reached_max_rounds:
+        status = "max_rounds_reached"
+        msg = f"已达轮次上限 ({current_round}/{max_rounds})，停止自动派发，需人工决断"
+    elif clean:
+        status = "clean_continue"
+        msg = f"本轮 clean ({effective_streak}/{require_clean})，还需继续验证轮次"
+    elif not quorum_met and kind == "code" and new_blocking_count == 0:
+        status = "missing_independent_quorum"
+        msg = "本轮虽无新增阻塞项，但缺少满足全量 diff 范围的跨厂商独立席位（independent）『通过』结论，不可判定独立 CR 通过"
+    else:
+        status = "resolved_need_next_round"
+        msg = f"本轮 {new_blocking_count} 条阻塞项已全部裁决；请按裁决更新标的并开启下一轮复审"
+
+    return {
+        "status": status,
+        "message": msg,
+        "quorum_met": quorum_met,
+        "all_resolved": all_resolved,
+        "new_blocking_count": new_blocking_count,
+        "clean": clean,
+        "effective_clean_streak": effective_streak,
+        "converged": converged,
+        "reached_max_rounds": reached_max_rounds,
+        "unresolved_ids": unresolved_ids,
+        "errors": errors,
+    }

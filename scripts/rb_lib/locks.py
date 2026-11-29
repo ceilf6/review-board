@@ -1,0 +1,245 @@
+"""Atomic file I/O, lock hierarchy, global board registry, and submission tickets."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import fcntl
+import json
+import os
+from pathlib import Path
+import secrets
+from typing import Any, Iterator
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def get_state_root() -> Path:
+    override = os.environ.get("REVIEW_BOARD_HOME", "").strip()
+    if override:
+        root = Path(override).expanduser().resolve()
+    else:
+        root = (Path.home() / ".review-board").resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def atomic_write_bytes(path: Path, data: bytes, mode: int | None = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    part = path.parent / f"{path.name}.{os.getpid()}.{secrets.token_hex(3)}.part"
+    try:
+        with open(part, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if mode is not None:
+            os.chmod(part, mode)
+        os.replace(part, path)
+    finally:
+        if part.exists():
+            try:
+                part.unlink()
+            except OSError:
+                pass
+
+
+def atomic_write_text(path: Path, text: str, mode: int | None = None) -> None:
+    atomic_write_bytes(path, text.encode("utf-8"), mode=mode)
+
+
+def atomic_write_json(path: Path, payload: Any, mode: int | None = None) -> None:
+    text = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=False) + "\n"
+    atomic_write_text(path, text, mode=mode)
+
+
+def read_json(path: Path) -> Any:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+@contextmanager
+def file_lock(lock_path: Path) -> Iterator[None]:
+    """Acquire an exclusive fcntl.flock on lock_path."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+@contextmanager
+def registry_lock(state_root: Path | None = None) -> Iterator[Path]:
+    root = state_root or get_state_root()
+    with file_lock(root / ".registry.lock"):
+        yield root / "boards.json"
+
+
+@contextmanager
+def board_lock(board_dir: Path) -> Iterator[None]:
+    with file_lock(board_dir / ".lock"):
+        yield
+
+
+@contextmanager
+def seal_and_board_lock(round_dir: Path, board_dir: Path) -> Iterator[None]:
+    """Enforce strict lock hierarchy: .seal.lock -> <board>/.lock (§3.2)."""
+    with file_lock(round_dir / ".seal.lock"):
+        with file_lock(board_dir / ".lock"):
+            yield
+
+
+def generate_board_id(existing: dict[str, Any]) -> str:
+    for _ in range(64):
+        candidate = secrets.token_hex(4)
+        if candidate not in existing:
+            return candidate
+    raise RuntimeError("Failed to allocate unique 8-hex board_id")
+
+
+def load_registry_unlocked(reg_file: Path) -> dict[str, Any]:
+    if not reg_file.is_file():
+        return {"boards": {}}
+    data = read_json(reg_file)
+    if not isinstance(data, dict) or not isinstance(data.get("boards"), dict):
+        return {"boards": {}}
+    return data
+
+
+def register_board(
+    board_dir: Path,
+    alias: str,
+    repo_root: Path,
+    kind: str,
+    forced_board_id: str | None = None,
+    state_root: Path | None = None,
+) -> dict[str, Any]:
+    """Register or update a board in ~/.review-board/boards.json under .registry.lock."""
+    board_dir_str = str(board_dir.resolve())
+    repo_root_str = str(repo_root.resolve())
+    with registry_lock(state_root) as reg_file:
+        reg = load_registry_unlocked(reg_file)
+        boards = reg["boards"]
+        for bid, entry in boards.items():
+            if entry.get("path") == board_dir_str:
+                aliases = list(entry.get("aliases") or [])
+                if alias and alias not in aliases:
+                    aliases.append(alias)
+                entry["aliases"] = aliases
+                entry["updated_at"] = utc_now_iso()
+                atomic_write_json(reg_file, reg, mode=0o600)
+                return {"board_id": bid, **entry}
+
+        bid = forced_board_id if (forced_board_id and forced_board_id not in boards) else generate_board_id(boards)
+        now = utc_now_iso()
+        entry = {
+            "path": board_dir_str,
+            "repo_root": repo_root_str,
+            "aliases": [alias] if alias else [],
+            "kind": kind,
+            "created_at": now,
+            "updated_at": now,
+        }
+        boards[bid] = entry
+        atomic_write_json(reg_file, reg, mode=0o600)
+        return {"board_id": bid, **entry}
+
+
+class BoardResolutionError(RuntimeError):
+    """Raised when a board reference is missing or ambiguous."""
+
+
+def resolve_board(
+    ref: str,
+    repo_hint: Path | None = None,
+    state_root: Path | None = None,
+) -> tuple[str, Path, dict[str, Any]]:
+    """Resolve board_id, path, or human alias to (board_id, board_dir, entry).
+
+    When an alias matches multiple boards and repo_hint does not disambiguate,
+    raises BoardResolutionError listing all candidates (board_id, repo_root, created_at).
+    """
+    ref_clean = ref.strip()
+    if not ref_clean:
+        raise BoardResolutionError("讨论区标识不能为空")
+
+    direct_path = Path(ref_clean).expanduser()
+    if direct_path.is_dir() and (direct_path / "board.json").is_file():
+        bmeta = read_json(direct_path / "board.json")
+        return str(bmeta["board_id"]), direct_path.resolve(), bmeta
+
+    with registry_lock(state_root) as reg_file:
+        reg = load_registry_unlocked(reg_file)
+        boards = reg["boards"]
+
+    if ref_clean in boards:
+        entry = boards[ref_clean]
+        bdir = Path(entry["path"])
+        if not (bdir / "board.json").is_file():
+            raise BoardResolutionError(f"讨论区目录不存在或已损坏: {bdir}")
+        return ref_clean, bdir, entry
+
+    # Support `<repo_name>:<alias>` explicit disambiguation as well
+    repo_name_filter = None
+    alias_key = ref_clean
+    if ":" in ref_clean and not Path(ref_clean).is_absolute():
+        prefix, rest = ref_clean.split(":", 1)
+        if prefix and rest:
+            repo_name_filter = prefix
+            alias_key = rest
+
+    matches: list[tuple[str, dict[str, Any]]] = []
+    for bid, entry in boards.items():
+        aliases = entry.get("aliases") or []
+        if alias_key in aliases:
+            bdir = Path(entry.get("path", ""))
+            if (bdir / "board.json").is_file():
+                if repo_name_filter and Path(entry.get("repo_root", "")).name != repo_name_filter:
+                    continue
+                matches.append((bid, entry))
+
+    if not matches:
+        raise BoardResolutionError(f"未找到讨论区: {ref_clean}")
+
+    if len(matches) == 1:
+        bid, entry = matches[0]
+        return bid, Path(entry["path"]), entry
+
+    if repo_hint is not None:
+        hint_str = str(repo_hint.resolve())
+        scoped = [(bid, e) for bid, e in matches if e.get("repo_root") == hint_str]
+        if len(scoped) == 1:
+            bid, entry = scoped[0]
+            return bid, Path(entry["path"]), entry
+
+    lines = [f"别名 '{ref_clean}' 命中多个讨论区，请改用唯一 board_id（或 --repo <path>）："]
+    for bid, entry in sorted(matches, key=lambda x: x[1].get("created_at", "")):
+        lines.append(
+            f"  - board_id={bid}  repo={entry.get('repo_root')}  created_at={entry.get('created_at')}  path={entry.get('path')}"
+        )
+    raise BoardResolutionError("\n".join(lines))
+
+
+def make_ticket(board_id: str, round_num: int, seat_id: str) -> tuple[str, str]:
+    secret = secrets.token_hex(8)
+    ticket = f"{board_id}.{round_num:02d}.{seat_id}.{secret}"
+    return ticket, secret
+
+
+def parse_ticket(ticket: str) -> tuple[str, int, str, str]:
+    parts = ticket.strip().split(".")
+    if len(parts) != 4:
+        raise ValueError(f"无效的提交凭据格式: {ticket}")
+    board_id, round_str, seat_id, secret = parts
+    try:
+        round_num = int(round_str, 10)
+    except ValueError as exc:
+        raise ValueError(f"凭据轮次号无效: {ticket}") from exc
+    if not board_id or round_num < 1 or not seat_id.startswith("seat-") or not secret:
+        raise ValueError(f"凭据字段不合法: {ticket}")
+    return board_id, round_num, seat_id, secret

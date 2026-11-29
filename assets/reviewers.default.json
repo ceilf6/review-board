@@ -1,0 +1,35 @@
+{
+  "default_seats": ["codex", "agy"],
+  "fallback_seats": ["dsh"],
+  "seats": {
+    "codex": {
+      "kind": "codex",
+      "cli": "codex",
+      "model": "gpt-6.2-astra",
+      "egress": "run_with_proxy",
+      "format": "markdown"
+    },
+    "agy": {
+      "kind": "agy",
+      "cli": "agy",
+      "model": "gemini-4-carbon-high",
+      "effort": "high",
+      "egress": "run_with_proxy",
+      "format": "agy-json"
+    },
+    "dsh": {
+      "kind": "dsh",
+      "cli": "dsh",
+      "model": "deepseek-flash",
+      "egress": "run_with_proxy",
+      "format": "markdown"
+    },
+    "claude": {
+      "kind": "claude",
+      "cli": "claude",
+      "model": "claude-opus-4-6",
+      "egress": "run_with_proxy",
+      "format": "markdown"
+    }
+  }
+}

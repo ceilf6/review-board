@@ -1,0 +1,449 @@
+"""Repository discovery, SHA/worktree snapshots, binary patch apply, and safe cleanup (§2, §3)."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+from typing import Any
+
+
+class SnapshotError(RuntimeError):
+    """Raised when snapshot creation or git validation fails."""
+
+
+class DirtyWorktreeError(SnapshotError):
+    """Raised when code mode selects 'commits' on a dirty working tree without confirmation."""
+
+
+def _run_git(cwd: Path, args: list[str], input_bytes: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
+        ["git", "-C", str(cwd), *args],
+        input=input_bytes,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+
+
+def find_repo_roots(cwd: Path) -> tuple[Path, Path]:
+    """Return (live_worktree_toplevel, main_worktree_root) using --git-common-dir (§3)."""
+    p_top = _run_git(cwd, ["rev-parse", "--show-toplevel"])
+    if p_top.returncode != 0:
+        raise SnapshotError(f"当前目录不在 Git 仓库中: {cwd}\n{p_top.stderr.decode('utf-8', 'replace').strip()}")
+    live_top = Path(p_top.stdout.decode("utf-8").strip()).resolve()
+
+    p_common = _run_git(cwd, ["rev-parse", "--git-common-dir"])
+    if p_common.returncode != 0:
+        raise SnapshotError(f"无法解析 git-common-dir: {p_common.stderr.decode('utf-8', 'replace').strip()}")
+    raw_common = p_common.stdout.decode("utf-8").strip()
+    common_dir = (Path(raw_common) if Path(raw_common).is_absolute() else (cwd / raw_common)).resolve()
+    main_root = common_dir.parent.resolve()
+    return live_top, main_root
+
+
+def is_git_ignored(main_root: Path, target_path: Path) -> bool:
+    """Use `git check-ignore -q` so `.gitignore`, `.git/info/exclude`, and global excludes all count (§3)."""
+    probe = target_path.resolve()
+    res = _run_git(main_root, ["check-ignore", "-q", str(probe)])
+    return res.returncode == 0
+
+
+def compute_board_base_dir(
+    main_root: Path,
+    live_top: Path,
+    kind: str,
+    plan_paths: list[Path],
+) -> Path:
+    """Resolve `<main_root>/.../sessions/reviews` per §3 location rules."""
+    if kind == "plan" and plan_paths:
+        first_plan = plan_paths[0].resolve()
+        for base_candidate in (live_top, main_root):
+            try:
+                rel = first_plan.relative_to(base_candidate)
+            except ValueError:
+                continue
+            parts = rel.parts
+            for idx in range(len(parts) - 1):
+                if parts[idx] == "sessions" and idx + 1 < len(parts) and parts[idx + 1] == "plans":
+                    prefix = Path(*parts[:idx]) if idx > 0 else Path()
+                    return (main_root / prefix / "sessions" / "reviews").resolve()
+    return (main_root / "sessions" / "reviews").resolve()
+
+
+def chmod_readonly_recursive(root: Path) -> None:
+    """Strip write permissions bottom-up (`chmod -R a-w`) so reviewers cannot mutate snapshot worktrees."""
+    if not root.exists():
+        return
+    write_bits = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH
+    for dirpath, dirnames, filenames in os.walk(root, topdown=False):
+        dp = Path(dirpath)
+        for fname in filenames:
+            fp = dp / fname
+            if fp.is_symlink():
+                continue
+            mode = stat.S_IMODE(os.lstat(fp).st_mode)
+            os.chmod(fp, mode & ~write_bits)
+        for dname in dirnames:
+            sub = dp / dname
+            if sub.is_symlink():
+                continue
+            mode = stat.S_IMODE(os.lstat(sub).st_mode)
+            os.chmod(sub, mode & ~write_bits)
+    if not root.is_symlink():
+        mode = stat.S_IMODE(os.lstat(root).st_mode)
+        os.chmod(root, mode & ~write_bits)
+
+
+def chmod_owner_writable_recursive(root: Path) -> None:
+    """Restore owner write permission top-down (`chmod -R u+w`) prior to git worktree removal."""
+    if not root.exists():
+        return
+    if not root.is_symlink():
+        mode = stat.S_IMODE(os.lstat(root).st_mode)
+        os.chmod(root, mode | stat.S_IWUSR)
+    for dirpath, dirnames, filenames in os.walk(root, topdown=True):
+        dp = Path(dirpath)
+        for dname in dirnames:
+            sub = dp / dname
+            if sub.is_symlink():
+                continue
+            mode = stat.S_IMODE(os.lstat(sub).st_mode)
+            os.chmod(sub, mode | stat.S_IWUSR)
+        for fname in filenames:
+            fp = dp / fname
+            if fp.is_symlink():
+                continue
+            mode = stat.S_IMODE(os.lstat(fp).st_mode)
+            os.chmod(fp, mode | stat.S_IWUSR)
+
+
+def list_git_worktrees(repo_root: Path) -> dict[Path, dict[str, Any]]:
+    """Parse `git worktree list --porcelain` keyed by resolved worktree path."""
+    res = _run_git(repo_root, ["worktree", "list", "--porcelain"])
+    if res.returncode != 0:
+        return {}
+    entries: dict[Path, dict[str, Any]] = {}
+    current_path: Path | None = None
+    current_info: dict[str, Any] = {}
+    for line in res.stdout.decode("utf-8", "replace").splitlines():
+        if not line.strip():
+            if current_path is not None:
+                entries[current_path] = current_info
+            current_path = None
+            current_info = {}
+            continue
+        if line.startswith("worktree "):
+            raw_p = line[len("worktree ") :].strip()
+            p = Path(raw_p)
+            current_path = p.resolve() if p.exists() else Path(os.path.abspath(raw_p))
+            current_info = {"raw_path": raw_p, "locked": False}
+        elif line == "locked" or line.startswith("locked "):
+            current_info["locked"] = True
+        elif line.startswith("HEAD "):
+            current_info["head"] = line[5:].strip()
+    if current_path is not None:
+        entries[current_path] = current_info
+    return entries
+
+
+def cleanup_snapshot_worktree(
+    repo_root: Path,
+    wt_path: Path,
+    recorded_snapshot_wt: str | Path | None,
+    skip_chmod_for_test: bool = False,
+) -> dict[str, Any]:
+    """Safely remove snapshot worktree obeying §2.1 table (rc=255 vs locked rc=128)."""
+    if not wt_path.exists():
+        _run_git(repo_root, ["worktree", "prune"])
+        return {"cleaned": True, "rc": 0, "status": "already_absent"}
+
+    wt_resolved = wt_path.resolve()
+    before_map = list_git_worktrees(repo_root)
+    is_locked = bool(before_map.get(wt_resolved, {}).get("locked"))
+
+    if not is_locked and not skip_chmod_for_test:
+        chmod_owner_writable_recursive(wt_resolved)
+
+    rem = _run_git(repo_root, ["worktree", "remove", "--force", str(wt_resolved)])
+    stderr_txt = rem.stderr.decode("utf-8", "replace").strip()
+    if rem.returncode == 0:
+        _run_git(repo_root, ["worktree", "prune"])
+        return {"cleaned": True, "rc": 0, "status": "removed", "stderr": stderr_txt}
+
+    # Re-query registration to distinguish unregistered leftover (rc=255) vs locked/protected (rc=128)
+    after_map = list_git_worktrees(repo_root)
+    still_registered = wt_resolved in after_map
+    expected_resolved = Path(recorded_snapshot_wt).resolve() if recorded_snapshot_wt else None
+    matches_recorded = expected_resolved is not None and wt_resolved == expected_resolved
+
+    if (not still_registered) and matches_recorded:
+        chmod_owner_writable_recursive(wt_resolved)
+        shutil.rmtree(wt_resolved)
+        _run_git(repo_root, ["worktree", "prune"])
+        return {
+            "cleaned": True,
+            "rc": rem.returncode,
+            "status": "fallback_removed_unregistered",
+            "stderr": stderr_txt,
+        }
+
+    return {
+        "cleaned": False,
+        "rc": rem.returncode,
+        "status": "preserved_locked_or_registered",
+        "still_registered": still_registered,
+        "stderr": stderr_txt,
+    }
+
+
+def _populate_worktree_uncommitted(live_top: Path, wt_dir: Path) -> tuple[bytes, list[str]]:
+    """Apply `git diff --binary HEAD` and copy `git ls-files --others --exclude-standard` into wt_dir."""
+    diff_res = _run_git(live_top, ["diff", "--binary", "HEAD"])
+    if diff_res.returncode != 0:
+        raise SnapshotError(f"生成二进制补丁失败: {diff_res.stderr.decode('utf-8', 'replace').strip()}")
+    patch_bytes = diff_res.stdout
+    if patch_bytes:
+        apply_res = _run_git(wt_dir, ["apply", "--binary", "--whitespace=nowarn", "-"], input_bytes=patch_bytes)
+        if apply_res.returncode != 0:
+            err = apply_res.stderr.decode("utf-8", "replace").strip()
+            raise SnapshotError(f"应用二进制工作区补丁失败 (rc={apply_res.returncode}): {err}")
+
+    ls_res = _run_git(live_top, ["ls-files", "-z", "--others", "--exclude-standard"])
+    if ls_res.returncode != 0:
+        raise SnapshotError(f"读取未跟踪文件列表失败: {ls_res.stderr.decode('utf-8', 'replace').strip()}")
+
+    untracked_rels = [item.decode("utf-8") for item in ls_res.stdout.split(b"\x00") if item]
+    for rel in untracked_rels:
+        src = live_top / rel
+        if src.is_symlink() or not src.is_file():
+            continue
+        dst = (wt_dir / rel).resolve()
+        try:
+            dst.relative_to(wt_dir.resolve())
+        except ValueError as exc:
+            raise SnapshotError(f"拒绝越界未跟踪路径: {rel}") from exc
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+
+    return patch_bytes, untracked_rels
+
+
+def get_current_head_sha(repo_dir: Path) -> str:
+    res = _run_git(repo_dir, ["rev-parse", "HEAD"])
+    if res.returncode != 0:
+        raise SnapshotError(f"无法读取仓库当前 HEAD: {res.stderr.decode('utf-8', 'replace').strip()}")
+    return res.stdout.decode("utf-8").strip()
+
+
+def is_working_tree_dirty(repo_dir: Path) -> bool:
+    res = _run_git(repo_dir, ["status", "--porcelain"])
+    return bool(res.stdout.strip())
+
+
+def create_round_snapshot(
+    *,
+    kind: str,
+    snapshot_type: str,
+    live_top: Path,
+    main_root: Path,
+    state_root: Path,
+    board_id: str,
+    round_num: int,
+    round_input_dir: Path,
+    plan_paths: list[Path] | None = None,
+    base_ref: str = "origin/main",
+    head_ref: str = "HEAD",
+    allow_dirty: bool = False,
+    max_inline_bytes: int = 120_000,
+) -> dict[str, Any]:
+    """Create immutable snapshot + detached read-only worktree for round-NN (§2.1, §2.2, §8.1)."""
+    wt_dir = (state_root / "worktrees" / board_id / f"round-{round_num:02d}").resolve()
+    if wt_dir.exists():
+        cleanup_snapshot_worktree(main_root, wt_dir, wt_dir)
+    wt_dir.parent.mkdir(parents=True, exist_ok=True)
+    round_input_dir.mkdir(parents=True, exist_ok=True)
+
+    if kind == "plan":
+        if not plan_paths:
+            raise SnapshotError("plan 模式必须至少指定一个文档路径")
+        hasher = hashlib.sha256()
+        docs_info: list[dict[str, str]] = []
+        inline_parts: list[str] = []
+        docs_snap_dir = round_input_dir / "docs"
+        docs_snap_dir.mkdir(parents=True, exist_ok=True)
+
+        for idx, p in enumerate(plan_paths, start=1):
+            resolved = p.resolve()
+            if not resolved.is_file():
+                raise SnapshotError(f"方案文档不存在: {p}")
+            raw = resolved.read_bytes()
+            doc_sha = hashlib.sha256(raw).hexdigest()
+            try:
+                label = str(resolved.relative_to(live_top))
+            except ValueError:
+                label = resolved.name
+            hasher.update(label.encode("utf-8") + b"\x00" + raw)
+            snap_copy = docs_snap_dir / f"{idx:02d}-{resolved.name}"
+            snap_copy.write_bytes(raw)
+            text = raw.decode("utf-8", "replace")
+            docs_info.append({"path": label, "sha256": doc_sha, "snapshot_copy": str(snap_copy)})
+            inline_parts.append(f"### 文档 `{label}` (sha256: `{doc_sha}`)\n\n{text}")
+
+        combined_sha = hasher.hexdigest()
+        head_sha = get_current_head_sha(live_top)
+        add_res = _run_git(live_top, ["worktree", "add", "--detach", str(wt_dir), head_sha])
+        if add_res.returncode != 0:
+            raise SnapshotError(f"创建只读源码 worktree 失败: {add_res.stderr.decode('utf-8', 'replace').strip()}")
+
+        try:
+            if snapshot_type == "worktree":
+                _populate_worktree_uncommitted(live_top, wt_dir)
+            chmod_readonly_recursive(wt_dir)
+        except Exception:
+            cleanup_snapshot_worktree(main_root, wt_dir, wt_dir)
+            raise
+
+        wt_resolved = wt_dir.resolve()
+        snapshot_id = f"docs-r{round_num:02d}-{combined_sha[:12]}"
+        full_inline = "\n\n---\n\n".join(inline_parts)
+        truncated = len(full_inline.encode("utf-8")) > max_inline_bytes
+        if truncated:
+            encoded = full_inline.encode("utf-8")[:max_inline_bytes]
+            inline_body = encoded.decode("utf-8", "ignore") + "\n\n[... 文档超出内联上限，完整副本位于 input/docs/ ...]"
+            delivered = f"truncated:{max_inline_bytes}"
+        else:
+            inline_body = full_inline
+            delivered = "full"
+
+        return {
+            "kind": "plan",
+            "snapshot_type": snapshot_type,
+            "snapshot_id": snapshot_id,
+            "snapshot_sha256": combined_sha,
+            "base_sha": None,
+            "head_sha": head_sha,
+            "reviewed_head_sha": head_sha if snapshot_type != "worktree" else None,
+            "endorsement_scope": "docs" if snapshot_type != "worktree" else "local-worktree-only",
+            "snapshot_worktree": str(wt_resolved),
+            "docs": docs_info,
+            "inline_body": inline_body,
+            "changed_files": [d["path"] for d in docs_info],
+            "delivered_default": delivered,
+        }
+
+    # code mode
+    if snapshot_type == "commits":
+        if is_working_tree_dirty(live_top) and not allow_dirty:
+            raise DirtyWorktreeError(
+                "检测到工作区存在未提交改动，但当前选择了 `--snapshot commits`（仅评审已提交的 base...head）。\n"
+                "请先 git commit，或改用 `--snapshot worktree` 评审本地未提交改动，或显式传 `--allow-dirty` 确认只评已提交部分。"
+            )
+        p_base = _run_git(live_top, ["rev-parse", base_ref])
+        if p_base.returncode != 0:
+            raise SnapshotError(f"无法解析 base 引用 {base_ref}: {p_base.stderr.decode('utf-8', 'replace').strip()}")
+        p_head = _run_git(live_top, ["rev-parse", head_ref])
+        if p_head.returncode != 0:
+            raise SnapshotError(f"无法解析 head 引用 {head_ref}: {p_head.stderr.decode('utf-8', 'replace').strip()}")
+        base_sha = p_base.stdout.decode("utf-8").strip()
+        head_sha = p_head.stdout.decode("utf-8").strip()
+
+        diff_bin = _run_git(live_top, ["diff", "--binary", f"{base_sha}...{head_sha}"]).stdout
+        diff_txt = _run_git(live_top, ["diff", f"{base_sha}...{head_sha}"]).stdout.decode("utf-8", "replace")
+        names_txt = _run_git(live_top, ["diff", "--name-status", f"{base_sha}...{head_sha}"]).stdout.decode("utf-8", "replace")
+        changed_files = [ln.strip() for ln in names_txt.splitlines() if ln.strip()]
+
+        add_res = _run_git(live_top, ["worktree", "add", "--detach", str(wt_dir), head_sha])
+        if add_res.returncode != 0:
+            raise SnapshotError(f"创建只读源码 worktree 失败: {add_res.stderr.decode('utf-8', 'replace').strip()}")
+        chmod_readonly_recursive(wt_dir)
+
+        diff_sha = hashlib.sha256(diff_bin).hexdigest()
+        snapshot_id = f"commits-r{round_num:02d}-{head_sha[:10]}-{diff_sha[:8]}"
+        endorsement_scope = "commit"
+        reviewed_head_sha: str | None = head_sha
+
+    elif snapshot_type == "worktree":
+        p_base = _run_git(live_top, ["rev-parse", base_ref])
+        if p_base.returncode != 0:
+            p_base = _run_git(live_top, ["rev-parse", "HEAD"])
+        base_sha = p_base.stdout.decode("utf-8").strip()
+        head_sha = get_current_head_sha(live_top)
+
+        add_res = _run_git(live_top, ["worktree", "add", "--detach", str(wt_dir), head_sha])
+        if add_res.returncode != 0:
+            raise SnapshotError(f"创建只读源码 worktree 失败: {add_res.stderr.decode('utf-8', 'replace').strip()}")
+
+        try:
+            patch_bytes, untracked_rels = _populate_worktree_uncommitted(live_top, wt_dir)
+            chmod_readonly_recursive(wt_dir)
+        except Exception:
+            cleanup_snapshot_worktree(main_root, wt_dir, wt_dir)
+            raise
+
+        diff_txt = _run_git(live_top, ["diff", base_sha]).stdout.decode("utf-8", "replace")
+        names_txt = _run_git(live_top, ["diff", "--name-status", base_sha]).stdout.decode("utf-8", "replace")
+        changed_files = [ln.strip() for ln in names_txt.splitlines() if ln.strip()]
+        hasher = hashlib.sha256(patch_bytes)
+        untracked_sections: list[str] = []
+        for rel in untracked_rels:
+            changed_files.append(f"A?\t{rel}")
+            raw_u = (live_top / rel).read_bytes()
+            hasher.update(rel.encode("utf-8") + b"\x00" + raw_u)
+            if b"\x00" in raw_u:
+                untracked_sections.append(f"diff --untracked a/{rel} b/{rel}\nBinary untracked file ({len(raw_u)} bytes)")
+            else:
+                untracked_sections.append(
+                    f"diff --untracked /dev/null b/{rel}\n--- /dev/null\n+++ b/{rel}\n"
+                    + "\n".join(f"+{ln}" for ln in raw_u.decode("utf-8", "replace").splitlines())
+                )
+        if untracked_sections:
+            diff_txt = (diff_txt + "\n\n" + "\n\n".join(untracked_sections)).strip()
+        diff_sha = hasher.hexdigest()
+        snapshot_id = f"worktree-r{round_num:02d}-{head_sha[:8]}-{diff_sha[:10]}"
+        endorsement_scope = "local-worktree-only"
+        reviewed_head_sha = None
+    else:
+        raise SnapshotError(f"未知的快照类型: {snapshot_type}")
+
+    wt_resolved = wt_dir.resolve()
+    raw_diff_bytes = diff_txt.encode("utf-8")
+    full_diff_file = round_input_dir / "target.diff"
+    full_diff_file.write_bytes(raw_diff_bytes)
+
+    if len(raw_diff_bytes) > max_inline_bytes:
+        clipped = raw_diff_bytes[:max_inline_bytes].decode("utf-8", "ignore")
+        inline_body = (
+            f"变更文件清单 ({len(changed_files)} 项):\n"
+            + "\n".join(f"- {c}" for c in changed_files)
+            + f"\n\n```diff\n{clipped}\n```\n\n"
+            + f"[... diff 超出 {max_inline_bytes} 字节已截断；完整 diff 位于 {full_diff_file}，只读源码位于 {wt_resolved} ...]"
+        )
+        delivered = f"truncated:{max_inline_bytes}"
+    else:
+        inline_body = (
+            f"变更文件清单 ({len(changed_files)} 项):\n"
+            + ("\n".join(f"- {c}" for c in changed_files) if changed_files else "- (无文件变更)")
+            + f"\n\n```diff\n{diff_txt}\n```"
+        )
+        delivered = "full"
+
+    return {
+        "kind": "code",
+        "snapshot_type": snapshot_type,
+        "snapshot_id": snapshot_id,
+        "snapshot_sha256": diff_sha,
+        "base_ref": base_ref,
+        "head_ref": head_ref,
+        "base_sha": base_sha,
+        "head_sha": head_sha,
+        "reviewed_head_sha": reviewed_head_sha,
+        "endorsement_scope": endorsement_scope,
+        "snapshot_worktree": str(wt_resolved),
+        "inline_body": inline_body,
+        "changed_files": changed_files,
+        "delivered_default": delivered,
+    }

@@ -1,6 +1,6 @@
-# review-board 方案（v3.1 草案）
+# review-board 方案（v3.2 定稿实现版）
 
-> 状态：**待站主确认，未开始实现**。确认后再写 `SKILL.md` 与 `scripts/board.py`。
+> 状态：**已定稿并实现**（`SKILL.md`、`scripts/board.py`、`scripts/rb_lib/`、`tests/`）。
 > v2 → v3：吸收第二轮三份外部评审（14 项）。本轮最大变化是 **§9 启动方式整体重做**——原来的「两阶段取环境再自己起进程」被代理仓库里有回归测试覆盖的透传方式取代。
 > v3 → v3.1：吸收第三轮两份评审（6 项，全部采纳）+ 一处自查发现（评审器视野隔离）。架构未变，补的都是实现级缺口。
 > v3.1 → v3.2：吸收第四轮两份评审（2 项，全部采纳）。把 v3.1 自查提出的隔离规则真正落到启动命令上（plan 模式也走只读 worktree），并给 worktree 清理的兜底加上条件。
@@ -228,7 +228,7 @@ v2 的漏洞：收敛条件只看「无新增 blocker/major + 法定票数」，
 | 席位 | 命令（真实 CLI 部分，外层包装见 §9） | 实测依据 |
 | --- | --- | --- |
 | `codex` | `codex exec -s read-only -m <pinned> -C <snapshot_wt> --skip-git-repo-check - ` （prompt 走 stdin） | `--help` 确认 `[PROMPT]` 为 `-` 或缺省时读 stdin；`-C/--cd`；`--skip-git-repo-check`；`-s/--sandbox`；`-m/--model` |
-| `agy` | `agy --model <pinned> --effort high --mode plan --disable-slash-commands --output-format json --json-schema <schema> --add-dir <round_dir>/input --add-dir <snapshot_wt> -p=<短指令>` | `--help` 确认上述 flag 全部存在 |
+| `agy` | `agy --model <pinned> --effort high --mode plan --output-format json --json-schema <schema> --add-dir <round_dir>/input --add-dir <snapshot_wt> -p=<短指令>` | `--help` 与实测确认（注：不传 `--disable-slash-commands`，实测该 flag 会令 `--mode plan` 失效并告警） |
 | `dsh` | `DSH_PERMISSION_MODE=read-only dsh --profile headless --approval-policy never -` （prompt 走 stdin） | 见下 |
 
 **codex 必须显式 `-m`。** §8.3 要按生效模型判独立性，不钉模型就无法判定。原先用的 `-o/--output-last-message` 在 v3 不再需要——输出分流由 §9 的 fd 透传统一处理。

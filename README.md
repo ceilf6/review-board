@@ -1,0 +1,57 @@
+# review-board
+
+跨 CLI 多厂商方案（`plan`）与代码（`code`）协作评审讨论区技能，零第三方依赖（仅 Python 3.10+ 标准库）。
+
+## 解决的核心痛点
+
+1. **消除人工剪贴板搬运**：作者会话一键快照并后台并行拉起异构模型 CLI（`codex`、`agy`、`dsh`、`claude`），同时支持任意交互式会话凭 `board_id` 动态 `join` 参会，全员终态后自动回调唤醒作者。
+2. **稳定意见 ID 与留痕账本**：自动合并生成稳定编号（如 `r02-seat01-R1`），维护跨轮 `deferred.md`（冻结项 `D1, D2...`）、`backlog.md` 与 `history.md`。
+3. **五道防纠缠护栏**：事前 `--out-of-scope` 边界声明、写死严重度定义、单席位排序后配额截断（≤8 条且 `minor+nit` ≤3）、留痕的 `不触达` 裁决冻结、法定票数与轮次上限自动收敛。
+4. **工程级隔离与安全门禁**：
+   - `plan` 与 `code` 全程基于仓外只读 Git Worktree 快照（支持 `--binary` 补丁与有条件安全清理），物理隔离主工作树 `.env` 与同轮其他席位在途报告；
+   - `code` 模式严格按生效模型前缀推导厂商独立性，并在产出 `cr-summary.md` 时二次核对 `reviewed_head_sha == HEAD`；
+   - 原生透传集成住宅出口前置校验（`fd 3` 正文 / `fd 4` 错误流 / 仓外出口日志分离）与 `open` 阶段通用正则隐私闸门。
+
+## 安装
+
+```bash
+./install.sh
+```
+
+脚本会将仓库软链接至 `~/.claude/skills/review-board`、`~/.codex/skills/review-board`、`~/.agents/skills/review-board`，并将可执行入口链接至 `~/.local/bin/review-board`。
+
+## 快速使用
+
+```bash
+# 1. 作者侧开启方案评审讨论区并后台派发
+review-board open site/sessions/plans/my-plan.md --author-cli claude --author-model claude-opus-4-6
+review-board dispatch my-plan
+
+# 2. 另一终端的交互式 Agent 临时加入评审
+review-board join my-plan --as claude-b --model claude-opus-4-6
+review-board submit --ticket "<ticket>" --file /tmp/review.md
+
+# 3. 作者被唤醒后汇总、填写 verdict.md 裁决并结算收敛
+review-board collect my-plan
+review-board check my-plan
+review-board close my-plan
+```
+
+代码独立 CR 模式（对齐 Harness Loop）：
+
+```bash
+review-board open --code --base origin/main --head HEAD --id pr-42 --author-cli agy --author-model gemini-4-carbon-high
+review-board dispatch pr-42
+review-board collect pr-42
+review-board check pr-42
+review-board close pr-42   # 产出可直接贴入 PR 的 cr-summary.md
+```
+
+## 测试与隐私自检
+
+```bash
+python3 -m unittest discover -s tests -t . -v
+python3 scripts/board.py self-scan .
+```
+
+详细架构设计与 18 项验收标准见 [DESIGN.md](DESIGN.md)，Agent 调用规程见 [SKILL.md](SKILL.md)。
