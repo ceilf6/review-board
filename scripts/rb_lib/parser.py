@@ -8,7 +8,9 @@ from typing import Any
 
 
 VALID_VERDICTS = ("通过", "请求修改", "需人工判断")
-TERMINAL_SEAT_STATUSES = frozenset({"done", "failed", "timeout", "blocked:egress", "invalid_contract", "skipped"})
+FAILURE_SEAT_STATUSES = frozenset({"failed", "timeout", "blocked:egress", "invalid_contract"})
+RETRYABLE_FAILURE_STATUSES = FAILURE_SEAT_STATUSES | frozenset({"pending"})
+TERMINAL_SEAT_STATUSES = FAILURE_SEAT_STATUSES | frozenset({"done", "skipped"})
 SEVERITY_ORDER = {
     "blocker": 0,
     "major": 1,

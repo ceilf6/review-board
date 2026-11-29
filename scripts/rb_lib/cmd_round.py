@@ -28,6 +28,7 @@ from .locks import (
 from .parser import parse_review_markdown
 from .runners import (
     RETRYABLE_FAILURE_STATUSES,
+    EgressScriptMissingError,
     RunningSeat,
     allocate_inflight_stage_dir,
     build_running_seat_handle,
@@ -182,9 +183,8 @@ def _run_dispatch_locked(
             srec["status"] = "running"
             srec["started_at"] = utc_now_iso()
             active_procs[srec["seat_id"]] = running
-        except FileNotFoundError as exc:
-            is_rwp = "住宅出口校验脚本" in str(exc)
-            srec["status"] = "blocked:egress" if is_rwp else "failed"
+        except EgressScriptMissingError as exc:
+            srec["status"] = "blocked:egress"
             srec["parse_state"] = "incomplete"
             srec["failure_reason"] = str(exc)
         except Exception as exc:
@@ -272,7 +272,17 @@ def _run_dispatch_locked(
     if was_already_sealed:
         board_meta_latest = read_json(board_dir / "board.json")
         final_rdata = read_json(round_file)
-        wake_info = final_rdata.get("wakeup") or {"triggered": False, "channel": "already_sealed"}
+        if "wakeup" not in final_rdata:
+            wake_info = trigger_author_wakeup(board_meta_latest, round_num, board_dir)
+            with board_lock(board_dir):
+                final_rdata = read_json(round_file)
+                if "wakeup" not in final_rdata:
+                    final_rdata["wakeup"] = wake_info
+                    atomic_write_json(round_file, final_rdata)
+                else:
+                    wake_info = final_rdata["wakeup"]
+        else:
+            wake_info = final_rdata["wakeup"]
         _print_dispatch_summary(board_id, board_meta_latest["alias"], round_num, final_rdata, wake_info)
         return 0
 

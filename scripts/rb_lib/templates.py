@@ -419,9 +419,12 @@ def render_cr_summary_markdown(
         "| --- | --- | --- | --- | --- | --- | --- |",
     ])
     for s in seats:
+        vendor_cell = f"`{s.get('vendor', 'unknown')}`"
+        if s.get("origin") == "interactive_join":
+            vendor_cell += " (自报)"
         lines.append(
             f"| `{s['seat_id']}` ({s.get('display_name', '')}) | `{s.get('model') or 'unpinned'}` | "
-            f"`{s.get('vendor', 'unknown')}` | `{s.get('independence', 'peer')}` | "
+            f"{vendor_cell} | `{s.get('independence', 'peer')}` | "
             f"`{s.get('delivered', 'full')}` | `{s.get('parse_state', s.get('status'))}` | {s.get('verdict') or '-'} |"
         )
 

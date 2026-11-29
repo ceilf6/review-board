@@ -15,13 +15,22 @@ import time
 from typing import Any
 
 from .locks import atomic_write_json, atomic_write_text, seal_and_board_lock, utc_now_iso
-from .parser import TERMINAL_SEAT_STATUSES, parse_review_markdown, translate_agy_json_to_markdown
+from .parser import (
+    FAILURE_SEAT_STATUSES,
+    RETRYABLE_FAILURE_STATUSES,
+    TERMINAL_SEAT_STATUSES,
+    parse_review_markdown,
+    translate_agy_json_to_markdown,
+)
 from .privacy import strip_ip_literals
 
 
 TRANSPARENT_BODY = 'exec "$@" >&3 2>&4 3>&- 4>&-'
 DEFAULT_XDG_RWP_PATH = Path.home() / ".local/share/run-with-proxy/run-with-proxy.sh"
-RETRYABLE_FAILURE_STATUSES = frozenset({"pending", "failed", "timeout", "blocked:egress", "invalid_contract"})
+
+
+class EgressScriptMissingError(FileNotFoundError):
+    """Raised when residential egress wrapper script is required (`egress == 'run_with_proxy'`) but missing."""
 
 QUOTA_OR_TRANSIENT_PATTERNS = re.compile(
     r"(?i)(rate[ _-]?limit|429|quota|insufficient[_ -]?balance|overloaded|capacity|temporarily unavailable)"
@@ -157,7 +166,7 @@ def resolve_rwp_script(seat_cfg: dict[str, Any], global_rwp_script: str | None =
         p = Path(raw).expanduser()
         if p.is_file():
             return p.resolve()
-    raise FileNotFoundError(
+    raise EgressScriptMissingError(
         "未找到住宅出口校验脚本（已检查环境变量 REVIEW_BOARD_RWP_SCRIPT、~/.review-board/reviewers.json 的 rwp_script "
         f"以及默认路径 {DEFAULT_XDG_RWP_PATH}）。请配置脚本路径，或在本地测试席位显式设置 egress='none'。"
     )
@@ -296,7 +305,8 @@ def build_true_cli_command(
         argv = [exe, "-p"]
         if model:
             argv.extend(["--model", model])
-        argv.extend(["--allowedTools", "Read,Grep,Glob", "--output-format", "text"])
+        max_turns = str(seat_cfg.get("max_turns") or 6)
+        argv.extend(["--max-turns", max_turns, "--allowedTools", "Read,Grep,Glob", "--output-format", "text"])
         return argv, True
 
     if kind == "command":
@@ -387,6 +397,38 @@ def is_pid_alive(pid: int | None) -> bool:
         return True
     except OSError:
         return False
+
+
+def is_seat_pid_alive(pid: int | None, stage_dir: Path | str | None) -> bool:
+    """Verify both process liveness (non-zombie) AND seat identity (`pgid == pid` + command contains `stage_dir`)."""
+    if not isinstance(pid, int) or pid <= 0 or not stage_dir or not is_pid_alive(pid):
+        return False
+    try:
+        if os.getpgid(pid) != pid:
+            return False
+    except OSError:
+        return False
+    expected_token = str(Path(stage_dir).resolve())
+    try:
+        ps_res = subprocess.run(
+            ["ps", "-ww", "-o", "state=,command=", "-p", str(pid)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    if ps_res.returncode != 0 or not ps_res.stdout.strip():
+        return False
+    parts = ps_res.stdout.strip().split(None, 1)
+    if len(parts) < 2:
+        return False
+    state_str, cmd_str = parts
+    if state_str.upper().startswith("Z"):
+        return False
+    return expected_token in cmd_str
 
 
 def spawn_seat(
@@ -528,6 +570,19 @@ def _tail_text(path: Path, max_chars: int = 600) -> str:
     return strip_ip_literals("..." + txt[-max_chars:])
 
 
+def _fail_seat(
+    seat: dict[str, Any],
+    running: RunningSeat,
+    status: str,
+    reason: str,
+) -> dict[str, Any]:
+    seat["status"] = status
+    seat["parse_state"] = "incomplete"
+    seat["failure_reason"] = reason
+    _cleanup_parts(running)
+    return seat
+
+
 def finalize_finished_seat(
     running: RunningSeat,
     rc: int,
@@ -547,34 +602,20 @@ def finalize_finished_seat(
     egress_txt = running.egress_log.read_text(encoding="utf-8", errors="replace") if running.egress_log.is_file() else ""
 
     if timed_out:
-        seat["status"] = "timeout"
-        seat["parse_state"] = "incomplete"
-        seat["failure_reason"] = "deadline_timeout"
-        _cleanup_parts(running)
-        return seat
+        return _fail_seat(seat, running, "timeout", "deadline_timeout")
 
     if egress_policy == "run_with_proxy":
         passed_banner = "✓ 住宅代理出口校验通过" in egress_txt
-        # Fail-closed even if rc == 0 when residential exit preflight banner is absent (Repo Guard #2)!
         if not passed_banner:
-            seat["status"] = "blocked:egress"
-            seat["parse_state"] = "incomplete"
             seat["egress_verified"] = False
-            seat["failure_reason"] = strip_ip_literals(
-                egress_txt.strip()[-500:] or f"missing residential egress verification banner (rc={rc})"
-            )
-            _cleanup_parts(running)
-            return seat
+            reason = strip_ip_literals(egress_txt.strip()[-500:] or f"missing residential egress verification banner (rc={rc})")
+            return _fail_seat(seat, running, "blocked:egress", reason)
         seat["egress_verified"] = True
     else:
         seat["egress_verified"] = None
 
     if rc != 0:
-        seat["status"] = "failed"
-        seat["parse_state"] = "incomplete"
-        seat["failure_reason"] = f"exit_code={rc}: {seat['stderr_tail']}"
-        _cleanup_parts(running)
-        return seat
+        return _fail_seat(seat, running, "failed", f"exit_code={rc}: {seat['stderr_tail']}")
 
     fmt = seat_output_format(running.seat_cfg)
     try:
@@ -593,20 +634,12 @@ def finalize_finished_seat(
                 source_part = running.fd3_part
 
             if source_part is None:
-                seat["status"] = "failed"
-                seat["parse_state"] = "incomplete"
-                seat["failure_reason"] = "empty_output"
-                _cleanup_parts(running)
-                return seat
+                return _fail_seat(seat, running, "failed", "empty_output")
 
             os.replace(source_part, running.staged_review)
             _cleanup_parts(running)
     except Exception as exc:
-        seat["status"] = "failed"
-        seat["parse_state"] = "incomplete"
-        seat["failure_reason"] = f"translation_or_io_error: {exc}"
-        _cleanup_parts(running)
-        return seat
+        return _fail_seat(seat, running, "failed", f"translation_or_io_error: {exc}")
 
     md_content = running.staged_review.read_text(encoding="utf-8", errors="replace")
     parsed = parse_review_markdown(
@@ -648,7 +681,7 @@ def publish_persisted_staged_seats(round_dir: Path, seats: list[dict[str, Any]],
         except ValueError:
             continue
 
-        if is_pid_alive(s.get("pid")):
+        if is_seat_pid_alive(s.get("pid"), sdir_resolved):
             continue
 
         sid = s["seat_id"]
@@ -678,10 +711,10 @@ def _cleanup_parts(running: RunningSeat) -> None:
 
 
 def poll_running_seat(running: RunningSeat) -> int | None:
-    """Return exit code if seat has terminated, or None if still running (supports adopted PIDs)."""
+    """Return exit code if seat has terminated, or None if still running (verifies seat identity on adopted PIDs)."""
     if running.proc is not None:
         return running.proc.poll()
-    if is_pid_alive(running.pid):
+    if is_seat_pid_alive(running.pid, running.stage_dir):
         return None
     if running.exit_rc_file.is_file():
         try:
@@ -692,27 +725,31 @@ def poll_running_seat(running: RunningSeat) -> int | None:
 
 
 def kill_running_seat(running: RunningSeat) -> None:
-    """Terminate a live or adopted seat process group."""
+    """Terminate a verified live or adopted seat process group and reap owned child process."""
     if running.proc is not None and running.proc.poll() is not None:
         return
     pid = running.proc.pid if running.proc is not None else running.pid
-    if pid <= 0 or not is_pid_alive(pid):
+    if pid <= 0:
+        return
+    if running.proc is None and not is_seat_pid_alive(pid, running.stage_dir):
         return
     try:
         os.killpg(pid, signal.SIGTERM)
     except ProcessLookupError:
+        if running.proc is not None:
+            try:
+                running.proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
         return
     except OSError:
         if running.proc is not None:
             running.proc.terminate()
-        else:
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except OSError:
-                return
     deadline = time.monotonic() + 2.0
     while time.monotonic() < deadline:
-        if (running.proc is not None and running.proc.poll() is not None) or not is_pid_alive(pid):
+        if running.proc is not None and running.proc.poll() is not None:
+            return
+        if running.proc is None and not is_seat_pid_alive(pid, running.stage_dir):
             return
         time.sleep(0.1)
     try:
@@ -720,17 +757,17 @@ def kill_running_seat(running: RunningSeat) -> None:
     except OSError:
         if running.proc is not None:
             running.proc.kill()
-        else:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except OSError:
-                pass
+    if running.proc is not None:
+        try:
+            running.proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 def should_trigger_fallback(seat: dict[str, Any]) -> bool:
     if seat.get("parse_state") == "incomplete":
         return True
-    if seat.get("status") in ("failed", "timeout", "blocked:egress", "invalid_contract"):
+    if seat.get("status") in FAILURE_SEAT_STATUSES:
         return True
     if QUOTA_OR_TRANSIENT_PATTERNS.search(seat.get("stderr_tail") or ""):
         return True

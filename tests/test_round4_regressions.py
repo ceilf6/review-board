@@ -19,7 +19,7 @@ except ModuleNotFoundError:
 
 sys.path.insert(0, str(BOARD_PY.parent))
 from rb_lib.privacy import scan_text  # noqa: E402
-from rb_lib.runners import load_reviewers_config  # noqa: E402
+from rb_lib.runners import EgressScriptMissingError, load_reviewers_config, resolve_rwp_script  # noqa: E402
 
 
 class Round4RegressionTests(unittest.TestCase):
@@ -302,6 +302,122 @@ class Round4RegressionTests(unittest.TestCase):
         self.assertEqual(r_again.returncode, 0)
         self.assertEqual(len(wake_log.read_text(encoding="utf-8").splitlines()), 1)
         self.assertEqual(run_board(["check", bid], state_home=self.state_home, cwd=self.repo).returncode, 0)
+
+    def test_06_pid_reuse_guard_missing_wakeup_backfill_sigkill_reap_and_egress_exc(self) -> None:
+        """Recycled unrelated PID is never signaled/waited; sealed-without-wakeup backfills once; SIGTERM-ignoring seat reaped cleanly; EgressScriptMissingError typed."""
+        # 1. Typed EgressScriptMissingError when no rwp_script exists
+        old_rwp = os.environ.get("REVIEW_BOARD_RWP_SCRIPT")
+        os.environ["REVIEW_BOARD_RWP_SCRIPT"] = str(self.base / "missing_rwp.sh")
+        try:
+            with self.assertRaises(EgressScriptMissingError):
+                # Temporarily ensure fallback default path isn't used by patching DEFAULT_XDG_RWP_PATH
+                import rb_lib.runners as rmod
+                orig_xdg = rmod.DEFAULT_XDG_RWP_PATH
+                rmod.DEFAULT_XDG_RWP_PATH = self.base / "also_missing.sh"
+                try:
+                    resolve_rwp_script({})
+                finally:
+                    rmod.DEFAULT_XDG_RWP_PATH = orig_xdg
+        finally:
+            if old_rwp is None:
+                os.environ.pop("REVIEW_BOARD_RWP_SCRIPT", None)
+            else:
+                os.environ["REVIEW_BOARD_RWP_SCRIPT"] = old_rwp
+
+        # 2. Forged unrelated live process PID in round.json -> NEVER killed or waited for!
+        innocent = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            start_new_session=True,
+        )
+        try:
+            passer = write_fake_reviewer_script(
+                self.base / "pass_pid.py",
+                "snap = re.search(r'snapshot_id:\\s*(\\S+)', sys.stdin.read()).group(1)\nprint(f'## 结论: 通过\\n## 快照: {snap}')",
+            )
+            wake_log = self.base / "backfill_wake.log"
+            fake_codex = write_fake_reviewer_script(
+                self.base / "fake_codex_bf.py",
+                f"if sys.argv[1] == 'queue':\n    open({str(wake_log)!r}, 'a').write('wake\\n')\n",
+            )
+            cfg = self.base / "cfg_pid.json"
+            cfg.write_text(json.dumps({
+                "default_seats": ["codex"],
+                "fallback_seats": [],
+                "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(passer)]}},
+            }), encoding="utf-8")
+
+            o = json.loads(run_board(
+                ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "pid-guard", "--author-cli", "codex", "--author-session", "th-bf", "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg)],
+                state_home=self.state_home,
+                cwd=self.repo,
+            ).stdout)
+            bid = o["board_id"]
+            bdir = Path(o["board_dir"])
+            rfile = bdir / "round-01/round.json"
+            fake_stage = self.state_home / "inflight" / bid / "round-01" / "seat-01-deadbeef"
+            fake_stage.mkdir(parents=True, exist_ok=True)
+
+            rdata = json.loads(rfile.read_text(encoding="utf-8"))
+            rdata["seats"][0]["status"] = "running"
+            rdata["seats"][0]["pid"] = innocent.pid
+            rdata["seats"][0]["staged_dir"] = str(fake_stage)
+            rfile.write_text(json.dumps(rdata, indent=2), encoding="utf-8")
+
+            r_disp = run_board(
+                ["dispatch", bid, "--timeout", "2", "--poll-interval", "0.05"],
+                state_home=self.state_home,
+                cwd=self.repo,
+                extra_env={"REVIEW_BOARD_CODEX_BIN": str(fake_codex)},
+            )
+            self.assertEqual(r_disp.returncode, 0, r_disp.stderr)
+            # Innocent process MUST still be alive (never received SIGTERM/SIGKILL)!
+            self.assertIsNone(innocent.poll())
+            # And seat-01 was cleanly relaunched and finished!
+            self.assertEqual(json.loads(r_disp.stdout)["seats"][0]["status"], "done")
+
+            # 3. Simulate crash between `sealed=True` and persisting `wakeup`: delete `wakeup` from round.json -> re-run dispatch backfills wakeup ONCE!
+            wake_log.write_text("", encoding="utf-8")
+            rdata2 = json.loads(rfile.read_text(encoding="utf-8"))
+            self.assertTrue(rdata2["sealed"])
+            rdata2.pop("wakeup", None)
+            rfile.write_text(json.dumps(rdata2, indent=2), encoding="utf-8")
+
+            run_board(["dispatch", bid, "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo, extra_env={"REVIEW_BOARD_CODEX_BIN": str(fake_codex)})
+            self.assertEqual(len(wake_log.read_text(encoding="utf-8").splitlines()), 1)
+            run_board(["dispatch", bid, "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo, extra_env={"REVIEW_BOARD_CODEX_BIN": str(fake_codex)})
+            self.assertEqual(len(wake_log.read_text(encoding="utf-8").splitlines()), 1)
+        finally:
+            innocent.kill()
+            innocent.wait(timeout=5)
+
+        # 4. Seat ignoring SIGTERM (killed by SIGKILL at deadline) -> stderr.log published and inflight/ has zero leftover!
+        stubborn = write_fake_reviewer_script(
+            self.base / "stubborn.py",
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "sys.stderr.write('STUBBORN_STDERR_LINE\\n')\n"
+            "sys.stderr.flush()\n"
+            "time.sleep(30)",
+        )
+        cfg_stub = self.base / "cfg_stub.json"
+        cfg_stub.write_text(json.dumps({
+            "default_seats": ["codex"],
+            "fallback_seats": [],
+            "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(stubborn)]}},
+        }), encoding="utf-8")
+        o_st = json.loads(run_board(
+            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "stubborn-b", "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg_stub)],
+            state_home=self.state_home,
+            cwd=self.repo,
+        ).stdout)
+        bid_st = o_st["board_id"]
+        bdir_st = Path(o_st["board_dir"])
+        run_board(["dispatch", bid_st, "--timeout", "1", "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
+        stderr_pub = bdir_st / "round-01/logs/seat-01.stderr.log"
+        self.assertTrue(stderr_pub.is_file())
+        self.assertIn("STUBBORN_STDERR_LINE", stderr_pub.read_text(encoding="utf-8"))
+        inflight_st = self.state_home / "inflight" / bid_st / "round-01"
+        if inflight_st.exists():
+            self.assertEqual(list(inflight_st.iterdir()), [])
 
 
 if __name__ == "__main__":
