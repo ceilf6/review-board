@@ -216,6 +216,11 @@ def build_sanitized_seat_env(
             path_parts.insert(0, ep)
     src["PATH"] = ":".join(path_parts)
 
+    for ek, ev in (seat_cfg.get("env") or {}).items():
+        if ek in STRIPPED_SEAT_ENV_KEYS or ek == "DSH_PERMISSION_MODE" or str(ek).startswith("BASH_FUNC_"):
+            continue
+        src[str(ek)] = str(ev)
+
     if seat_cfg.get("kind") == "dsh":
         src["DSH_PERMISSION_MODE"] = "read-only"
         if not src.get("DEEPSEEK_API_KEY", "").strip():
@@ -224,11 +229,6 @@ def build_sanitized_seat_env(
                 key_val = key_file.read_text(encoding="utf-8").strip()
                 if key_val:
                     src["DEEPSEEK_API_KEY"] = key_val
-
-    for ek, ev in (seat_cfg.get("env") or {}).items():
-        if ek in STRIPPED_SEAT_ENV_KEYS or str(ek).startswith("BASH_FUNC_"):
-            continue
-        src[str(ek)] = str(ev)
 
     return src
 
@@ -257,18 +257,16 @@ def _extract_dsh_agent_default_model(dump_text: str) -> str | None:
     return None
 
 
-def prepare_and_verify_dsh_model(
+def write_dsh_model_patch(
     *,
-    exe: str,
     model: str,
     provider: str,
     stage_dir: Path,
     seat_id: str,
-    child_env: dict[str, str],
-) -> tuple[Path | None, bool]:
-    """Write a Cordis `--patch` overlay pinning `agent-default-model` and verify via `dsh --dump-config`."""
+) -> Path | None:
+    """Write a Cordis `--patch` overlay file pinning `agent-default-model` without starting any process."""
     if not model:
-        return None, False
+        return None
     if not re.fullmatch(r"[A-Za-z0-9._:/-]+", model) or not re.fullmatch(r"[A-Za-z0-9._:/-]+", provider):
         raise ValueError(f"非法 dsh 模型或 provider 标识符: model={model!r}, provider={provider!r}")
     patch_file = stage_dir / f"{seat_id}.dsh-model-patch.yml"
@@ -280,22 +278,7 @@ def prepare_and_verify_dsh_model(
         f"    model: {model}\n"
     )
     atomic_write_text(patch_file, patch_yaml, mode=0o600)
-    try:
-        probe = subprocess.run(
-            [exe, "--profile", "headless", "--patch", str(patch_file), "--dump-config"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=child_env,
-            timeout=8.0,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return patch_file, False
-    if probe.returncode != 0:
-        return patch_file, False
-    effective_model = _extract_dsh_agent_default_model(probe.stdout.decode("utf-8", "replace"))
-    return patch_file, (effective_model == model)
+    return patch_file
 
 
 def load_persisted_launch_spec(stage_dir: Path, seat_meta: dict[str, Any]) -> dict[str, Any]:
@@ -319,10 +302,11 @@ def load_persisted_launch_spec(stage_dir: Path, seat_meta: dict[str, Any]) -> di
             "format": "agy-json" if (stage_dir / f"{sid}.raw.json.part").exists() or (stage_dir / f"{sid}.raw.json").exists() else "markdown",
             "model": seat_meta.get("model"),
             "vendor": seat_meta.get("vendor"),
+            "author_vendor": seat_meta.get("author_vendor"),
             "independence": seat_meta.get("independence"),
             "model_verified": seat_meta.get("model_verified"),
         }
-    for key in ("model", "vendor", "independence", "egress", "model_verified"):
+    for key in ("model", "vendor", "author_vendor", "independence", "egress", "model_verified"):
         if key in spec:
             seat_meta[key] = spec[key]
     seat_meta["launch_spec"] = dict(spec)
@@ -493,6 +477,7 @@ def build_running_seat_handle(
     egress_dir = state_root / "egress" / board_id / f"round-{round_num:02d}"
     egress_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(egress_dir, 0o700)
+    attempt_egress_name = f"{stage_dir.name}.log" if stage_dir.name.startswith(f"{seat_id}-") else f"{seat_id}.log"
     return RunningSeat(
         seat_id=seat_id,
         seat_meta=seat_meta,
@@ -508,7 +493,7 @@ def build_running_seat_handle(
         staged_review=stage_dir / f"{seat_id}.md",
         exit_rc_file=stage_dir / f"{seat_id}.exit.rc",
         alive_lock_file=stage_dir / f"{seat_id}.alive.lock",
-        egress_log=egress_dir / f"{seat_id}.log",
+        egress_log=egress_dir / attempt_egress_name,
     )
 
 
@@ -523,6 +508,7 @@ def spawn_seat(
     round_dir: Path,
     snapshot_wt: Path,
     global_rwp_script: str | None = None,
+    stage_dir: Path | None = None,
 ) -> RunningSeat:
     """Spawn a seat in a disk-persisted staging directory outside <board> until seal."""
     egress_policy = str(seat_cfg.get("egress") or "run_with_proxy")
@@ -532,7 +518,9 @@ def spawn_seat(
         )
 
     seat_id = seat_meta["seat_id"]
-    stage_dir = allocate_inflight_stage_dir(state_root, board_id, round_num, seat_id)
+    if stage_dir is None:
+        stage_dir = allocate_inflight_stage_dir(state_root, board_id, round_num, seat_id)
+    seat_meta["attempt_id"] = stage_dir.name
     seat_meta["staged_dir"] = str(stage_dir)
     handle = build_running_seat_handle(
         seat_meta=seat_meta,
@@ -551,21 +539,19 @@ def spawn_seat(
     child_env = build_sanitized_seat_env(seat_cfg)
     kind = str(seat_cfg.get("kind") or "command")
     dsh_patch_file: Path | None = None
+    dsh_exe: str | None = None
     if kind == "dsh":
         dsh_exe = resolve_cli_binary(seat_cfg.get("cli", "dsh"))
         if not dsh_exe:
             raise FileNotFoundError("未找到 dsh 可执行文件")
-        dsh_patch_file, dsh_verified = prepare_and_verify_dsh_model(
-            exe=dsh_exe,
+        dsh_patch_file = write_dsh_model_patch(
             model=str(seat_cfg.get("model") or "").strip(),
             provider=str(seat_cfg.get("dsh_provider") or "deepseek-official").strip(),
             stage_dir=stage_dir,
             seat_id=seat_id,
-            child_env=child_env,
         )
-        seat_meta["model_verified"] = dsh_verified
-        if not dsh_verified:
-            seat_meta["independence"] = "peer"
+        seat_meta["model_verified"] = False
+        seat_meta["independence"] = "peer"
     else:
         seat_meta["model_verified"] = bool(str(seat_cfg.get("model") or "").strip())
 
@@ -575,6 +561,7 @@ def spawn_seat(
         "format": seat_output_format(seat_cfg),
         "model": seat_meta.get("model"),
         "vendor": seat_meta.get("vendor"),
+        "author_vendor": seat_meta.get("author_vendor"),
         "independence": seat_meta.get("independence"),
         "model_verified": seat_meta.get("model_verified"),
     }
@@ -591,55 +578,104 @@ def spawn_seat(
         dsh_patch_file=dsh_patch_file,
     )
 
+    dsh_dump_file = stage_dir / f"{seat_id}.dsh-dump.yml"
+    dsh_probe_rc_file = stage_dir / f"{seat_id}.dsh-probe.rc"
+
     if egress_policy == "run_with_proxy":
         rwp_script = resolve_rwp_script(seat_cfg, global_rwp_script)
-        # Run `run_with_proxy` inside a subshell `( ... )` so its internal `exec` replaces only the subshell,
-        # preserving the outer supervisor bash (`pgid == pid`, `stage_dir` in argv) and writing `exit.rc`!
-        outer_script = (
-            'fd3_out="$1"; fd4_err="$2"; rc_out="$3"; rwp="$4"; shift 4\n'
-            'exec 3>"$fd3_out" 4>"$fd4_err"\n'
-            'rc=0\n'
-            '( source "$rwp" && '
-            f"run_with_proxy /bin/bash -c '{TRANSPARENT_BODY}' _ \"$@\" ) || rc=$?\n"
-            'printf "%s\\n" "$rc" > "$rc_out"\n'
-            'exit "$rc"\n'
-        )
-        launch_argv = [
-            "/bin/bash",
-            "--noprofile",
-            "--norc",
-            "-c",
-            outer_script,
-            "_",
-            str(handle.fd3_part),
-            str(handle.staged_stderr),
-            str(handle.exit_rc_file),
-            str(rwp_script),
-            *true_argv,
-        ]
+        if kind == "dsh" and dsh_patch_file is not None and dsh_exe is not None:
+            outer_script = (
+                'fd3_out="$1"; fd4_err="$2"; rc_out="$3"; rwp="$4"; egress_out="$5"; '
+                'dump_out="$6"; probe_rc_out="$7"; dsh_exe="$8"; dsh_patch="$9"; shift 9\n'
+                'probe_rc=0\n'
+                '( exec 3>"$dump_out" 4>>"$fd4_err"; source "$rwp" && '
+                f"run_with_proxy /bin/bash -c '{TRANSPARENT_BODY}' _ \"$dsh_exe\" --profile headless --patch \"$dsh_patch\" --dump-config </dev/null ) || probe_rc=$?\n"
+                'printf "%s\\n" "$probe_rc" > "$probe_rc_out"\n'
+                'if ! grep -q "✓ 住宅代理出口校验通过" "$egress_out" 2>/dev/null; then\n'
+                '  rc="$probe_rc"\n'
+                '  [ "$rc" -eq 0 ] && rc=1\n'
+                '  printf "%s\\n" "$rc" > "$rc_out"\n'
+                '  exit "$rc"\n'
+                'fi\n'
+                ': > "$egress_out"\n'
+                'exec 3>"$fd3_out" 4>>"$fd4_err"\n'
+                'rc=0\n'
+                '( source "$rwp" && '
+                f"run_with_proxy /bin/bash -c '{TRANSPARENT_BODY}' _ \"$@\" ) || rc=$?\n"
+                'printf "%s\\n" "$rc" > "$rc_out"\n'
+                'exit "$rc"\n'
+            )
+            launch_argv = [
+                "/bin/bash", "--noprofile", "--norc", "-c", outer_script, "_",
+                str(handle.fd3_part), str(handle.staged_stderr), str(handle.exit_rc_file),
+                str(rwp_script), str(handle.egress_log), str(dsh_dump_file),
+                str(dsh_probe_rc_file), dsh_exe, str(dsh_patch_file), *true_argv,
+            ]
+        else:
+            outer_script = (
+                'fd3_out="$1"; fd4_err="$2"; rc_out="$3"; rwp="$4"; shift 4\n'
+                'exec 3>"$fd3_out" 4>"$fd4_err"\n'
+                'rc=0\n'
+                '( source "$rwp" && '
+                f"run_with_proxy /bin/bash -c '{TRANSPARENT_BODY}' _ \"$@\" ) || rc=$?\n"
+                'printf "%s\\n" "$rc" > "$rc_out"\n'
+                'exit "$rc"\n'
+            )
+            launch_argv = [
+                "/bin/bash", "--noprofile", "--norc", "-c", outer_script, "_",
+                str(handle.fd3_part), str(handle.staged_stderr), str(handle.exit_rc_file),
+                str(rwp_script), *true_argv,
+            ]
     else:
-        outer_script = (
-            'fd3_out="$1"; fd4_err="$2"; rc_out="$3"; shift 3\n'
-            'exec 3>"$fd3_out" 4>"$fd4_err"\n'
-            'rc=0\n'
-            f"/bin/bash --noprofile --norc -c '{TRANSPARENT_BODY}' _ \"$@\" || rc=$?\n"
-            'printf "%s\\n" "$rc" > "$rc_out"\n'
-            'exit "$rc"\n'
-        )
-        launch_argv = [
-            "/bin/bash",
-            "--noprofile",
-            "--norc",
-            "-c",
-            outer_script,
-            "_",
-            str(handle.fd3_part),
-            str(handle.staged_stderr),
-            str(handle.exit_rc_file),
-            *true_argv,
-        ]
+        if kind == "dsh" and dsh_patch_file is not None and dsh_exe is not None:
+            outer_script = (
+                'fd3_out="$1"; fd4_err="$2"; rc_out="$3"; '
+                'dump_out="$4"; probe_rc_out="$5"; dsh_exe="$6"; dsh_patch="$7"; shift 7\n'
+                'probe_rc=0\n'
+                '( exec 3>"$dump_out" 4>>"$fd4_err"; '
+                f"/bin/bash --noprofile --norc -c '{TRANSPARENT_BODY}' _ \"$dsh_exe\" --profile headless --patch \"$dsh_patch\" --dump-config </dev/null ) || probe_rc=$?\n"
+                'printf "%s\\n" "$probe_rc" > "$probe_rc_out"\n'
+                'exec 3>"$fd3_out" 4>>"$fd4_err"\n'
+                'rc=0\n'
+                f"/bin/bash --noprofile --norc -c '{TRANSPARENT_BODY}' _ \"$@\" || rc=$?\n"
+                'printf "%s\\n" "$rc" > "$rc_out"\n'
+                'exit "$rc"\n'
+            )
+            launch_argv = [
+                "/bin/bash", "--noprofile", "--norc", "-c", outer_script, "_",
+                str(handle.fd3_part), str(handle.staged_stderr), str(handle.exit_rc_file),
+                str(dsh_dump_file), str(dsh_probe_rc_file), dsh_exe, str(dsh_patch_file), *true_argv,
+            ]
+        else:
+            outer_script = (
+                'fd3_out="$1"; fd4_err="$2"; rc_out="$3"; shift 3\n'
+                'exec 3>"$fd3_out" 4>"$fd4_err"\n'
+                'rc=0\n'
+                f"/bin/bash --noprofile --norc -c '{TRANSPARENT_BODY}' _ \"$@\" || rc=$?\n"
+                'printf "%s\\n" "$rc" > "$rc_out"\n'
+                'exit "$rc"\n'
+            )
+            launch_argv = [
+                "/bin/bash", "--noprofile", "--norc", "-c", outer_script, "_",
+                str(handle.fd3_part), str(handle.staged_stderr), str(handle.exit_rc_file),
+                *true_argv,
+            ]
 
-    egress_fd_raw = os.open(str(handle.egress_log), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+    egress_fd_raw = os.open(str(handle.egress_log), os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_APPEND, 0o600)
+    latest_egress_link = handle.egress_log.parent / f"{seat_id}.log"
+    if latest_egress_link != handle.egress_log:
+        tmp_lnk = handle.egress_log.parent / f".{seat_id}.{os.getpid()}.lnk"
+        try:
+            if tmp_lnk.exists() or tmp_lnk.is_symlink():
+                tmp_lnk.unlink()
+            tmp_lnk.symlink_to(handle.egress_log.name)
+            os.replace(tmp_lnk, latest_egress_link)
+        except OSError:
+            if tmp_lnk.exists() or tmp_lnk.is_symlink():
+                try:
+                    tmp_lnk.unlink()
+                except OSError:
+                    pass
     f_egress = os.fdopen(egress_fd_raw, "wb")
     open_handles: list[Any] = [f_egress]
 
@@ -743,6 +779,22 @@ def finalize_finished_seat(
         if running.proc is None and not running.exit_rc_file.is_file():
             return _fail_seat(seat, running, "failed", f"missing_exit_receipt (rc={rc}): {seat['stderr_tail']}")
         return _fail_seat(seat, running, "failed", f"exit_code={rc}: {seat['stderr_tail']}")
+
+    if str(running.seat_cfg.get("kind") or "") == "dsh":
+        expected_model = str(seat.get("model") or "").strip()
+        dsh_probe_rc = running.stage_dir / f"{seat['seat_id']}.dsh-probe.rc"
+        dsh_dump = running.stage_dir / f"{seat['seat_id']}.dsh-dump.yml"
+        verified = False
+        if expected_model and dsh_probe_rc.is_file() and dsh_dump.is_file():
+            if dsh_probe_rc.read_text(encoding="utf-8", errors="replace").strip() == "0":
+                eff_m = _extract_dsh_agent_default_model(dsh_dump.read_text(encoding="utf-8", errors="replace"))
+                verified = eff_m == expected_model
+        seat["model_verified"] = verified
+        seat["independence"] = (
+            compute_independence(str(seat.get("author_vendor") or "unknown"), str(seat.get("vendor") or "unknown"))
+            if verified
+            else "peer"
+        )
 
     fmt = seat_output_format(running.seat_cfg)
     invalid_md_path = running.stage_dir / f"{seat['seat_id']}.invalid.md"

@@ -6,6 +6,7 @@ import argparse
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import shutil
 import sys
 import time
 from typing import Any
@@ -40,6 +41,7 @@ from .runners import (
     load_reviewers_config,
     poll_running_seat,
     publish_persisted_staged_seats,
+    seat_output_format,
     should_trigger_fallback,
     spawn_seat,
     sync_seat_config_fields,
@@ -165,15 +167,43 @@ def _run_dispatch_locked(
 
     active_procs: dict[str, RunningSeat] = {}
 
-    def _launch_seat_record(srec: dict[str, Any]) -> None:
+    def _launch_seat_record(srec: dict[str, Any], persist_rdata: dict[str, Any] | None = None) -> None:
         skey = srec.get("seat_key") or srec["display_name"]
         scfg = rev_cfg.get("seats", {}).get(skey)
         if not scfg:
             srec["status"] = "failed"
             srec["parse_state"] = "incomplete"
             srec["failure_reason"] = f"missing seat config: {skey}"
+            if persist_rdata is not None:
+                atomic_write_json(round_file, persist_rdata)
             return
         sync_seat_config_fields(srec, scfg, author_vendor)
+        srec["author_vendor"] = author_vendor
+        stage_dir = allocate_inflight_stage_dir(state_root, board_id, round_num, srec["seat_id"])
+        srec["attempt_id"] = stage_dir.name
+        srec["staged_dir"] = str(stage_dir)
+        srec["status"] = "running"
+        srec["started_at"] = utc_now_iso()
+        srec["pid"] = None
+        pre_kind = str(scfg.get("kind") or "command")
+        if pre_kind == "dsh":
+            srec["model_verified"] = False
+            srec["independence"] = "peer"
+        else:
+            srec["model_verified"] = bool(str(scfg.get("model") or "").strip())
+        srec["launch_spec"] = {
+            "kind": pre_kind,
+            "egress": srec["egress"],
+            "format": seat_output_format(scfg),
+            "model": srec.get("model"),
+            "vendor": srec.get("vendor"),
+            "author_vendor": author_vendor,
+            "independence": srec.get("independence"),
+            "model_verified": srec.get("model_verified"),
+        }
+        # Persist attempt registration BEFORE spawning child process so mid-batch crashes never double-spawn!
+        if persist_rdata is not None:
+            atomic_write_json(round_file, persist_rdata)
         try:
             running = spawn_seat(
                 seat_meta=srec,
@@ -185,18 +215,23 @@ def _run_dispatch_locked(
                 round_dir=round_dir,
                 snapshot_wt=snapshot_wt,
                 global_rwp_script=global_rwp,
+                stage_dir=stage_dir,
             )
-            srec["status"] = "running"
-            srec["started_at"] = utc_now_iso()
             active_procs[srec["seat_id"]] = running
         except EgressScriptMissingError as exc:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            srec["staged_dir"] = None
             srec["status"] = "blocked:egress"
             srec["parse_state"] = "incomplete"
             srec["failure_reason"] = str(exc)
         except Exception as exc:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            srec["staged_dir"] = None
             srec["status"] = "failed"
             srec["parse_state"] = "incomplete"
             srec["failure_reason"] = str(exc)
+        if persist_rdata is not None:
+            atomic_write_json(round_file, persist_rdata)
 
     was_already_sealed = False
     with seal_and_board_lock(round_dir, board_dir):
@@ -235,7 +270,7 @@ def _run_dispatch_locked(
                         srec["staged_dir"] = None
                         srec["pid"] = None
                         if args.retry_failed:
-                            _launch_seat_record(srec)
+                            _launch_seat_record(srec, round_meta)
                         else:
                             srec["status"] = "failed"
                             srec["parse_state"] = "incomplete"
@@ -261,13 +296,9 @@ def _run_dispatch_locked(
                             active_procs[srec["seat_id"]] = adopted
                             continue
                         invalid_md = adopted.stage_dir / f"{srec['seat_id']}.invalid.md"
-                        launch_json = adopted.stage_dir / f"{srec['seat_id']}.launch.json"
-                        has_attempt_trace = any(
-                            p.exists()
+                        was_spawned = adopted.exit_rc_file.is_file() or adopted.alive_lock_file.exists() or any(
+                            p.is_file() and p.stat().st_size > 0
                             for p in (
-                                adopted.exit_rc_file,
-                                adopted.alive_lock_file,
-                                launch_json,
                                 adopted.staged_review,
                                 adopted.staged_raw_json,
                                 invalid_md,
@@ -276,7 +307,7 @@ def _run_dispatch_locked(
                                 adopted.staged_stderr,
                             )
                         )
-                        if has_attempt_trace:
+                        if was_spawned:
                             finalized = finalize_finished_seat(
                                 adopted,
                                 rc=rc,
@@ -287,18 +318,20 @@ def _run_dispatch_locked(
                             seats_list[idx] = finalized
                             if finalized.get("status") != "done":
                                 if args.retry_failed:
-                                    _launch_seat_record(finalized)
+                                    _launch_seat_record(finalized, round_meta)
                                 else:
                                     recovered_failures.append(finalized)
                             continue
-                    # Orphan died without exit.rc or stage_dir missing -> relaunch cleanly
-                    _launch_seat_record(srec)
+                        shutil.rmtree(sdir_valid, ignore_errors=True)
+                        srec["staged_dir"] = None
+                    # Orphan died before spawn or stage_dir missing -> relaunch cleanly
+                    _launch_seat_record(srec, round_meta)
                     if srec.get("status") in FAILURE_SEAT_STATUSES:
                         recovered_failures.append(srec)
                     continue
 
                 if st == "pending" or (args.retry_failed and st in RETRYABLE_FAILURE_STATUSES):
-                    _launch_seat_record(srec)
+                    _launch_seat_record(srec, round_meta)
                     if srec.get("status") in FAILURE_SEAT_STATUSES:
                         recovered_failures.append(srec)
 
@@ -307,7 +340,9 @@ def _run_dispatch_locked(
                 and (time.monotonic() + 5.0 < deadline_mono)
                 and any(should_trigger_fallback(u) for u in recovered_failures)
             ):
-                _maybe_spawn_fallback_unlocked(round_meta, rev_cfg, author_vendor, _launch_seat_record)
+                _maybe_spawn_fallback_unlocked(
+                    round_meta, rev_cfg, author_vendor, lambda sr: _launch_seat_record(sr, round_meta)
+                )
 
             atomic_write_json(round_file, round_meta)
 
@@ -364,7 +399,7 @@ def _run_dispatch_locked(
                 and (time.monotonic() + 5.0 < deadline_mono)
                 and any(should_trigger_fallback(u) for u in finished_updates.values())
             ):
-                _maybe_spawn_fallback_unlocked(rdata, rev_cfg, author_vendor, _launch_seat_record)
+                _maybe_spawn_fallback_unlocked(rdata, rev_cfg, author_vendor, lambda sr: _launch_seat_record(sr, rdata))
 
             atomic_write_json(round_file, rdata)
 
