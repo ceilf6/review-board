@@ -172,7 +172,11 @@ def cmd_open(args: argparse.Namespace) -> int:
     cwd = Path(args.cwd).resolve() if args.cwd else Path.cwd().resolve()
     state_root = get_state_root()
     wt_base = state_root.resolve() / "worktrees"
-    live_top, main_root = find_repo_roots(cwd)
+    try:
+        live_top, main_root = find_repo_roots(cwd)
+    except SnapshotError as exc:
+        print(f"错误: {exc}", file=sys.stderr)
+        return 2
 
     kind = "code" if args.code else "plan"
     plan_paths = [Path(p if Path(p).is_absolute() else (cwd / p)).resolve() for p in (args.targets or [])]
@@ -319,6 +323,11 @@ def cmd_open(args: argparse.Namespace) -> int:
         )
 
     author_cli, author_model, author_session = detect_author_defaults(args)
+    if kind == "code" and not author_model and not (existing_board_meta and existing_board_meta.get("author_model")):
+        print(
+            "警告: code 模式未指定 `--author-model`，作者厂商记为 unknown，所有席位将记为 peer，无法满足跨厂商独立 CR 法定票数。",
+            file=sys.stderr,
+        )
     out_of_scope_new = _parse_out_of_scope(args.out_of_scope)
 
     had_board_dir = board_dir.exists()

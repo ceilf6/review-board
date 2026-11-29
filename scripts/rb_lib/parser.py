@@ -31,11 +31,11 @@ VERDICT_LINE_RE = re.compile(r"^##\s*结论\s*[:：]\s*(.+?)\s*$", re.MULTILINE)
 SNAPSHOT_LINE_RE = re.compile(r"^##\s*快照\s*[:：]\s*(\S+)\s*$", re.MULTILINE)
 ITEM_HEADING_RE = re.compile(r"^###\s*\[([A-Za-z0-9_-]+)\]\s*(.+?)\s*$", re.MULTILINE)
 REOPEN_TAG_RE = re.compile(r"\[reopen\s*:\s*(D\d+)\]", re.IGNORECASE)
-ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+AGY_SUMMARY_RE = re.compile(r"^<!--\s*agy-summary:\s*(.*?)\s*-->$", re.MULTILINE)
 
 
 def strip_ansi(text: str) -> str:
-    return ANSI_ESCAPE_RE.sub("", text).replace("\r\n", "\n")
+    return re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text).replace("\r\n", "\n")
 
 
 def translate_agy_json_to_markdown(raw_json_text: str) -> str:
@@ -89,7 +89,8 @@ def translate_agy_json_to_markdown(raw_json_text: str) -> str:
     ]
     summary = str(payload.get("summary") or "").strip()
     if summary:
-        lines.append(summary)
+        safe_one_line = re.sub(r"\s+", " ", summary).replace("-->", "--&gt;")
+        lines.append(f"<!-- agy-summary: {safe_one_line} -->")
         lines.append("")
 
     allowed_item_keys = {"title", "severity", "evidence", "impact", "suggestion"}
@@ -193,8 +194,13 @@ def parse_review_markdown(
             "warnings": [f"快照 ID 不匹配: 收到 {snap_id}，期望 {expected_snapshot_id}"],
         }
 
-    # Strip the two header lines to inspect body
-    body_wo_headers = VERDICT_LINE_RE.sub("", SNAPSHOT_LINE_RE.sub("", cleaned, count=1), count=1).strip()
+    # Extract structured agy summary note (if present) and strip the header lines before checking body
+    agy_sum_m = AGY_SUMMARY_RE.search(cleaned)
+    agy_summary_note = agy_sum_m.group(1).strip() if agy_sum_m else ""
+    body_wo_headers = AGY_SUMMARY_RE.sub(
+        "",
+        VERDICT_LINE_RE.sub("", SNAPSHOT_LINE_RE.sub("", cleaned, count=1), count=1),
+    ).strip()
 
     matches = list(ITEM_HEADING_RE.finditer(cleaned))
     raw_items: list[dict[str, Any]] = []
@@ -244,8 +250,9 @@ def parse_review_markdown(
                 "raw_block": f"### [{local_code}] {title}\n{block}".strip(),
                 "original_order": idx,
             })
-    elif body_wo_headers:
-        # Unparsed non-empty body (including under `通过`!) -> keep verbatim as 1 item (§5: 宁可吵，不可静默丢)
+    elif body_wo_headers and verdict != "需人工判断":
+        # Unparsed non-empty body under `通过` or `请求修改` -> keep verbatim as 1 major item (§5: 宁可吵，不可静默丢)
+        # (For `需人工判断` without `### [Rn]`, `body_wo_headers` goes into `summary_note` on the JUDGMENT entry without duplicating!)
         stable_id = f"r{round_num:02d}-{seat_compact}-UNPARSED"
         raw_items.append({
             "id": stable_id,
@@ -254,7 +261,7 @@ def parse_review_markdown(
             "seat_label": seat_label,
             "local_id": "UNPARSED",
             "title": "未按条目结构化输出的评审正文（待人工阅读）",
-            "severity": "major" if verdict in ("请求修改", "通过") else "minor",
+            "severity": "major",
             "evidence": body_wo_headers,
             "impact": "格式未按 ### [R1] 契约拆分，整段保留防漏",
             "suggestion": "请人工阅读原文并给出裁决",
@@ -312,11 +319,14 @@ def parse_review_markdown(
     else:
         seat_state = "valid-pass"
 
-    preamble_note = ""
-    if verdict == "需人工判断":
+    preamble_note = agy_summary_note
+    if verdict == "需人工判断" and not preamble_note:
         if matches:
             before_first = cleaned[: matches[0].start()]
-            preamble_note = VERDICT_LINE_RE.sub("", SNAPSHOT_LINE_RE.sub("", before_first, count=1), count=1).strip()
+            preamble_note = AGY_SUMMARY_RE.sub(
+                "",
+                VERDICT_LINE_RE.sub("", SNAPSHOT_LINE_RE.sub("", before_first, count=1), count=1),
+            ).strip()
         else:
             preamble_note = body_wo_headers
 
@@ -550,14 +560,7 @@ def validate_verdicts_and_convergence(
         e.get("entry_kind") == "judgment" and e["id"] in unresolved_ids
         for e in required_entries
     )
-    has_judgment_seat = any(s.get("parse_state") == "valid-judgment" for s in valid_seats)
-    clean = (
-        all_resolved
-        and new_blocking_count == 0
-        and quorum_met
-        and (not has_unsettled_judgment)
-        and (not has_judgment_seat)
-    )
+    clean = all_resolved and new_blocking_count == 0 and quorum_met and (not has_unsettled_judgment)
 
     # R7: Read round-pinned prior_clean_streak so repeated check/close on the same round never double-increments!
     prior_clean_streak = int(round_meta.get("prior_clean_streak", board_meta.get("clean_streak", 0)))

@@ -675,7 +675,7 @@ def finalize_finished_seat(
     if parsed["seat_state"] == "incomplete":
         seat["failure_reason"] = parsed["reason"]
         if running.staged_review.exists():
-            running.staged_review.unlink()
+            os.replace(running.staged_review, running.stage_dir / f"{seat['seat_id']}.invalid.md")
     return seat
 
 
@@ -718,12 +718,15 @@ def publish_persisted_staged_seats(round_dir: Path, seats: list[dict[str, Any]],
         sid = s["seat_id"]
         st_err = sdir_resolved / f"{sid}.stderr.log"
         st_raw = sdir_resolved / f"{sid}.raw.json"
+        st_inv = sdir_resolved / f"{sid}.invalid.md"
         st_rev = sdir_resolved / f"{sid}.md"
 
         if st_err.is_file():
             atomic_write_text(logs_dir / f"{sid}.stderr.log", st_err.read_text(encoding="utf-8", errors="replace"))
         if st_raw.is_file():
             atomic_write_text(logs_dir / f"{sid}.raw.json", st_raw.read_text(encoding="utf-8", errors="replace"))
+        if st_inv.is_file():
+            atomic_write_text(logs_dir / f"{sid}.invalid.md", st_inv.read_text(encoding="utf-8", errors="replace"))
         if st_rev.is_file() and s.get("status") == "done":
             atomic_write_text(reviews_dir / f"{sid}.md", st_rev.read_text(encoding="utf-8", errors="replace"))
 

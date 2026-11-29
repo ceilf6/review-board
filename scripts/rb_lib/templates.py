@@ -270,6 +270,7 @@ def append_ledgers_idempotent(
     round_meta: dict[str, Any],
     inbox_data: dict[str, Any],
     verdicts: dict[str, dict[str, str]],
+    is_clean: bool = False,
     crash_after_first_ledger: bool = False,
 ) -> dict[str, bool]:
     """Idempotently settle deferred.md, backlog.md, and history.md by board_id+round marker (§4)."""
@@ -294,7 +295,10 @@ def append_ledgers_idempotent(
         ]
         blocking_entries = inbox_data.get("blocking_entries", [])
         if not blocking_entries:
-            h_lines.append("- 本轮无新增阻塞项（clean）。")
+            if is_clean:
+                h_lines.append("- 本轮无新增阻塞项（clean）。")
+            else:
+                h_lines.append("- 本轮无新增阻塞项（未达法定独立票数或待继续验证，非 clean）。")
         else:
             for entry in blocking_entries:
                 eid = entry["id"]

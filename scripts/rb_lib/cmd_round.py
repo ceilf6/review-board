@@ -140,7 +140,11 @@ def _run_dispatch_locked(
     round_meta = read_json(round_file)
     cfg_path_str = args.reviewers_config or round_meta.get("reviewers_config")
     cfg_path = Path(cfg_path_str).resolve() if cfg_path_str else None
-    rev_cfg = load_reviewers_config(SKILL_ROOT, state_root, cfg_path)
+    try:
+        rev_cfg = load_reviewers_config(SKILL_ROOT, state_root, cfg_path)
+    except Exception as exc:
+        print(f"错误: 读取 reviewers 配置失败: {exc}", file=sys.stderr)
+        return 2
     global_rwp = rev_cfg.get("rwp_script")
     snapshot_wt = canonical_snapshot_worktree(state_root, board_id, round_num)
     expected_snapshot_id = str(round_meta["snapshot_id"])
@@ -424,7 +428,11 @@ def cmd_join(args: argparse.Namespace) -> int:
             print(f"错误: {exc}", file=sys.stderr)
             return 2
         round_dir = board_dir / f"round-{t_round:02d}"
-        rdata = read_json(round_dir / "round.json")
+        round_file_t = round_dir / "round.json"
+        if not round_file_t.is_file():
+            print(f"错误: 凭据指向的轮次不存在或已清理: round-{t_round:02d}", file=sys.stderr)
+            return 2
+        rdata = read_json(round_file_t)
         is_late = bool(rdata.get("sealed")) or (round_dir / ".closed").exists()
         for s in rdata.get("seats", []):
             if s["seat_id"] == t_seat and s.get("ticket_secret") == t_secret:

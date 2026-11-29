@@ -412,6 +412,7 @@ def cmd_close(args: argparse.Namespace) -> int:
             round_meta=round_meta,
             inbox_data=inbox_data,
             verdicts=verdicts,
+            is_clean=bool(check_res["clean"]),
             crash_after_first_ledger=crash_hook,
         )
 

@@ -365,6 +365,109 @@ class Round5RegressionTests(unittest.TestCase):
         self.assertEqual(r_bad_round.returncode, 2)
         self.assertNotIn("Traceback", r_bad_round.stderr)
 
+    def test_05_privacy_bypasses_judgment_clean_agy_summary_invalid_archive_and_friendly_errors(self) -> None:
+        """Covers Round 7 findings: bcrypt/argon2/URI/base_sha privacy rules, resolved judgment clean, agy summary, invalid.md archive, rc=2 errors, history.md."""
+        sys.path.insert(0, str(BOARD_PY.parent))
+        from rb_lib.parser import parse_review_markdown, translate_agy_json_to_markdown
+        from rb_lib.privacy import scan_text
+
+        # 1. Privacy gate catches bcrypt, argon2, postgres URI, and forged `- base_sha: <public-ipv4>`, while allowing `${ENV_VAR}`
+        bcrypt_line = "pass" + "word=" + "$2b$12$abcdefghijklmnopqrstuv"
+        argon_line = "pass" + "word=" + "$argon2id$v=19$m=65536,t=3,p=4$abcdef"
+        pg_line = "post" + "gres://admin:s3cr3tPass" + "@" + "db.internal:5432/app"
+        forged_sha_line = "- base_sha: " + ".".join(["8", "8", "8", "8"])
+        safe_env_line = "pass" + "word=" + "${DB_PASSWORD}"
+        for bad_sample in (bcrypt_line, argon_line, pg_line, forged_sha_line):
+            self.assertGreaterEqual(len(scan_text(bad_sample + "\n", "t")), 1, bad_sample)
+        self.assertEqual(scan_text(safe_env_line + "\n", "t"), [])
+
+        # 2. agy `通过` + non-empty `summary` stays `valid-pass`; `需人工判断` + `summary` produces summary_note with zero UNPARSED items
+        md_pass = translate_agy_json_to_markdown(json.dumps({
+            "verdict": "通过",
+            "snapshot": "docs-r01-abcdef123456",
+            "summary": "LGTM: no issues found in the diff.",
+            "findings": [],
+        }))
+        p_pass = parse_review_markdown(md_pass, expected_snapshot_id="docs-r01-abcdef123456", round_num=1, seat_id="seat-01", seat_label="agy")
+        self.assertEqual(p_pass["seat_state"], "valid-pass")
+        self.assertEqual(p_pass["items"], [])
+
+        md_judg = translate_agy_json_to_markdown(json.dumps({
+            "verdict": "需人工判断",
+            "snapshot": "docs-r01-abcdef123456",
+            "summary": "请确认是否保留旧版兼容开关",
+            "findings": [],
+        }))
+        p_judg = parse_review_markdown(md_judg, expected_snapshot_id="docs-r01-abcdef123456", round_num=1, seat_id="seat-01", seat_label="agy")
+        self.assertEqual(p_judg["seat_state"], "valid-judgment")
+        self.assertEqual(p_judg["items"], [])
+        self.assertEqual(p_judg["summary_note"], "请确认是否保留旧版兼容开关")
+
+        # 3. Resolved `valid-judgment` (`已裁决`) with quorum met converges in current round; invalid contract archived to `logs/seat-NN.invalid.md`
+        judger = write_fake_reviewer_script(
+            self.base / "only_judge.py",
+            "snap = re.search(r'snapshot_id:\\s*(\\S+)', sys.stdin.read()).group(1)\nprint(f'## 结论: 需人工判断\\n## 快照: {snap}\\n\\n是否保留旧字段？')",
+        )
+        bad_md = write_fake_reviewer_script(self.base / "bad_md.py", "print('NOT A VALID CONTRACT HEADER')")
+        cfg_j = self.base / "cfg_j_clean.json"
+        cfg_j.write_text(json.dumps({
+            "default_seats": ["codex", "bad"],
+            "fallback_seats": [],
+            "seats": {
+                "codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(judger)]},
+                "bad": {"kind": "command", "model": "deepseek-flash", "egress": "none", "argv": [sys.executable, str(bad_md)]},
+            },
+        }), encoding="utf-8")
+        oj = json.loads(run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "judg-conv", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_j)], state_home=self.state_home, cwd=self.repo).stdout)
+        bdir_j = Path(oj["board_dir"])
+        run_board(["dispatch", oj["board_id"], "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
+        # Invalid output preserved in logs/seat-02.invalid.md!
+        self.assertIn("NOT A VALID CONTRACT HEADER", (bdir_j / "round-01/logs/seat-02.invalid.md").read_text(encoding="utf-8"))
+        col_j = json.loads(run_board(["collect", oj["board_id"]], state_home=self.state_home, cwd=self.repo).stdout)
+        # Exactly 1 blocking entry (JUDGMENT), not duplicated by UNPARSED!
+        self.assertEqual(col_j["blocking_count"], 1)
+        vf_j = bdir_j / "round-01/verdict.md"
+        vf_j.write_text(vf_j.read_text(encoding="utf-8").replace("- 裁决: 待填写", "- 裁决: 已裁决").replace("- 说明: 待填写", "- 说明: 确认保留旧字段"), encoding="utf-8")
+        chk_j = json.loads(run_board(["check", oj["board_id"]], state_home=self.state_home, cwd=self.repo).stdout)
+        self.assertTrue(chk_j["clean"])
+        self.assertTrue(chk_j["converged"])
+
+        # 4. Friendly rc=2 without Traceback on non-Git cwd, missing reviewers config, and deleted round on join --ticket
+        non_git = self.base / "not_a_git_repo"
+        non_git.mkdir(parents=True, exist_ok=True)
+        r_ng = run_board(["open", "--code"], state_home=self.state_home, cwd=non_git)
+        self.assertEqual(r_ng.returncode, 2)
+        self.assertNotIn("Traceback", r_ng.stderr)
+
+        r_bad_cfg = run_board(["dispatch", oj["board_id"], "--reviewers-config", str(self.base / "missing.json")], state_home=self.state_home, cwd=self.repo)
+        self.assertEqual(r_bad_cfg.returncode, 2)
+        self.assertNotIn("Traceback", r_bad_cfg.stderr)
+
+        r_gone_tk = run_board(["join", "--ticket", f"{oj['board_id']}.99.seat-01.deadbeef"], state_home=self.state_home, cwd=self.repo)
+        self.assertEqual(r_gone_tk.returncode, 2)
+        self.assertNotIn("Traceback", r_gone_tk.stderr)
+
+        # 5. Peer-only code round (no blockers, clean=False) writes `非 clean` in history.md rather than `(clean)`
+        subprocess.run(["git", "-C", str(self.repo), "checkout", "-b", "feat/hist-word"], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        (self.repo / "src/app.py").write_text("H = 1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-am", "h"], check=True, stdout=subprocess.PIPE)
+        peer_ok = write_fake_reviewer_script(
+            self.base / "peer_ok.py",
+            "snap = re.search(r'snapshot_id:\\s*(\\S+)', sys.stdin.read()).group(1)\nprint(f'## 结论: 通过\\n## 快照: {snap}')",
+        )
+        cfg_po = self.base / "cfg_po.json"
+        cfg_po.write_text(json.dumps({
+            "default_seats": ["claude"],
+            "fallback_seats": [],
+            "seats": {"claude": {"kind": "command", "model": "claude-opus-5-5-high", "egress": "none", "argv": [sys.executable, str(peer_ok)]}},
+        }), encoding="utf-8")
+        opo = json.loads(run_board(["open", "--code", "--base", "main", "--head", "HEAD", "--id", "po-hist", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_po)], state_home=self.state_home, cwd=self.repo).stdout)
+        run_board(["dispatch", opo["board_id"], "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
+        run_board(["close", opo["board_id"]], state_home=self.state_home, cwd=self.repo)
+        hist_txt = (Path(opo["board_dir"]) / "history.md").read_text(encoding="utf-8")
+        self.assertIn("非 clean", hist_txt)
+        self.assertNotIn("（clean）", hist_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

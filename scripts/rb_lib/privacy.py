@@ -9,11 +9,16 @@ from typing import Any
 
 
 EXEMPT_LINE_PATTERNS = (
-    re.compile(r"^\s*[-*]?\s*(?:`)?(?:snapshot_sha256|base_sha|head_sha|reviewed_head_sha|snapshot_id|board_id)(?:`)?\s*:\s*[0-9a-fA-F._-]+\s*$"),
-    re.compile(r"^##\s*快照\s*:\s*\S+\s*$"),
+    re.compile(
+        r"^\s*[-*]?\s*(?:`)?(?:snapshot_sha256|base_sha|head_sha|reviewed_head_sha|snapshot_id|board_id)(?:`)?\s*:\s*"
+        r"(?:[0-9a-fA-F]{7,64}|[0-9a-f]{8}|(?:docs|commits|worktree)-r\d{2}-[0-9a-fA-F-]+|None|null|local-worktree-only)\s*$"
+    ),
+    re.compile(r"^##\s*快照\s*:\s*(?:docs|commits|worktree)-r\d{2}-[0-9a-fA-F-]+\s*$"),
     re.compile(r"^index\s+[0-9a-fA-F]{7,64}\.\.[0-9a-fA-F]{7,64}(?:\s+\d+)?\s*$"),
     re.compile(r"^(?:commit|From)\s+[0-9a-fA-F]{40}\b"),
 )
+
+ENV_PLACEHOLDER_RE = re.compile(r"^(?:\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_:-]*\})|\{\{[^}]+\}\}|<[^>]+>)$")
 
 STRONG_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("private_key", re.compile(r"-----BEGIN [A-Z0-9 _-]+KEY-----")),
@@ -21,13 +26,20 @@ STRONG_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("github_token", re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{20,}\b")),
     ("slack_token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
     ("sk_api_key", re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b")),
+    (
+        "connection_uri",
+        re.compile(
+            r"(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis(?:s)?|amqp(?:s)?)://"
+            r"[^/\s:@'\"<>]+:(?!<|\$\{)[^@\s'\"<>]+@[^\s'\"<>]+"
+        ),
+    ),
     ("deploy_host", re.compile(r"""\bDEPLOY_HOST\s*[:=]\s*(?!<|\$\{)(?:'[^']*'|"[^"]*"|[^\s#;]+)""")),
     ("pem_path", re.compile(r"(?<![A-Za-z0-9_])(?:~|/Users/|/home/|/etc/|/var/|/root/|/opt/)[\w./-]*\.pem\b")),
     (
         "sensitive_assignment",
         re.compile(
             r"(?i)\b(?:\w*[_-])?(?:api[_-]?key|secret|token|password|passwd|auth[_-]?token|credential)[_-]?\w*"
-            r"\s*[:=]\s*['\"]?[0-9a-zA-Z/+=_-]{16,}"
+            r"\s*[:=]\s*['\"]?[0-9a-zA-Z/+=_.$:@~%-]{12,}"
         ),
     ),
 )
@@ -159,8 +171,15 @@ def scan_text(text: str, source_label: str = "request.md") -> list[dict[str, Any
             for match in pattern.finditer(line):
                 raw_match = match.group(0)
                 if rule_name == "sensitive_assignment":
+                    if line[match.end() :].lstrip().startswith("("):
+                        # Function/constructor call like `secret = make_ticket(...)`, not a hardcoded credential
+                        continue
                     rhs = re.split(r"[:=]", raw_match, maxsplit=1)[-1].strip(" '\"")
-                    if rhs.lower() in PLACEHOLDER_VALUES or rhs.startswith(("$", "{", "os.environ", "env.", "secrets.")):
+                    if (
+                        rhs.lower() in PLACEHOLDER_VALUES
+                        or ENV_PLACEHOLDER_RE.fullmatch(rhs)
+                        or rhs.startswith(("os.environ", "env.", "secrets."))
+                    ):
                         continue
                 hits.append({
                     "source": source_label,
