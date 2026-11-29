@@ -301,6 +301,8 @@ def get_current_head_sha(repo_dir: Path) -> str:
 
 def is_working_tree_dirty(repo_dir: Path, exclude_rel_prefixes: tuple[str, ...] = ()) -> bool:
     res = _run_git(repo_dir, ["status", "--porcelain", "-z", "-uall"])
+    if res.returncode != 0:
+        raise SnapshotError(f"无法检查工作区状态: {res.stderr.decode('utf-8', 'replace').strip()}")
     if not res.stdout:
         return False
     entries = [e.decode("utf-8", "replace") for e in res.stdout.split(b"\x00") if e]
@@ -460,7 +462,10 @@ def create_round_snapshot(
     elif snapshot_type == "worktree":
         p_base = _run_git(live_top, ["rev-parse", base_ref])
         if p_base.returncode != 0:
-            p_base = _run_git(live_top, ["rev-parse", "HEAD"])
+            raise SnapshotError(
+                f"无法解析 base 引用 {base_ref}: {p_base.stderr.decode('utf-8', 'replace').strip()} "
+                "（如本地无远端分支，请显式传 `--base HEAD` 或有效本地分支名）"
+            )
         base_sha = p_base.stdout.decode("utf-8").strip()
         head_sha = get_current_head_sha(live_top)
 

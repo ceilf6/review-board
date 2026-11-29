@@ -14,7 +14,13 @@ description: "跨 CLI 多厂商方案（plan）与代码（code）协作评审�
 优先调用已安装到 `PATH` 的 `review-board`；若不在 `PATH` 中，直接调用本技能目录下的 `python3 <skill_dir>/scripts/board.py`（两者等价）：
 
 ```bash
-RB_BIN="$(command -v review-board 2>/dev/null || echo "python3 $HOME/.agents/skills/review-board/scripts/board.py")"
+rb() {
+  if command -v review-board >/dev/null 2>&1; then
+    review-board "$@"
+  else
+    python3 "$HOME/.agents/skills/review-board/scripts/board.py" "$@"
+  fi
+}
 ```
 
 > **出口校验前置说明**：默认席位要求存在住宅出口校验脚本（按 `REVIEW_BOARD_RWP_SCRIPT` → `~/.review-board/reviewers.json` 的 `rwp_script` → `~/.local/share/run-with-proxy/run-with-proxy.sh` 查找）；未配置时席位会安全阻断为 `blocked:egress`。
@@ -29,7 +35,7 @@ RB_BIN="$(command -v review-board 2>/dev/null || echo "python3 $HOME/.agents/ski
 
 - **评审方案文档（`plan` 模式）**：
   ```bash
-  "$RB_BIN" open site/sessions/plans/2026-11-28-theme-switching.md \
+  rb open site/sessions/plans/2026-11-28-theme-switching.md \
     --author-cli claude \
     --author-model claude-opus-4-6 \
     --out-of-scope "IE/旧版 Safari;离线态"
@@ -40,13 +46,13 @@ RB_BIN="$(command -v review-board 2>/dev/null || echo "python3 $HOME/.agents/ski
 - **评审代码变更（`code` 模式，对齐 Harness Loop 第 4 步）**：
   ```bash
   # 评审已提交的分支变更（默认 --snapshot commits，生成可用于 PR 的 cr-summary.md）
-  "$RB_BIN" open --code --base origin/main --head HEAD \
+  rb open --code --base origin/main --head HEAD \
     --id pr-88 \
     --author-cli agy \
     --author-model gemini-4-carbon-high
 
   # 评审尚未 commit 的本地改动（仅对本地工作区背书，不为 PR 提交背书）
-  "$RB_BIN" open --code --snapshot worktree --base HEAD \
+  rb open --code --snapshot worktree --base HEAD \
     --author-cli claude \
     --author-model claude-opus-4-6
   ```
@@ -58,7 +64,7 @@ RB_BIN="$(command -v review-board 2>/dev/null || echo "python3 $HOME/.agents/ski
 将 `dispatch` **放入后台任务运行**（Claude Code 使用 `run_in_background: true`；Antigravity 设置 `WaitMsBeforeAsync` 后台化；Codex 会话传入 `--author-session <CODEX_THREAD_ID>` 由 `codex queue --resume` 自动唤醒）：
 
 ```bash
-"$RB_BIN" dispatch <board_id_or_alias>
+rb dispatch <board_id_or_alias>
 ```
 
 - 派发期间你可继续做其他不冲突的工作，或结束当前回合静待后台进程退出自动回调唤醒（等待期间 **0 Token 消耗**）。
@@ -69,7 +75,7 @@ RB_BIN="$(command -v review-board 2>/dev/null || echo "python3 $HOME/.agents/ski
 被唤醒后执行：
 
 ```bash
-"$RB_BIN" collect <board_id_or_alias>
+rb collect <board_id_or_alias>
 ```
 
 1. 阅读输出的 `inbox.md`（已按 `blocker > major > minor > nit` 排序截断，并附稳定编号如 `r01-seat01-R1` 及疑似重复提示）。
@@ -87,8 +93,8 @@ RB_BIN="$(command -v review-board 2>/dev/null || echo "python3 $HOME/.agents/ski
 ### 4. 校验与封轮结算（`check` → `close`）
 
 ```bash
-"$RB_BIN" check <board_id_or_alias>
-"$RB_BIN" close <board_id_or_alias>
+rb check <board_id_or_alias>
+rb close <board_id_or_alias>
 ```
 
 - `check` 返回 `status = "converged"`（退出码 `0`）时，说明已满足法定票数且连续 `--require-clean` 轮无新增阻塞项，`close` 后本讨论区定稿完成（`code` 模式在讨论区根目录生成可直接贴入 PR 的 `cr-summary.md`）。
@@ -103,7 +109,7 @@ RB_BIN="$(command -v review-board 2>/dev/null || echo "python3 $HOME/.agents/ski
 ### 1. 报名占席并领取凭据（`join`）
 
 ```bash
-"$RB_BIN" join <board_id_or_alias> --as <你的标识> --model <你的当前模型>
+rb join <board_id_or_alias> --as <你的标识> --model <你的当前模型>
 ```
 
 - 若同名别名跨仓库命中多条，命令会列出候选 `board_id` 与仓库路径，改传唯一 `board_id` 重新执行即可。
@@ -130,7 +136,7 @@ RB_BIN="$(command -v review-board 2>/dev/null || echo "python3 $HOME/.agents/ski
    ```
 3. 调用 `submit` 校验契约并原子交稿：
    ```bash
-   "$RB_BIN" submit --ticket "<ticket>" --file /tmp/rb-review.md
+   rb submit --ticket "<ticket>" --file /tmp/rb-review.md
    ```
 
 ---
@@ -138,6 +144,6 @@ RB_BIN="$(command -v review-board 2>/dev/null || echo "python3 $HOME/.agents/ski
 ## 三、查看全局状态（`status`）
 
 ```bash
-"$RB_BIN" status                  # 列出本机全部讨论区及收敛状态
-"$RB_BIN" status <board_id>       # 查看单个讨论区与当前轮次席位详情
+rb status                  # 列出本机全部讨论区及收敛状态
+rb status <board_id>       # 查看单个讨论区与当前轮次席位详情
 ```

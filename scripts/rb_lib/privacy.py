@@ -26,13 +26,27 @@ STRONG_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "sensitive_assignment",
         re.compile(
-            r"(?i)\b(?:api[_-]?key|secret|token|password|passwd|auth[_-]?token|credential)[_-]?\w*"
+            r"(?i)\b(?:\w*[_-])?(?:api[_-]?key|secret|token|password|passwd|auth[_-]?token|credential)[_-]?\w*"
             r"\s*[:=]\s*['\"]?[0-9a-zA-Z/+=_-]{16,}"
         ),
     ),
 )
 
 IPV4_CANDIDATE_RE = re.compile(r"(?<![0-9A-Za-z._-])(\d{1,3}(?:\.\d{1,3}){3})(?![0-9A-Za-z._-])")
+IPV6_CANDIDATE_RE = re.compile(
+    r"(?<![0-9A-Za-z:_.-])"
+    r"((?:[0-9A-Fa-f]{1,4}:){2,7}[0-9A-Fa-f]{1,4}"
+    r"|(?:[0-9A-Fa-f]{1,4}:){1,7}:"
+    r"|:(?::[0-9A-Fa-f]{1,4}){1,7}"
+    r"|(?:[0-9A-Fa-f]{1,4}:){1,6}:[0-9A-Fa-f]{1,4}"
+    r"|(?:[0-9A-Fa-f]{1,4}:){1,5}(?::[0-9A-Fa-f]{1,4}){1,2}"
+    r"|(?:[0-9A-Fa-f]{1,4}:){1,4}(?::[0-9A-Fa-f]{1,4}){1,3}"
+    r"|(?:[0-9A-Fa-f]{1,4}:){1,3}(?::[0-9A-Fa-f]{1,4}){1,4}"
+    r"|(?:[0-9A-Fa-f]{1,4}:){1,2}(?::[0-9A-Fa-f]{1,4}){1,5}"
+    r"|[0-9A-Fa-f]{1,4}:(?::[0-9A-Fa-f]{1,4}){1,6}"
+    r"|::(?:ffff(?::0{1,4})?:)?(?:\d{1,3}\.){3}\d{1,3})"
+    r"(?![0-9A-Za-z:_.-])"
+)
 EMAIL_CANDIDATE_RE = re.compile(r"(?<![0-9A-Za-z._%+-])([A-Za-z0-9._%+-]{2,}@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+))(?![0-9A-Za-z_-])")
 
 EXEMPT_IPV4_NETS = (
@@ -44,6 +58,16 @@ EXEMPT_IPV4_NETS = (
     ipaddress.ip_network("198.51.100.0/24"),
     ipaddress.ip_network("203.0.113.0/24"),
     ipaddress.ip_network("255.255.255.255/32"),
+)
+
+EXEMPT_IPV6_NETS = (
+    ipaddress.ip_network("::/128"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("2001:db8::/32"),
+    ipaddress.ip_network("100::/64"),
+    ipaddress.ip_network("ff00::/8"),
 )
 
 EXEMPT_EMAIL_DOMAINS = (
@@ -75,6 +99,23 @@ def _is_exempt_ipv4(ip_str: str) -> bool:
     return any(addr in net for net in EXEMPT_IPV4_NETS)
 
 
+def _is_exempt_ipv6(ip_str: str) -> bool:
+    # Avoid treating 2-part C++/Rust identifiers like `dead::beef` as IPv6 literals
+    if "::" in ip_str and ip_str.count(":") == 2:
+        lhs, rhs = ip_str.split("::", 1)
+        if lhs and rhs and lhs.isalpha() and rhs.isalpha():
+            return True
+    try:
+        addr = ipaddress.IPv6Address(ip_str)
+    except ipaddress.AddressValueError:
+        return True
+    if addr.ipv4_mapped is not None:
+        return _is_exempt_ipv4(str(addr.ipv4_mapped))
+    if addr.is_loopback or addr.is_unspecified or addr.is_link_local or addr.is_private or addr.is_multicast:
+        return True
+    return any(addr in net for net in EXEMPT_IPV6_NETS)
+
+
 def _is_exempt_email(full_email: str, domain: str) -> bool:
     dom = domain.lower().strip(".")
     if dom in EXEMPT_EMAIL_DOMAINS:
@@ -94,14 +135,15 @@ def _is_exempt_email(full_email: str, domain: str) -> bool:
 def redact_snippet(text: str, start: int, end: int) -> str:
     matched = text[start:end]
     sep_match = re.search(r"[:=]", matched)
+    left = max(0, start - 16)
     if sep_match:
         key_prefix = matched[: sep_match.end()]
-        masked = f"{key_prefix}<REDACTED>"
-    elif len(matched) <= 12:
+        # Mask the entire RHS of key=value / key: value lines so trailing secret segments never leak
+        return (text[left:start] + f"[{key_prefix}<REDACTED>]").strip()
+    if len(matched) <= 12:
         masked = "<REDACTED>"
     else:
         masked = matched[:3] + "...<REDACTED>"
-    left = max(0, start - 16)
     right = min(len(text), end + 16)
     return (text[left:start] + f"[{masked}]" + text[end:right]).strip()
 
@@ -137,6 +179,16 @@ def scan_text(text: str, source_label: str = "request.md") -> list[dict[str, Any
                     "excerpt": redact_snippet(line, match.start(1), match.end(1)),
                 })
 
+        for match in IPV6_CANDIDATE_RE.finditer(line):
+            ip6_txt = match.group(1)
+            if not _is_exempt_ipv6(ip6_txt):
+                hits.append({
+                    "source": source_label,
+                    "line": lineno,
+                    "rule": "ipv6_literal",
+                    "excerpt": redact_snippet(line, match.start(1), match.end(1)),
+                })
+
         for match in EMAIL_CANDIDATE_RE.finditer(line):
             full_mail, domain = match.group(1), match.group(2)
             if not _is_exempt_email(full_mail, domain):
@@ -151,15 +203,17 @@ def scan_text(text: str, source_label: str = "request.md") -> list[dict[str, Any
 
 
 def strip_ip_literals(text: str) -> str:
-    """Sanitize any IPv4/IPv6 literals from wrapper diagnostic text before storing in round.json."""
-    def _repl(match: re.Match[str]) -> str:
+    """Sanitize any non-exempt IPv4/IPv6 literals from wrapper diagnostic text before storing in round.json."""
+    def _repl_v4(match: re.Match[str]) -> str:
         ip_txt = match.group(1)
-        if _is_exempt_ipv4(ip_txt):
-            return ip_txt
-        return "<REDACTED_IP>"
+        return ip_txt if _is_exempt_ipv4(ip_txt) else "<REDACTED_IP>"
 
-    cleaned = IPV4_CANDIDATE_RE.sub(_repl, text)
-    cleaned = re.sub(r"\b(?:[0-9a-fA-F]{1,4}:){3,7}[0-9a-fA-F]{1,4}\b", "<REDACTED_IPV6>", cleaned)
+    def _repl_v6(match: re.Match[str]) -> str:
+        ip6_txt = match.group(1)
+        return ip6_txt if _is_exempt_ipv6(ip6_txt) else "<REDACTED_IPV6>"
+
+    cleaned = IPV4_CANDIDATE_RE.sub(_repl_v4, text)
+    cleaned = IPV6_CANDIDATE_RE.sub(_repl_v6, cleaned)
     return cleaned
 
 

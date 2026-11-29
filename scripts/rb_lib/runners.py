@@ -15,7 +15,7 @@ import time
 from typing import Any
 
 from .locks import atomic_write_json, atomic_write_text, seal_and_board_lock, utc_now_iso
-from .parser import parse_review_markdown, translate_agy_json_to_markdown
+from .parser import TERMINAL_SEAT_STATUSES, parse_review_markdown, translate_agy_json_to_markdown
 from .privacy import strip_ip_literals
 
 
@@ -131,9 +131,15 @@ def _merge_reviewer_cfg(base: dict[str, Any], override: dict[str, Any]) -> dict[
     for top_key in ("default_seats", "fallback_seats", "rwp_script"):
         if top_key in override:
             merged[top_key] = override[top_key]
-    seats = dict(base.get("seats", {}))
+    seats = {k: (dict(v) if isinstance(v, dict) else v) for k, v in (base.get("seats") or {}).items()}
     for k, v in (override.get("seats") or {}).items():
-        seats[k] = v
+        base_seat = seats.get(k)
+        if isinstance(v, dict) and isinstance(base_seat, dict) and ("kind" not in v or v.get("kind") == base_seat.get("kind")):
+            combined = dict(base_seat)
+            combined.update(v)
+            seats[k] = combined
+        else:
+            seats[k] = v
     merged["seats"] = seats
     return merged
 
@@ -321,7 +327,8 @@ class RunningSeat:
     seat_id: str
     seat_meta: dict[str, Any]
     seat_cfg: dict[str, Any]
-    proc: subprocess.Popen[bytes]
+    proc: subprocess.Popen[bytes] | None
+    pid: int
     started_at: float
     stage_dir: Path
     fd3_part: Path
@@ -329,7 +336,57 @@ class RunningSeat:
     staged_stderr: Path
     staged_raw_json: Path
     staged_review: Path
+    exit_rc_file: Path
     egress_log: Path
+
+
+def build_running_seat_handle(
+    *,
+    seat_meta: dict[str, Any],
+    seat_cfg: dict[str, Any],
+    state_root: Path,
+    board_id: str,
+    round_num: int,
+    stage_dir: Path,
+    proc: subprocess.Popen[bytes] | None,
+    pid: int,
+    started_at: float | None = None,
+) -> RunningSeat:
+    seat_id = seat_meta["seat_id"]
+    fmt = seat_output_format(seat_cfg)
+    egress_dir = state_root / "egress" / board_id / f"round-{round_num:02d}"
+    egress_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(egress_dir, 0o700)
+    return RunningSeat(
+        seat_id=seat_id,
+        seat_meta=seat_meta,
+        seat_cfg=seat_cfg,
+        proc=proc,
+        pid=pid,
+        started_at=started_at if started_at is not None else time.monotonic(),
+        stage_dir=stage_dir,
+        fd3_part=(stage_dir / f"{seat_id}.raw.json.part") if fmt == "agy-json" else (stage_dir / f"{seat_id}.md.part"),
+        codex_out_part=stage_dir / f"{seat_id}.codex-last.part",
+        staged_stderr=stage_dir / f"{seat_id}.stderr.log",
+        staged_raw_json=stage_dir / f"{seat_id}.raw.json",
+        staged_review=stage_dir / f"{seat_id}.md",
+        exit_rc_file=stage_dir / f"{seat_id}.exit.rc",
+        egress_log=egress_dir / f"{seat_id}.log",
+    )
+
+
+def is_pid_alive(pid: int | None) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
 
 
 def spawn_seat(
@@ -352,21 +409,18 @@ def spawn_seat(
         )
 
     seat_id = seat_meta["seat_id"]
-    fmt = seat_output_format(seat_cfg)
-
     stage_dir = allocate_inflight_stage_dir(state_root, board_id, round_num, seat_id)
     seat_meta["staged_dir"] = str(stage_dir)
-
-    egress_dir = state_root / "egress" / board_id / f"round-{round_num:02d}"
-    egress_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(egress_dir, 0o700)
-
-    fd3_part = (stage_dir / f"{seat_id}.raw.json.part") if fmt == "agy-json" else (stage_dir / f"{seat_id}.md.part")
-    codex_out_part = stage_dir / f"{seat_id}.codex-last.part"
-    staged_stderr = stage_dir / f"{seat_id}.stderr.log"
-    staged_raw_json = stage_dir / f"{seat_id}.raw.json"
-    staged_review = stage_dir / f"{seat_id}.md"
-    egress_log = egress_dir / f"{seat_id}.log"
+    handle = build_running_seat_handle(
+        seat_meta=seat_meta,
+        seat_cfg=seat_cfg,
+        state_root=state_root,
+        board_id=board_id,
+        round_num=round_num,
+        stage_dir=stage_dir,
+        proc=None,
+        pid=0,
+    )
 
     (round_dir / "reviews").mkdir(parents=True, exist_ok=True)
     (round_dir / "logs").mkdir(parents=True, exist_ok=True)
@@ -376,7 +430,7 @@ def spawn_seat(
         skill_root=skill_root,
         round_input_dir=round_dir / "input",
         snapshot_wt=snapshot_wt,
-        codex_out_part=codex_out_part,
+        codex_out_part=handle.codex_out_part,
         seat_id=seat_id,
     )
     child_env = build_sanitized_seat_env(seat_cfg)
@@ -384,10 +438,16 @@ def spawn_seat(
     if egress_policy == "run_with_proxy":
         rwp_script = resolve_rwp_script(seat_cfg, global_rwp_script)
         outer_script = (
-            'fd3_out="$1"; fd4_err="$2"; rwp="$3"; shift 3\n'
+            'fd3_out="$1"; fd4_err="$2"; rc_out="$3"; rwp="$4"; shift 4\n'
             'exec 3>"$fd3_out" 4>"$fd4_err"\n'
-            'source "$rwp" || exit $?\n'
-            f"run_with_proxy /bin/bash -c '{TRANSPARENT_BODY}' _ \"$@\"\n"
+            'rc=0\n'
+            'if source "$rwp"; then\n'
+            f"  run_with_proxy /bin/bash -c '{TRANSPARENT_BODY}' _ \"$@\" || rc=$?\n"
+            'else\n'
+            '  rc=$?\n'
+            'fi\n'
+            'printf "%s\\n" "$rc" > "$rc_out"\n'
+            'exit "$rc"\n'
         )
         launch_argv = [
             "/bin/bash",
@@ -396,16 +456,20 @@ def spawn_seat(
             "-c",
             outer_script,
             "_",
-            str(fd3_part),
-            str(staged_stderr),
+            str(handle.fd3_part),
+            str(handle.staged_stderr),
+            str(handle.exit_rc_file),
             str(rwp_script),
             *true_argv,
         ]
     else:
         outer_script = (
-            'fd3_out="$1"; fd4_err="$2"; shift 2\n'
+            'fd3_out="$1"; fd4_err="$2"; rc_out="$3"; shift 3\n'
             'exec 3>"$fd3_out" 4>"$fd4_err"\n'
-            f"{TRANSPARENT_BODY}\n"
+            'rc=0\n'
+            f"/bin/bash --noprofile --norc -c '{TRANSPARENT_BODY}' _ \"$@\" || rc=$?\n"
+            'printf "%s\\n" "$rc" > "$rc_out"\n'
+            'exit "$rc"\n'
         )
         launch_argv = [
             "/bin/bash",
@@ -414,12 +478,13 @@ def spawn_seat(
             "-c",
             outer_script,
             "_",
-            str(fd3_part),
-            str(staged_stderr),
+            str(handle.fd3_part),
+            str(handle.staged_stderr),
+            str(handle.exit_rc_file),
             *true_argv,
         ]
 
-    egress_fd_raw = os.open(str(egress_log), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+    egress_fd_raw = os.open(str(handle.egress_log), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
     f_egress = os.fdopen(egress_fd_raw, "wb")
     open_handles: list[Any] = [f_egress]
 
@@ -447,20 +512,11 @@ def spawn_seat(
             except OSError:
                 pass
 
-    return RunningSeat(
-        seat_id=seat_id,
-        seat_meta=seat_meta,
-        seat_cfg=seat_cfg,
-        proc=proc,
-        started_at=time.monotonic(),
-        stage_dir=stage_dir,
-        fd3_part=fd3_part,
-        codex_out_part=codex_out_part,
-        staged_stderr=staged_stderr,
-        staged_raw_json=staged_raw_json,
-        staged_review=staged_review,
-        egress_log=egress_log,
-    )
+    seat_meta["pid"] = proc.pid
+    handle.proc = proc
+    handle.pid = proc.pid
+    handle.started_at = time.monotonic()
+    return handle
 
 
 def _tail_text(path: Path, max_chars: int = 600) -> str:
@@ -592,6 +648,9 @@ def publish_persisted_staged_seats(round_dir: Path, seats: list[dict[str, Any]],
         except ValueError:
             continue
 
+        if is_pid_alive(s.get("pid")):
+            continue
+
         sid = s["seat_id"]
         st_err = sdir_resolved / f"{sid}.stderr.log"
         st_raw = sdir_resolved / f"{sid}.raw.json"
@@ -606,10 +665,11 @@ def publish_persisted_staged_seats(round_dir: Path, seats: list[dict[str, Any]],
 
         shutil.rmtree(sdir_resolved, ignore_errors=True)
         s["staged_dir"] = None
+        s["pid"] = None
 
 
 def _cleanup_parts(running: RunningSeat) -> None:
-    for p in (running.fd3_part, running.codex_out_part):
+    for p in (running.fd3_part, running.codex_out_part, running.exit_rc_file):
         if p.exists():
             try:
                 p.unlink()
@@ -617,24 +677,54 @@ def _cleanup_parts(running: RunningSeat) -> None:
                 pass
 
 
-def kill_process_group(proc: subprocess.Popen[bytes]) -> None:
-    if proc.poll() is not None:
+def poll_running_seat(running: RunningSeat) -> int | None:
+    """Return exit code if seat has terminated, or None if still running (supports adopted PIDs)."""
+    if running.proc is not None:
+        return running.proc.poll()
+    if is_pid_alive(running.pid):
+        return None
+    if running.exit_rc_file.is_file():
+        try:
+            return int(running.exit_rc_file.read_text(encoding="utf-8").strip())
+        except ValueError:
+            return 1
+    return -9
+
+
+def kill_running_seat(running: RunningSeat) -> None:
+    """Terminate a live or adopted seat process group."""
+    if running.proc is not None and running.proc.poll() is not None:
+        return
+    pid = running.proc.pid if running.proc is not None else running.pid
+    if pid <= 0 or not is_pid_alive(pid):
         return
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
+        os.killpg(pid, signal.SIGTERM)
     except ProcessLookupError:
         return
     except OSError:
-        proc.terminate()
+        if running.proc is not None:
+            running.proc.terminate()
+        else:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                return
     deadline = time.monotonic() + 2.0
     while time.monotonic() < deadline:
-        if proc.poll() is not None:
+        if (running.proc is not None and running.proc.poll() is not None) or not is_pid_alive(pid):
             return
         time.sleep(0.1)
     try:
-        os.killpg(proc.pid, signal.SIGKILL)
+        os.killpg(pid, signal.SIGKILL)
     except OSError:
-        proc.kill()
+        if running.proc is not None:
+            running.proc.kill()
+        else:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
 
 
 def should_trigger_fallback(seat: dict[str, Any]) -> bool:
@@ -690,7 +780,7 @@ def trigger_author_wakeup(
 
 
 def is_terminal_seat_status(status: str) -> bool:
-    return status in ("done", "failed", "timeout", "blocked:egress", "invalid_contract", "skipped")
+    return status in TERMINAL_SEAT_STATUSES
 
 
 def try_seal_round(

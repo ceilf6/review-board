@@ -60,7 +60,7 @@ def read_json(path: Path) -> Any:
 
 @contextmanager
 def file_lock(lock_path: Path) -> Iterator[None]:
-    """Acquire an exclusive fcntl.flock on lock_path."""
+    """Acquire an exclusive blocking fcntl.flock on lock_path."""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
     try:
@@ -69,6 +69,24 @@ def file_lock(lock_path: Path) -> Iterator[None]:
     finally:
         try:
             fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+@contextmanager
+def try_file_lock(lock_path: Path) -> Iterator[None]:
+    """Acquire an exclusive non-blocking fcntl.flock on lock_path (raises BlockingIOError if held)."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    locked = False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        locked = True
+        yield
+    finally:
+        try:
+            if locked:
+                fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)
 
@@ -109,6 +127,13 @@ def load_registry_unlocked(reg_file: Path) -> dict[str, Any]:
     if not isinstance(data, dict) or not isinstance(data.get("boards"), dict):
         return {"boards": {}}
     return data
+
+
+def allocate_board_id(state_root: Path | None = None) -> str:
+    """Allocate a fresh unused 8-hex board_id without mutating boards.json yet."""
+    with registry_lock(state_root) as reg_file:
+        reg = load_registry_unlocked(reg_file)
+        return generate_board_id(reg["boards"])
 
 
 def register_board(

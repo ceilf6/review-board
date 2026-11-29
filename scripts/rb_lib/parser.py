@@ -8,6 +8,7 @@ from typing import Any
 
 
 VALID_VERDICTS = ("通过", "请求修改", "需人工判断")
+TERMINAL_SEAT_STATUSES = frozenset({"done", "failed", "timeout", "blocked:egress", "invalid_contract", "skipped"})
 SEVERITY_ORDER = {
     "blocker": 0,
     "major": 1,
@@ -385,12 +386,11 @@ def validate_verdicts_and_convergence(
     deferred_ids: set[str],
 ) -> dict[str, Any]:
     """Evaluate blocking item verdicts, valid-judgment settlement, quorum, and convergence (§5, §6)."""
-    kind = board_meta["kind"]
+    kind = str(round_meta.get("kind") or board_meta["kind"])
     seats: list[dict[str, Any]] = round_meta.get("seats", [])
 
     # R4: Unsealed rounds or rounds with non-terminal seats must NEVER report clean or settle!
-    terminal_statuses = {"done", "failed", "timeout", "blocked:egress", "invalid_contract", "skipped"}
-    non_terminal = [s["seat_id"] for s in seats if str(s.get("status", "")) not in terminal_statuses]
+    non_terminal = [s["seat_id"] for s in seats if str(s.get("status", "")) not in TERMINAL_SEAT_STATUSES]
     if not round_meta.get("sealed") or non_terminal:
         return {
             "status": "incomplete",
@@ -437,14 +437,6 @@ def validate_verdicts_and_convergence(
         dec = v["decision"].strip()
         cat = v["reason_category"].strip()
         note = v["note"].strip()
-        dup_m = DUPLICATE_VERDICT_RE.match(dec)
-
-        if dup_m:
-            ref_id = dup_m.group(1).strip().upper()
-            if not re.fullmatch(r"D\d+", ref_id) or ref_id not in deferred_ids:
-                unresolved_ids.append(eid)
-                errors.append(f"{eid}: `重复` 裁决仅允许引用已存在于 deferred.md 的冻结编号 `D<n>`，当前为 `{dup_m.group(1)}`")
-            continue
 
         if entry_kind == "judgment":
             if dec not in ("已裁决", "采纳", "驳回", "升级站主"):
@@ -457,6 +449,14 @@ def validate_verdicts_and_convergence(
                 # Explicitly escalated to owner -> still unsettled until owner decides!
                 unresolved_ids.append(eid)
                 errors.append(f"{eid}: 已标记 `升级站主`，待站主拍板后再结算")
+            continue
+
+        dup_m = DUPLICATE_VERDICT_RE.match(dec)
+        if dup_m:
+            ref_id = dup_m.group(1).strip().upper()
+            if not re.fullmatch(r"D\d+", ref_id) or ref_id not in deferred_ids:
+                unresolved_ids.append(eid)
+                errors.append(f"{eid}: `重复` 裁决仅允许引用已存在于 deferred.md 的冻结编号 `D<n>`，当前为 `{dup_m.group(1)}`")
             continue
 
         # Standard blocker / major finding

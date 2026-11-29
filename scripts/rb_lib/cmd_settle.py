@@ -323,6 +323,21 @@ def cmd_close(args: argparse.Namespace) -> int:
         )
 
         if closed_marker.is_file():
+            repaired_round = False
+            if not round_meta.get("sealed"):
+                round_meta["sealed"] = True
+                repaired_round = True
+            if not round_meta.get("closed_at"):
+                round_meta["closed_at"] = utc_now_iso()
+                repaired_round = True
+            if repaired_round:
+                check_res = validate_verdicts_and_convergence(
+                    board_meta=board_meta,
+                    round_meta=round_meta,
+                    inbox_data=inbox_data,
+                    verdicts=verdicts,
+                    deferred_ids=deferred_ids,
+                )
             wt_str = round_meta.get("snapshot_worktree")
             cleanup_info = (
                 cleanup_snapshot_worktree(repo_root, Path(wt_str), canonical_wt, trusted_worktrees_root=wt_base)
@@ -333,9 +348,13 @@ def cmd_close(args: argparse.Namespace) -> int:
                 "status": check_res["status"],
                 "clean": check_res["clean"],
                 "converged": check_res["converged"],
-                "effective_clean_streak": check_res["effective_clean_streak"],
+                "effective_clean_streak": check_res.get("effective_clean_streak", int(board_meta.get("clean_streak", 0))),
                 "message": check_res["message"],
             }
+            if "settled_result" not in round_meta or repaired_round:
+                round_meta["settled_result"] = settled
+                round_meta["worktree_cleanup"] = cleanup_info
+                atomic_write_json(round_file, round_meta)
             out_already: dict[str, Any] = {
                 "board_id": board_id,
                 "round": round_num,
@@ -345,7 +364,8 @@ def cmd_close(args: argparse.Namespace) -> int:
                 "converged": settled["converged"],
                 "worktree_cleanup": cleanup_info,
             }
-            if board_meta["kind"] == "code":
+            effective_kind = str(round_meta.get("kind") or board_meta["kind"])
+            if effective_kind == "code":
                 deferred_now = (board_dir / "deferred.md").read_text(encoding="utf-8") if (board_dir / "deferred.md").is_file() else ""
                 cur_head = get_current_head_sha(head_check_wt)
                 cr_md = render_cr_summary_markdown(
@@ -402,7 +422,8 @@ def cmd_close(args: argparse.Namespace) -> int:
         atomic_write_json(board_dir / "board.json", board_meta)
 
         cr_summary_path: Path | None = None
-        if board_meta["kind"] == "code":
+        effective_kind = str(round_meta.get("kind") or board_meta["kind"])
+        if effective_kind == "code":
             deferred_after = (board_dir / "deferred.md").read_text(encoding="utf-8") if (board_dir / "deferred.md").is_file() else ""
             cur_head = get_current_head_sha(head_check_wt)
             cr_md = render_cr_summary_markdown(
@@ -422,19 +443,20 @@ def cmd_close(args: argparse.Namespace) -> int:
             else:
                 cr_summary_path = round_cr_path
 
-        round_meta["sealed"] = True
-        round_meta["closed_at"] = utc_now_iso()
-        round_meta["settled_result"] = settled_snapshot
-        atomic_write_text(closed_marker, f"closed_at={round_meta['closed_at']}\n")
-
         wt_str = round_meta.get("snapshot_worktree")
         cleanup_info = (
             cleanup_snapshot_worktree(repo_root, Path(wt_str), canonical_wt, trusted_worktrees_root=wt_base)
             if wt_str
             else {"cleaned": True, "status": "none"}
         )
+        round_meta["sealed"] = True
+        round_meta["status"] = "closed"
+        round_meta["closed_at"] = utc_now_iso()
+        round_meta["settled_result"] = settled_snapshot
         round_meta["worktree_cleanup"] = cleanup_info
+        # Persist round.json BEFORE writing .closed marker so interrupted close never leaves unpersisted settled state!
         atomic_write_json(round_file, round_meta)
+        atomic_write_text(closed_marker, f"closed_at={round_meta['closed_at']}\n")
 
     out = {
         "board_id": board_id,
