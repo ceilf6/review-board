@@ -183,8 +183,20 @@ def parse_review_markdown(
     warnings: list[str] = []
 
     if matches:
+        seen_local_codes: set[str] = set()
         for idx, m in enumerate(matches):
             local_code = m.group(1).strip()
+            if local_code in seen_local_codes:
+                return {
+                    "seat_state": "incomplete",
+                    "verdict": verdict,
+                    "snapshot_id": snap_id,
+                    "items": [],
+                    "overflow_items": [],
+                    "reason": f"duplicate_local_id:{local_code}",
+                    "warnings": [f"同一席位内出现重复本地条目编号 `[{local_code}]`"],
+                }
+            seen_local_codes.add(local_code)
             title = m.group(2).strip()
             start = m.end()
             end = matches[idx + 1].start() if idx + 1 < len(matches) else len(cleaned)

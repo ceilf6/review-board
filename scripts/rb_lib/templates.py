@@ -399,7 +399,12 @@ def render_cr_summary_markdown(
     if can_endorse_pr:
         lines.append("- **总体结论: 独立 CR 通过**")
     elif not is_commits_snapshot:
-        lines.append("- **总体结论: 本地工作区评审完成（worktree 快照仅对本地未提交内容背书，不为任何 PR 提交背书）**")
+        if check_result.get("converged"):
+            lines.append("- **总体结论: 本地工作区评审完成（worktree 快照仅对本地未提交内容背书，不为任何 PR 提交背书）**")
+        else:
+            lines.append(
+                f"- **总体结论: 本地工作区本轮未收敛，需下一轮复审**（{check_result.get('message', '待继续复审')}；且 worktree 快照不为 PR 提交背书）"
+            )
     elif not sha_matches:
         lines.append(
             f"- **总体结论: 新提交尚待复审**（评审绑定于 `{reviewed_sha}`，当前仓库 HEAD 已变为 `{current_head_sha}`，旧结论不给新提交背书）"

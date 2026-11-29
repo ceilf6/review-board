@@ -32,10 +32,6 @@ DEFAULT_XDG_RWP_PATH = Path.home() / ".local/share/run-with-proxy/run-with-proxy
 class EgressScriptMissingError(FileNotFoundError):
     """Raised when residential egress wrapper script is required (`egress == 'run_with_proxy'`) but missing."""
 
-QUOTA_OR_TRANSIENT_PATTERNS = re.compile(
-    r"(?i)(rate[ _-]?limit|\b429\b|quota|insufficient[_ -]?balance|overloaded|\bcapacity\b|temporarily unavailable)"
-)
-
 
 def derive_vendor(model: str | None) -> str:
     """Derive vendor strictly from effective pinned model string prefix (§8.3)."""
@@ -494,15 +490,14 @@ def spawn_seat(
 
     if egress_policy == "run_with_proxy":
         rwp_script = resolve_rwp_script(seat_cfg, global_rwp_script)
+        # Run `run_with_proxy` inside a subshell `( ... )` so its internal `exec` replaces only the subshell,
+        # preserving the outer supervisor bash (`pgid == pid`, `stage_dir` in argv) and writing `exit.rc`!
         outer_script = (
             'fd3_out="$1"; fd4_err="$2"; rc_out="$3"; rwp="$4"; shift 4\n'
             'exec 3>"$fd3_out" 4>"$fd4_err"\n'
             'rc=0\n'
-            'if source "$rwp"; then\n'
-            f"  run_with_proxy /bin/bash -c '{TRANSPARENT_BODY}' _ \"$@\" || rc=$?\n"
-            'else\n'
-            '  rc=$?\n'
-            'fi\n'
+            '( source "$rwp" && '
+            f"run_with_proxy /bin/bash -c '{TRANSPARENT_BODY}' _ \"$@\" ) || rc=$?\n"
             'printf "%s\\n" "$rc" > "$rc_out"\n'
             'exit "$rc"\n'
         )
@@ -676,7 +671,18 @@ def finalize_finished_seat(
 
 def publish_persisted_staged_seats(round_dir: Path, seats: list[dict[str, Any]], state_root: Path) -> None:
     """Publish staged files recorded in `round.json` (`staged_dir`) into `round_dir/{reviews,logs}/` (crash-recoverable)."""
-    inflight_base = (state_root / "inflight").resolve()
+    board_id = ""
+    bjson = round_dir.parent / "board.json"
+    rjson = round_dir / "round.json"
+    if bjson.is_file():
+        board_id = str(json.loads(bjson.read_text(encoding="utf-8")).get("board_id") or "")
+    elif rjson.is_file():
+        board_id = str(json.loads(rjson.read_text(encoding="utf-8")).get("board_id") or "")
+    inflight_base = (
+        (state_root / "inflight" / board_id / round_dir.name).resolve()
+        if board_id
+        else (state_root / "inflight").resolve()
+    )
     reviews_dir = round_dir / "reviews"
     logs_dir = round_dir / "logs"
     reviews_dir.mkdir(parents=True, exist_ok=True)

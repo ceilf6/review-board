@@ -275,10 +275,6 @@ def cmd_open(args: argparse.Namespace) -> int:
                     board_dir = (reviews_base / alias).resolve()
                     existing_board_meta = read_json(board_dir / "board.json") if (board_dir / "board.json").is_file() else None
 
-    if existing_board_meta is None and board_dir.is_dir() and any(board_dir.iterdir()):
-        print(f"错误: 目标讨论区路径已存在非空目录且不含 board.json，保留现场并中止: {board_dir}", file=sys.stderr)
-        return 2
-
     # Check global registry for same-repo same-alias collision across different base dirs (e.g. site/sessions/reviews vs sessions/reviews)
     with registry_lock(state_root) as reg_file:
         reg_snapshot = load_registry_unlocked(reg_file)
@@ -290,13 +286,31 @@ def cmd_open(args: argparse.Namespace) -> int:
         reg_path = Path(str(reg_entry.get("path") or "")).resolve()
         if reg_path != board_dir and (reg_path / "board.json").is_file():
             other_meta = read_json(reg_path / "board.json")
-            if explicit_id or other_meta.get("kind") != kind:
+            if explicit_id:
                 print(
                     f"错误: 当前仓库已存在同名讨论区 '{alias}' (board_id={reg_bid}, kind={other_meta.get('kind')}, path={reg_path})；"
                     "请通过 `--id` 指定其他别名避免同仓冲突。",
                     file=sys.stderr,
                 )
                 return 2
+            disambig_seed = "|".join(_normalized_plan_targets(plan_paths)) if kind == "plan" else f"{kind}:{board_dir}"
+            short_h = hashlib.sha256(disambig_seed.encode("utf-8")).hexdigest()[:8]
+            alias = f"{alias}-{short_h}"
+            board_dir = (reviews_base / alias).resolve()
+            existing_board_meta = read_json(board_dir / "board.json") if (board_dir / "board.json").is_file() else None
+            break
+
+    pending_marker = board_dir / "board.pending.json"
+    pending_meta = read_json(pending_marker) if pending_marker.is_file() else None
+    if existing_board_meta is None and pending_meta is None and board_dir.is_dir() and any(board_dir.iterdir()):
+        # Also allow recovering if an interrupted first-open wrote `round-01/round.json` belonging to `main_root`
+        r1_file = board_dir / "round-01/round.json"
+        allowed_entries = {".lock", "round-01", "board.pending.json"}
+        actual_entries = {p.name for p in board_dir.iterdir()}
+        if not (r1_file.is_file() and actual_entries.issubset(allowed_entries)):
+            print(f"错误: 目标讨论区路径已存在非空目录且不含 board.json，保留现场并中止: {board_dir}", file=sys.stderr)
+            return 2
+        pending_meta = {"board_id": read_json(r1_file).get("board_id"), "pending_round": 1}
 
     if not is_git_ignored(main_root, board_dir / "board.json"):
         print(
@@ -309,7 +323,12 @@ def cmd_open(args: argparse.Namespace) -> int:
 
     had_board_dir = board_dir.exists()
     had_board_json = (board_dir / "board.json").is_file()
-    board_id = str(existing_board_meta["board_id"]) if existing_board_meta else allocate_board_id(state_root)
+    recovered_bid = str(pending_meta.get("board_id") or "") if isinstance(pending_meta, dict) else ""
+    board_id = (
+        str(existing_board_meta["board_id"])
+        if existing_board_meta
+        else (recovered_bid or allocate_board_id(state_root))
+    )
     board_dir.mkdir(parents=True, exist_ok=True)
 
     rollback_new_board_dir = False
@@ -386,12 +405,32 @@ def cmd_open(args: argparse.Namespace) -> int:
 
             round_dir = board_dir / f"round-{next_round:02d}"
             round_input_dir = round_dir / "input"
+            if round_dir.exists() and not reuse_aborted_round:
+                # Check if `round_dir` is an interrupted orphan round from an earlier `open` crash before `board.json` persisted!
+                orphan_rfile = round_dir / "round.json"
+                is_orphan_round = False
+                if not (round_dir / ".closed").exists():
+                    if pending_marker.is_file():
+                        p_info = read_json(pending_marker)
+                        if p_info.get("board_id") == board_id and int(p_info.get("pending_round") or 0) == next_round:
+                            is_orphan_round = True
+                    if orphan_rfile.is_file():
+                        o_rmeta = read_json(orphan_rfile)
+                        if o_rmeta.get("board_id") == board_id and int(o_rmeta.get("round") or 0) == next_round:
+                            is_orphan_round = True
+                if is_orphan_round:
+                    orphan_wt = canonical_snapshot_worktree(state_root, board_id, next_round)
+                    cleanup_snapshot_worktree(main_root, orphan_wt, orphan_wt, trusted_worktrees_root=wt_base)
+                    shutil.rmtree(round_dir, ignore_errors=True)
+
             created_round_dir = not round_dir.exists()
             if reuse_aborted_round and round_input_dir.exists():
                 shutil.rmtree(round_input_dir, ignore_errors=True)
             elif not reuse_aborted_round and round_dir.exists() and any(round_dir.iterdir()):
                 print(f"错误: 轮次目录已存在且不可覆盖: {round_dir}", file=sys.stderr)
                 return 2
+
+            atomic_write_json(pending_marker, {"board_id": board_id, "pending_round": next_round, "started_at": utc_now_iso()})
 
             try:
                 snapshot = create_round_snapshot(
@@ -415,6 +454,8 @@ def cmd_open(args: argparse.Namespace) -> int:
                 cleanup_snapshot_worktree(main_root, canonical_wt, canonical_wt, trusted_worktrees_root=wt_base)
                 if created_round_dir and round_dir.exists():
                     shutil.rmtree(round_dir, ignore_errors=True)
+                if pending_marker.exists():
+                    pending_marker.unlink()
                 rollback_new_board_dir = not had_board_json and not (board_dir / "board.json").exists()
                 print(f"错误: {exc}", file=sys.stderr)
                 return 2
@@ -543,6 +584,11 @@ def cmd_open(args: argparse.Namespace) -> int:
             board_meta["updated_at"] = utc_now_iso()
             atomic_write_json(round_dir / "round.json", round_meta)
             atomic_write_json(board_dir / "board.json", board_meta)
+            if pending_marker.exists():
+                try:
+                    pending_marker.unlink()
+                except OSError:
+                    pass
     finally:
         if rollback_new_board_dir and board_dir.is_dir() and not (board_dir / "board.json").exists():
             lock_f = board_dir / ".lock"
