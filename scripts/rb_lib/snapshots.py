@@ -447,19 +447,15 @@ def create_round_snapshot(
         base_sha = p_base.stdout.decode("utf-8").strip()
         head_sha = p_head.stdout.decode("utf-8").strip()
 
-        # Validate all three git diff exit codes (R8: reject unrelated histories / missing merge-base)
         r_diff_bin = _run_git(live_top, ["diff", "--binary", f"{base_sha}...{head_sha}"])
         if r_diff_bin.returncode != 0:
             raise SnapshotError(f"无法计算 {base_sha[:8]}...{head_sha[:8]} 提交差异: {r_diff_bin.stderr.decode('utf-8', 'replace').strip()}")
-        r_diff_txt = _run_git(live_top, ["diff", f"{base_sha}...{head_sha}"])
-        if r_diff_txt.returncode != 0:
-            raise SnapshotError(f"无法生成文本提交差异: {r_diff_txt.stderr.decode('utf-8', 'replace').strip()}")
         r_names = _run_git(live_top, ["diff", "--name-status", f"{base_sha}...{head_sha}"])
         if r_names.returncode != 0:
             raise SnapshotError(f"无法读取变更文件清单: {r_names.stderr.decode('utf-8', 'replace').strip()}")
 
-        diff_bin = r_diff_bin.stdout
-        diff_txt = r_diff_txt.stdout.decode("utf-8", "replace")
+        raw_diff_bytes = r_diff_bin.stdout
+        diff_txt = raw_diff_bytes.decode("utf-8", "replace")
         changed_files = [ln.strip() for ln in r_names.stdout.decode("utf-8", "replace").splitlines() if ln.strip()]
 
         add_res = _run_git(live_top, ["worktree", "add", "--detach", str(wt_dir), head_sha])
@@ -471,7 +467,9 @@ def create_round_snapshot(
             cleanup_snapshot_worktree(main_root, wt_dir, wt_dir, trusted_worktrees_root=wt_base)
             raise SnapshotError(f"设置只读源码 worktree 权限失败: {exc}") from exc
 
-        diff_sha = hashlib.sha256(diff_bin).hexdigest()
+        hasher = hashlib.sha256()
+        hasher.update(b"commits-v1\x00" + base_sha.encode("utf-8") + b"\x00" + head_sha.encode("utf-8") + b"\x00" + raw_diff_bytes)
+        diff_sha = hasher.hexdigest()
         snapshot_id = f"commits-r{round_num:02d}-{head_sha[:10]}-{diff_sha[:8]}"
         endorsement_scope = "commit"
         reviewed_head_sha: str | None = head_sha
@@ -486,40 +484,46 @@ def create_round_snapshot(
         base_sha = p_base.stdout.decode("utf-8").strip()
         head_sha = get_current_head_sha(live_top)
 
-        r_wt_diff = _run_git(live_top, ["diff", base_sha])
-        if r_wt_diff.returncode != 0:
-            raise SnapshotError(f"无法生成相对 {base_sha[:8]} 的工作区差异: {r_wt_diff.stderr.decode('utf-8', 'replace').strip()}")
-        r_wt_names = _run_git(live_top, ["diff", "--name-status", base_sha])
-        if r_wt_names.returncode != 0:
-            raise SnapshotError(f"无法读取工作区变更文件清单: {r_wt_names.stderr.decode('utf-8', 'replace').strip()}")
-
         add_res = _run_git(live_top, ["worktree", "add", "--detach", str(wt_dir), head_sha])
         if add_res.returncode != 0:
             raise SnapshotError(f"创建只读源码 worktree 失败: {add_res.stderr.decode('utf-8', 'replace').strip()}")
 
         try:
-            patch_bytes, copied_rels, skipped_symlinks = _populate_worktree_uncommitted(live_top, wt_dir, exclude_rel_prefixes)
-            diff_txt = r_wt_diff.stdout.decode("utf-8", "replace")
-            changed_files = [ln.strip() for ln in r_wt_names.stdout.decode("utf-8", "replace").splitlines() if ln.strip()]
-            hasher = hashlib.sha256(patch_bytes)
-            untracked_sections: list[str] = []
+            _, copied_rels, skipped_symlinks = _populate_worktree_uncommitted(live_top, wt_dir, exclude_rel_prefixes)
+            r_wt_diff_bin = _run_git(wt_dir, ["diff", "--binary", base_sha])
+            if r_wt_diff_bin.returncode != 0:
+                raise SnapshotError(
+                    f"无法从快照 worktree 生成相对 {base_sha[:8]} 的差异: {r_wt_diff_bin.stderr.decode('utf-8', 'replace').strip()}"
+                )
+            r_wt_names = _run_git(wt_dir, ["diff", "--name-status", base_sha])
+            if r_wt_names.returncode != 0:
+                raise SnapshotError(
+                    f"无法从快照 worktree 读取变更文件清单: {r_wt_names.stderr.decode('utf-8', 'replace').strip()}"
+                )
 
-            # Read ONLY from already-copied regular files inside wt_dir (never dereferencing symlinks! R2)
-            for rel in copied_rels:
+            changed_files = [ln.strip() for ln in r_wt_names.stdout.decode("utf-8", "replace").splitlines() if ln.strip()]
+            patch_chunks: list[bytes] = [r_wt_diff_bin.stdout] if r_wt_diff_bin.stdout else []
+
+            # Build real `--binary` patches directly from already-copied regular files inside wt_dir (never dereferencing symlinks! R2)
+            for rel in sorted(copied_rels):
                 changed_files.append(f"A?\t{rel}")
-                raw_u = (wt_dir / rel).read_bytes()
-                hasher.update(rel.encode("utf-8") + b"\x00" + raw_u)
-                if b"\x00" in raw_u:
-                    untracked_sections.append(f"diff --untracked a/{rel} b/{rel}\nBinary untracked file ({len(raw_u)} bytes)")
-                else:
-                    untracked_sections.append(
-                        f"diff --untracked /dev/null b/{rel}\n--- /dev/null\n+++ b/{rel}\n"
-                        + "\n".join(f"+{ln}" for ln in raw_u.decode("utf-8", "replace").splitlines())
+                r_untracked = _run_git(wt_dir, ["diff", "--no-index", "--binary", "--", "/dev/null", rel])
+                if r_untracked.returncode not in (0, 1):
+                    raise SnapshotError(
+                        f"生成未跟踪文件 {rel} 二进制补丁失败: {r_untracked.stderr.decode('utf-8', 'replace').strip()}"
                     )
-            for srel in skipped_symlinks:
+                if r_untracked.stdout:
+                    patch_chunks.append(r_untracked.stdout)
+                else:
+                    # 0-byte empty untracked file (`git diff --no-index /dev/null empty` emits diff header with 0 content)
+                    empty_patch = f"diff --git a/{rel} b/{rel}\nnew file mode 100644\nindex 0000000..e69de29\n".encode("utf-8")
+                    patch_chunks.append(empty_patch)
+
+            for srel in sorted(skipped_symlinks):
                 changed_files.append(f"S~\t{srel} (untracked symlink skipped)")
-                hasher.update(b"SYMLINK_SKIP:" + srel.encode("utf-8") + b"\x00")
-                untracked_sections.append(f"diff --untracked a/{srel} b/{srel}\n[untracked symlink skipped without dereferencing target]")
+                patch_chunks.append(
+                    f"# [untracked symlink skipped without dereferencing target: {srel}]\n".encode("utf-8")
+                )
 
             chmod_readonly_recursive(wt_dir)
         except SnapshotError:
@@ -529,8 +533,10 @@ def create_round_snapshot(
             cleanup_snapshot_worktree(main_root, wt_dir, wt_dir, trusted_worktrees_root=wt_base)
             raise SnapshotError(f"初始化 worktree 快照失败: {exc}") from exc
 
-        if untracked_sections:
-            diff_txt = (diff_txt + "\n\n" + "\n\n".join(untracked_sections)).strip()
+        raw_diff_bytes = b"".join((c if c.endswith(b"\n") else c + b"\n") for c in patch_chunks if c)
+        diff_txt = raw_diff_bytes.decode("utf-8", "replace")
+        hasher = hashlib.sha256()
+        hasher.update(b"worktree-v1\x00" + base_sha.encode("utf-8") + b"\x00" + head_sha.encode("utf-8") + b"\x00" + raw_diff_bytes)
         diff_sha = hasher.hexdigest()
         snapshot_id = f"worktree-r{round_num:02d}-{head_sha[:8]}-{diff_sha[:10]}"
         endorsement_scope = "local-worktree-only"
@@ -539,7 +545,6 @@ def create_round_snapshot(
         raise SnapshotError(f"未知的快照类型: {snapshot_type}")
 
     wt_resolved = wt_dir.resolve()
-    raw_diff_bytes = diff_txt.encode("utf-8")
     full_diff_file = round_input_dir / "target.diff"
     full_diff_file.write_bytes(raw_diff_bytes)
 

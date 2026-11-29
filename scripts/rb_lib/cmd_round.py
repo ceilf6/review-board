@@ -356,11 +356,11 @@ def _run_dispatch_locked(
     if was_already_sealed:
         board_meta_latest = read_json(board_dir / "board.json")
         final_rdata = read_json(round_file)
-        if "wakeup" not in final_rdata:
+        if _needs_author_wakeup_retry(board_meta_latest, final_rdata):
             wake_info = trigger_author_wakeup(board_meta_latest, round_num, board_dir, round_meta=final_rdata)
             with board_lock(board_dir):
                 final_rdata = read_json(round_file)
-                if "wakeup" not in final_rdata:
+                if _needs_author_wakeup_retry(board_meta_latest, final_rdata):
                     final_rdata["wakeup"] = wake_info
                     atomic_write_json(round_file, final_rdata)
                 else:
@@ -444,6 +444,17 @@ def _run_dispatch_locked(
 
     _print_dispatch_summary(board_id, board_meta_latest["alias"], round_num, final_rdata, wake_info)
     return 0
+
+
+def _needs_author_wakeup_retry(board_meta: dict[str, Any], rdata: dict[str, Any]) -> bool:
+    if "wakeup" not in rdata:
+        return True
+    existing = rdata.get("wakeup")
+    if isinstance(existing, dict) and existing.get("triggered"):
+        return False
+    author_cli = str(board_meta.get("author_cli") or "").strip().lower()
+    author_session = str(board_meta.get("author_session") or "").strip()
+    return author_cli == "codex" and bool(author_session)
 
 
 def _print_dispatch_summary(
@@ -665,6 +676,14 @@ def cmd_submit(args: argparse.Namespace) -> int:
             late_dir = round_dir / "late"
             late_dir.mkdir(parents=True, exist_ok=True)
             late_path = late_dir / f"{seat_id}.md"
+            late_rel_key = f"round-{round_num:02d}/late/{seat_id}.md"
+            bmeta_live = read_json(board_dir / "board.json")
+            if late_rel_key in set(bmeta_live.get("ingested_late_files") or []):
+                print(
+                    f"错误: 迟到席位报告 {late_rel_key} 已被后续轮次带入，拒绝覆盖已消费的归档；请直接 join 当前最新轮次交稿",
+                    file=sys.stderr,
+                )
+                return 2
             if late_path.is_file() and not args.replace:
                 print(f"错误: 迟到席位报告 {late_path} 已存在；如需覆盖请传 --replace", file=sys.stderr)
                 return 2
