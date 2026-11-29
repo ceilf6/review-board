@@ -107,21 +107,20 @@ def build_or_refresh_inbox(
         overflow_items.extend(parsed["overflow_items"])
 
         if parsed["seat_state"] == "valid-judgment":
-            if not any(b["seat_id"] == sid for b in blocking_entries):
-                j_id = f"r{round_num:02d}-{sid.replace('-', '')}-JUDGMENT"
-                blocking_entries.append({
-                    "id": j_id,
-                    "entry_kind": "judgment",
-                    "round": round_num,
-                    "seat_id": sid,
-                    "seat_label": s.get("display_name", sid),
-                    "severity": "judgment",
-                    "title": f"席位 {s.get('display_name', sid)} 请求人工判断",
-                    "evidence": parsed.get("summary_note") or "详见该席位评审正文",
-                    "impact": "涉及产品取舍或人工判断，未裁决前不可结算",
-                    "suggestion": "请在 verdict.md 中填写 `已裁决` / `采纳` / `驳回` 或 `升级站主`",
-                    "reopen_ref": None,
-                })
+            j_id = f"r{round_num:02d}-{sid.replace('-', '')}-JUDGMENT"
+            blocking_entries.append({
+                "id": j_id,
+                "entry_kind": "judgment",
+                "round": round_num,
+                "seat_id": sid,
+                "seat_label": s.get("display_name", sid),
+                "severity": "judgment",
+                "title": f"席位 {s.get('display_name', sid)} 请求人工判断",
+                "evidence": parsed.get("summary_note") or "详见该席位评审正文",
+                "impact": "涉及产品取舍或人工判断，未裁决前不可结算",
+                "suggestion": "请在 verdict.md 中填写 `已裁决` / `采纳` / `驳回` 或 `升级站主`",
+                "reopen_ref": None,
+            })
 
     annotate_suspected_duplicates(all_items_for_dup, deferred_entries)
 
@@ -235,7 +234,11 @@ def cmd_check(args: argparse.Namespace) -> int:
         board_meta = read_json(board_dir / "board.json")
         round_num = int(args.round or board_meta["current_round"])
         round_dir = board_dir / f"round-{round_num:02d}"
-        round_meta = read_json(round_dir / "round.json")
+        round_file = round_dir / "round.json"
+        if not round_file.is_file():
+            print(f"错误: 未找到第 {round_num:02d} 轮元数据: {round_file}", file=sys.stderr)
+            return 2
+        round_meta = read_json(round_file)
 
         # R4: Always refresh from live reviews/ rather than trusting stale inbox.json!
         inbox_data, _ = build_or_refresh_inbox(board_dir, board_meta, round_dir, round_meta)
@@ -281,6 +284,9 @@ def cmd_close(args: argparse.Namespace) -> int:
         round_num = int(args.round or board_meta["current_round"])
         round_dir = board_dir / f"round-{round_num:02d}"
         round_file = round_dir / "round.json"
+        if not round_file.is_file():
+            print(f"错误: 未找到第 {round_num:02d} 轮元数据: {round_file}", file=sys.stderr)
+            return 2
         round_meta = read_json(round_file)
         closed_marker = round_dir / ".closed"
         repo_root = Path(board_meta["repo_root"])

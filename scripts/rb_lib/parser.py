@@ -60,9 +60,21 @@ def translate_agy_json_to_markdown(raw_json_text: str) -> str:
     if not isinstance(payload, dict):
         raise ValueError("agy structured_output 不是对象")
 
-    verdict = str(payload.get("verdict") or "").strip()
-    snapshot = str(payload.get("snapshot") or "").strip()
-    findings = payload.get("findings")
+    allowed_top_keys = {"verdict", "snapshot", "summary", "findings"}
+    extra_top = set(payload.keys()) - allowed_top_keys
+    if extra_top:
+        raise ValueError(f"agy 输出包含 schema 未允许的顶层字段: {sorted(extra_top)}")
+    for req_top in ("verdict", "snapshot", "findings"):
+        if req_top not in payload:
+            raise ValueError(f"agy 输出缺少必填顶层字段: {req_top}")
+    if "summary" in payload and payload["summary"] is not None and not isinstance(payload["summary"], str):
+        raise ValueError("agy summary 必须为字符串")
+    if not isinstance(payload["verdict"], str) or not isinstance(payload["snapshot"], str):
+        raise ValueError("agy verdict 与 snapshot 必须为字符串")
+
+    verdict = payload["verdict"].strip()
+    snapshot = payload["snapshot"].strip()
+    findings = payload["findings"]
     if verdict not in VALID_VERDICTS:
         raise ValueError(f"agy verdict 非法: {verdict!r}")
     if not snapshot:
@@ -80,22 +92,29 @@ def translate_agy_json_to_markdown(raw_json_text: str) -> str:
         lines.append(summary)
         lines.append("")
 
+    allowed_item_keys = {"title", "severity", "evidence", "impact", "suggestion"}
     for idx, item in enumerate(findings, start=1):
         if not isinstance(item, dict):
             raise ValueError(f"agy finding #{idx} 不是对象")
-        title = str(item.get("title") or "").strip()
-        sev = str(item.get("severity") or "").strip().lower()
-        evidence = str(item.get("evidence") or "").strip()
-        impact = str(item.get("impact") or "").strip()
-        suggestion = str(item.get("suggestion") or "").strip()
-        if not title or sev not in SEVERITY_ORDER:
-            raise ValueError(f"agy finding #{idx} 缺少合法 title 或 severity: {sev!r}")
+        extra_item = set(item.keys()) - allowed_item_keys
+        if extra_item:
+            raise ValueError(f"agy finding #{idx} 含额外字段: {sorted(extra_item)}")
+        for req_k in allowed_item_keys:
+            if req_k not in item or not isinstance(item[req_k], str) or not item[req_k].strip():
+                raise ValueError(f"agy finding #{idx} 缺少非空必填字段: {req_k}")
+        title = item["title"].strip()
+        sev = item["severity"].strip().lower()
+        evidence = item["evidence"].strip()
+        impact = item["impact"].strip()
+        suggestion = item["suggestion"].strip()
+        if sev not in SEVERITY_ORDER:
+            raise ValueError(f"agy finding #{idx} 非法 severity: {sev!r}")
         lines.extend([
             f"### [R{idx}] {title}",
             f"- 严重度: {sev}",
-            f"- 依据: {evidence or '无'}",
-            f"- 影响: {impact or '无'}",
-            f"- 建议: {suggestion or '无'}",
+            f"- 依据: {evidence}",
+            f"- 影响: {impact}",
+            f"- 建议: {suggestion}",
             "",
         ])
     return "\n".join(lines).rstrip() + "\n"
@@ -225,8 +244,8 @@ def parse_review_markdown(
                 "raw_block": f"### [{local_code}] {title}\n{block}".strip(),
                 "original_order": idx,
             })
-    elif body_wo_headers and verdict in ("请求修改", "需人工判断"):
-        # Unparsed non-empty body -> keep verbatim as 1 item (§5: 宁可吵，不可静默丢)
+    elif body_wo_headers:
+        # Unparsed non-empty body (including under `通过`!) -> keep verbatim as 1 item (§5: 宁可吵，不可静默丢)
         stable_id = f"r{round_num:02d}-{seat_compact}-UNPARSED"
         raw_items.append({
             "id": stable_id,
@@ -235,7 +254,7 @@ def parse_review_markdown(
             "seat_label": seat_label,
             "local_id": "UNPARSED",
             "title": "未按条目结构化输出的评审正文（待人工阅读）",
-            "severity": "major" if verdict == "请求修改" else "minor",
+            "severity": "major" if verdict in ("请求修改", "通过") else "minor",
             "evidence": body_wo_headers,
             "impact": "格式未按 ### [R1] 契约拆分，整段保留防漏",
             "suggestion": "请人工阅读原文并给出裁决",
@@ -293,12 +312,20 @@ def parse_review_markdown(
     else:
         seat_state = "valid-pass"
 
+    preamble_note = ""
+    if verdict == "需人工判断":
+        if matches:
+            before_first = cleaned[: matches[0].start()]
+            preamble_note = VERDICT_LINE_RE.sub("", SNAPSHOT_LINE_RE.sub("", before_first, count=1), count=1).strip()
+        else:
+            preamble_note = body_wo_headers
+
     return {
         "seat_state": seat_state,
         "reason": "ok",
         "verdict": verdict,
         "snapshot_id": snap_id,
-        "summary_note": body_wo_headers if (verdict == "需人工判断" and not matches) else "",
+        "summary_note": preamble_note,
         "items": kept_items,
         "overflow_items": overflow_items,
         "warnings": warnings,
@@ -389,6 +416,24 @@ def parse_verdict_markdown(verdict_md: str) -> dict[str, dict[str, str]]:
             "note": note,
         }
     return result
+
+
+def compute_code_independent_seats(seats: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return `(indep_pass_full, indep_disagree)`; exclude interactive self-reported `--model` from PR endorsement."""
+    indep_pass_full = [
+        s for s in seats
+        if s.get("origin") != "interactive_join"
+        and s.get("independence") == "independent"
+        and s.get("parse_state") == "valid-pass"
+        and s.get("verdict") == "通过"
+        and s.get("delivered") == "full"
+    ]
+    indep_disagree = [
+        s for s in seats
+        if s.get("independence") == "independent"
+        and s.get("parse_state") in ("valid-issues", "valid-judgment")
+    ]
+    return indep_pass_full, indep_disagree
 
 
 def validate_verdicts_and_convergence(
@@ -494,24 +539,25 @@ def validate_verdicts_and_convergence(
 
     all_resolved = len(unresolved_ids) == 0 and len(errors) == 0
 
-    # Quorum check (§6.5 & §2.2 delivered scope)
+    # Quorum check (§6.5 & §2.2 delivered scope; exclude self-reported interactive seats from code independent quorum)
     if kind == "plan":
         quorum_met = len(valid_seats) >= 1
     else:
-        indep_full_pass = [
-            s for s in valid_seats
-            if s.get("independence") == "independent"
-            and s.get("parse_state") == "valid-pass"
-            and s.get("verdict") == "通过"
-            and s.get("delivered") == "full"
-        ]
+        indep_full_pass, _ = compute_code_independent_seats(valid_seats)
         quorum_met = len(indep_full_pass) >= 1
 
     has_unsettled_judgment = any(
         e.get("entry_kind") == "judgment" and e["id"] in unresolved_ids
         for e in required_entries
     )
-    clean = all_resolved and new_blocking_count == 0 and quorum_met and (not has_unsettled_judgment)
+    has_judgment_seat = any(s.get("parse_state") == "valid-judgment" for s in valid_seats)
+    clean = (
+        all_resolved
+        and new_blocking_count == 0
+        and quorum_met
+        and (not has_unsettled_judgment)
+        and (not has_judgment_seat)
+    )
 
     # R7: Read round-pinned prior_clean_streak so repeated check/close on the same round never double-increments!
     prior_clean_streak = int(round_meta.get("prior_clean_streak", board_meta.get("clean_streak", 0)))

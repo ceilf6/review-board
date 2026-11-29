@@ -238,7 +238,11 @@ def _run_dispatch_locked(
                         if rc is None:
                             active_procs[srec["seat_id"]] = adopted
                             continue
-                        if adopted.exit_rc_file.is_file():
+                        has_staged_artifact = adopted.exit_rc_file.is_file() or any(
+                            p.is_file() and p.stat().st_size > 0
+                            for p in (adopted.staged_review, adopted.staged_raw_json, adopted.fd3_part, adopted.codex_out_part)
+                        )
+                        if has_staged_artifact:
                             finalized = finalize_finished_seat(
                                 adopted,
                                 rc=rc,

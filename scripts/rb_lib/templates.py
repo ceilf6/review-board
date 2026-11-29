@@ -7,7 +7,12 @@ import re
 from typing import Any
 
 from .locks import atomic_write_text, utc_now_iso
-from .parser import DEFERRED_REASONS, DUPLICATE_VERDICT_RE, parse_deferred_entries
+from .parser import (
+    DEFERRED_REASONS,
+    DUPLICATE_VERDICT_RE,
+    compute_code_independent_seats,
+    parse_deferred_entries,
+)
 
 
 def build_request_markdown(
@@ -363,18 +368,7 @@ def render_cr_summary_markdown(
     reviewed_sha = round_meta.get("reviewed_head_sha")
     seats = round_meta.get("seats", [])
 
-    indep_pass_full = [
-        s for s in seats
-        if s.get("independence") == "independent"
-        and s.get("parse_state") == "valid-pass"
-        and s.get("verdict") == "通过"
-        and s.get("delivered") == "full"
-    ]
-    indep_disagree = [
-        s for s in seats
-        if s.get("independence") == "independent"
-        and s.get("parse_state") in ("valid-issues", "valid-judgment")
-    ]
+    indep_pass_full, indep_disagree = compute_code_independent_seats(seats)
 
     sha_matches = bool(reviewed_sha) and (reviewed_sha == current_head_sha)
     is_commits_snapshot = snapshot_type == "commits"

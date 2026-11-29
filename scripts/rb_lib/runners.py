@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -266,7 +267,8 @@ def build_true_cli_command(
         effort = str(seat_cfg.get("effort") or "high")
         short_prompt = (
             f"请读取 {request_md} 中的完整评审请求与快照，按需在只读源码快照 {snapshot_wt} 中抽样核对真实源码，"
-            "并严格按 JSON Schema 输出评审结果（snapshot 字段必须原样回填请求中的 snapshot_id）。"
+            "并严格按 JSON Schema 输出评审结果（snapshot 字段必须原样回填请求中的 snapshot_id；"
+            "若 verdict 为 '通过' 且无发现，findings 置为空数组且省略 summary 或置空字符串）。"
         )
         argv = [
             exe,
@@ -358,6 +360,7 @@ class RunningSeat:
     staged_raw_json: Path
     staged_review: Path
     exit_rc_file: Path
+    alive_lock_file: Path
     egress_log: Path
 
 
@@ -392,6 +395,7 @@ def build_running_seat_handle(
         staged_raw_json=stage_dir / f"{seat_id}.raw.json",
         staged_review=stage_dir / f"{seat_id}.md",
         exit_rc_file=stage_dir / f"{seat_id}.exit.rc",
+        alive_lock_file=stage_dir / f"{seat_id}.alive.lock",
         egress_log=egress_dir / f"{seat_id}.log",
     )
 
@@ -410,36 +414,33 @@ def is_pid_alive(pid: int | None) -> bool:
         return False
 
 
+def is_seat_stage_locked(stage_dir: Path | str | None) -> bool:
+    """Check kernel flock on `<stage_dir>/*.alive.lock` (inherited across `exec`, immune to PID reuse & argv changes)."""
+    if not stage_dir:
+        return False
+    sdir = Path(stage_dir)
+    if not sdir.is_dir():
+        return False
+    for lock_p in sdir.glob("*.alive.lock"):
+        try:
+            fd = os.open(str(lock_p), os.O_RDWR)
+        except OSError:
+            continue
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+    return False
+
+
 def is_seat_pid_alive(pid: int | None, stage_dir: Path | str | None) -> bool:
-    """Verify both process liveness (non-zombie) AND seat identity (`pgid == pid` + command contains `stage_dir`)."""
-    if not isinstance(pid, int) or pid <= 0 or not stage_dir or not is_pid_alive(pid):
-        return False
-    try:
-        if os.getpgid(pid) != pid:
-            return False
-    except OSError:
-        return False
-    expected_token = str(Path(stage_dir).resolve())
-    try:
-        ps_res = subprocess.run(
-            ["ps", "-ww", "-o", "state=,command=", "-p", str(pid)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=3.0,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    if ps_res.returncode != 0 or not ps_res.stdout.strip():
-        return False
-    parts = ps_res.stdout.strip().split(None, 1)
-    if len(parts) < 2:
-        return False
-    state_str, cmd_str = parts
-    if state_str.upper().startswith("Z"):
-        return False
-    return expected_token in cmd_str
+    """Verify seat liveness via kernel-held `alive.lock` file descriptor inside `stage_dir`."""
+    _ = pid
+    return is_seat_stage_locked(stage_dir)
 
 
 def spawn_seat(
@@ -540,6 +541,10 @@ def spawn_seat(
     f_egress = os.fdopen(egress_fd_raw, "wb")
     open_handles: list[Any] = [f_egress]
 
+    alive_lock_fd = os.open(str(handle.alive_lock_file), os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(alive_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    os.set_inheritable(alive_lock_fd, True)
+
     if uses_stdin:
         f_stdin = open(round_dir / "input/request.md", "rb")
         open_handles.append(f_stdin)
@@ -555,9 +560,14 @@ def spawn_seat(
             stderr=subprocess.STDOUT,
             cwd=str(snapshot_wt),
             env=child_env,
+            pass_fds=(alive_lock_fd,),
             start_new_session=True,
         )
     finally:
+        try:
+            os.close(alive_lock_fd)
+        except OSError:
+            pass
         for fh in open_handles:
             try:
                 fh.close()
@@ -723,7 +733,7 @@ def publish_persisted_staged_seats(round_dir: Path, seats: list[dict[str, Any]],
 
 
 def _cleanup_parts(running: RunningSeat) -> None:
-    for p in (running.fd3_part, running.codex_out_part, running.exit_rc_file):
+    for p in (running.fd3_part, running.codex_out_part, running.exit_rc_file, running.alive_lock_file):
         if p.exists():
             try:
                 p.unlink()
@@ -732,16 +742,21 @@ def _cleanup_parts(running: RunningSeat) -> None:
 
 
 def poll_running_seat(running: RunningSeat) -> int | None:
-    """Return exit code if seat has terminated, or None if still running (verifies seat identity on adopted PIDs)."""
+    """Return exit code if seat has terminated, or None if still running (verifies seat liveness via kernel flock)."""
     if running.proc is not None:
         return running.proc.poll()
-    if is_seat_pid_alive(running.pid, running.stage_dir):
+    if is_seat_stage_locked(running.stage_dir):
         return None
     if running.exit_rc_file.is_file():
         try:
             return int(running.exit_rc_file.read_text(encoding="utf-8").strip())
         except ValueError:
             return 1
+    if any(
+        p.is_file() and p.stat().st_size > 0
+        for p in (running.staged_review, running.staged_raw_json, running.fd3_part, running.codex_out_part)
+    ):
+        return 0
     return -9
 
 
@@ -752,8 +767,14 @@ def kill_running_seat(running: RunningSeat) -> None:
     pid = running.proc.pid if running.proc is not None else running.pid
     if pid <= 0:
         return
-    if running.proc is None and not is_seat_pid_alive(pid, running.stage_dir):
-        return
+    if running.proc is None:
+        if not is_seat_stage_locked(running.stage_dir) or not is_pid_alive(pid):
+            return
+        try:
+            if os.getpgid(pid) != pid:
+                return
+        except OSError:
+            return
     try:
         os.killpg(pid, signal.SIGTERM)
     except ProcessLookupError:

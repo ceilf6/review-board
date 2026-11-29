@@ -230,6 +230,141 @@ class Round5RegressionTests(unittest.TestCase):
         self.assertTrue((foreign_stage / "seat-01.md").is_file())
         self.assertFalse((Path(o_s["board_dir"]) / "round-01/reviews/seat-01.md").exists())
 
+    def test_04_agy_dsh_flock_adoption_prose_pass_judgment_with_blocker_agy_schema_and_interactive_quorum(self) -> None:
+        """Covers Round 6 findings: agy/dsh flock adoption without relaunch, 通过+prose, judgment+blocker gate, strict agy schema, interactive self-report quorum."""
+        # 1. `agy` and `dsh` seats (whose argv does NOT contain stage_dir after `exec`) adopted via `.alive.lock` without duplicate invocations!
+        rwp = write_exec_rwp_script(self.base / "rwp_exec2.sh")
+        agy_calls = self.base / "agy_calls.log"
+        dsh_calls = self.base / "dsh_calls.log"
+        fake_agy = write_fake_reviewer_script(
+            self.base / "fake_agy_slow.py",
+            f"open({str(agy_calls)!r}, 'a').write('1\\n')\n"
+            "req_arg = [a for a in sys.argv if a.startswith('-p=')][0]\n"
+            "req_p = re.search(r'(/[^\\s]+/request\\.md)', req_arg).group(1)\n"
+            "snap = re.search(r'snapshot_id:\\s*(\\S+)', open(req_p, encoding='utf-8').read()).group(1)\n"
+            "time.sleep(1.1)\n"
+            "print(json.dumps({'status': 'SUCCESS', 'structured_output': {'verdict': '通过', 'snapshot': snap, 'findings': []}}))",
+        )
+        fake_dsh = write_fake_reviewer_script(
+            self.base / "fake_dsh_slow.py",
+            f"open({str(dsh_calls)!r}, 'a').write('1\\n')\n"
+            "snap = re.search(r'snapshot_id:\\s*(\\S+)', sys.stdin.read()).group(1)\n"
+            "time.sleep(1.1)\n"
+            "print(f'## 结论: 通过\\n## 快照: {snap}')",
+        )
+        cfg_ad = self.base / "cfg_agy_dsh.json"
+        cfg_ad.write_text(json.dumps({
+            "default_seats": ["agy", "dsh"],
+            "fallback_seats": [],
+            "rwp_script": str(rwp),
+            "seats": {
+                "agy": {"kind": "agy", "cli": str(fake_agy), "model": "gemini-4-carbon-high", "egress": "run_with_proxy"},
+                "dsh": {"kind": "dsh", "cli": str(fake_dsh), "model": "deepseek-flash", "egress": "run_with_proxy"},
+            },
+        }), encoding="utf-8")
+        o_ad = json.loads(run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "agy-dsh-adopt", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_ad)], state_home=self.state_home, cwd=self.repo).stdout)
+        env = os.environ.copy()
+        env["REVIEW_BOARD_HOME"] = str(self.state_home)
+        p_disp = subprocess.Popen(
+            [sys.executable, str(BOARD_PY), "dispatch", o_ad["board_id"], "--poll-interval", "0.05"],
+            cwd=str(self.repo),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        time.sleep(0.35)
+        p_disp.send_signal(signal.SIGKILL)
+        p_disp.communicate(timeout=5)
+
+        r_ad = json.loads(run_board(["dispatch", o_ad["board_id"], "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo).stdout)
+        self.assertEqual([s["status"] for s in r_ad["seats"]], ["done", "done"])
+        self.assertEqual(len(agy_calls.read_text(encoding="utf-8").splitlines()), 1)
+        self.assertEqual(len(dsh_calls.read_text(encoding="utf-8").splitlines()), 1)
+        self.assertTrue((Path(o_ad["board_dir"]) / "round-01/logs/seat-01.raw.json").is_file())
+        self.assertIn("住宅代理出口校验通过", (self.state_home / "egress" / o_ad["board_id"] / "round-01/seat-01.log").read_text(encoding="utf-8"))
+
+        # 2. Strict agy JSON Schema check: missing `evidence` or extra property -> rejected as incomplete!
+        sys.path.insert(0, str(BOARD_PY.parent))
+        from rb_lib.parser import parse_review_markdown, translate_agy_json_to_markdown
+        with self.assertRaises(ValueError):
+            translate_agy_json_to_markdown(json.dumps({
+                "verdict": "请求修改",
+                "snapshot": "s1",
+                "findings": [{"title": "t", "severity": "major", "impact": "i", "suggestion": "s"}],  # missing evidence
+            }))
+        with self.assertRaises(ValueError):
+            translate_agy_json_to_markdown(json.dumps({
+                "verdict": "通过",
+                "snapshot": "s1",
+                "findings": [],
+                "unexpected_extra": True,
+            }))
+
+        # 3. `通过` + unstructured non-empty prose -> downgraded to `valid-issues` (never silently dropped as `valid-pass`)
+        parsed_prose = parse_review_markdown(
+            "## 结论: 通过\n## 快照: s1\n\nsrc/a.py:1 存在潜在竞态条件，建议核查。\n",
+            expected_snapshot_id="s1",
+            round_num=1,
+            seat_id="seat-01",
+            seat_label="codex",
+        )
+        self.assertEqual(parsed_prose["seat_state"], "valid-issues")
+        self.assertEqual(len(parsed_prose["items"]), 1)
+        self.assertEqual(parsed_prose["items"][0]["severity"], "major")
+
+        # 4. `需人工判断` WITH a `blocker` item -> resolving ONLY the blocker MUST still block `close` until `JUDGMENT` is decided!
+        jb_script = write_fake_reviewer_script(
+            self.base / "judge_and_block.py",
+            "snap = re.search(r'snapshot_id:\\s*(\\S+)', sys.stdin.read()).group(1)\n"
+            "print(f'## 结论: 需人工判断\\n## 快照: {snap}\\n\\n请先确认是否兼容旧版 API。\\n\\n### [R1] Null crash\\n- 严重度: blocker\\n- 依据: a:1\\n- 影响: crash\\n- 建议: guard')",
+        )
+        cfg_jb = self.base / "cfg_jb.json"
+        cfg_jb.write_text(json.dumps({
+            "default_seats": ["codex"],
+            "fallback_seats": [],
+            "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(jb_script)]}},
+        }), encoding="utf-8")
+        o_jb = json.loads(run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "jb-both", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_jb)], state_home=self.state_home, cwd=self.repo).stdout)
+        bid_jb = o_jb["board_id"]
+        bdir_jb = Path(o_jb["board_dir"])
+        run_board(["dispatch", bid_jb, "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
+        run_board(["collect", bid_jb], state_home=self.state_home, cwd=self.repo)
+        vf_jb = bdir_jb / "round-01/verdict.md"
+        # Fill ONLY the first `- 裁决: 待填写` (`R1`), leaving `JUDGMENT` unsettled!
+        txt_jb = vf_jb.read_text(encoding="utf-8")
+        self.assertIn("-JUDGMENT", txt_jb)
+        vf_jb.write_text(txt_jb.replace("- 裁决: 待填写", "- 裁决: 采纳", 1).replace("- 说明: 待填写", "- 说明: 修 null", 1), encoding="utf-8")
+        self.assertEqual(run_board(["close", bid_jb], state_home=self.state_home, cwd=self.repo).returncode, 1)
+
+        # 5. `code` mode with ONLY peer headless + interactive self-reported cross-vendor MUST NOT satisfy independent quorum or endorse PR!
+        subprocess.run(["git", "-C", str(self.repo), "checkout", "-b", "feat/self-rep"], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        (self.repo / "src/app.py").write_text("Z = 42\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-am", "z"], check=True, stdout=subprocess.PIPE)
+        peer_pass = write_fake_reviewer_script(
+            self.base / "peer_pass.py",
+            "snap = re.search(r'snapshot_id:\\s*(\\S+)', sys.stdin.read()).group(1)\nprint(f'## 结论: 通过\\n## 快照: {snap}')",
+        )
+        cfg_peer = self.base / "cfg_peer.json"
+        cfg_peer.write_text(json.dumps({
+            "default_seats": ["claude"],
+            "fallback_seats": [],
+            "seats": {"claude": {"kind": "command", "model": "claude-opus-5-5-high", "egress": "none", "argv": [sys.executable, str(peer_pass)]}},
+        }), encoding="utf-8")
+        o_pr = json.loads(run_board(["open", "--code", "--base", "main", "--head", "HEAD", "--id", "self-rep-code", "--expect", "1", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_peer)], state_home=self.state_home, cwd=self.repo).stdout)
+        j_self = json.loads(run_board(["join", o_pr["board_id"], "--as", "fake-gpt", "--model", "gpt-6.2-astra"], state_home=self.state_home, cwd=self.repo).stdout)
+        run_board(["submit", "--ticket", j_self["ticket"]], state_home=self.state_home, input_text=f"## 结论: 通过\n## 快照: {o_pr['snapshot_id']}\n")
+        run_board(["dispatch", o_pr["board_id"], "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
+        chk_pr = json.loads(run_board(["check", o_pr["board_id"]], state_home=self.state_home, cwd=self.repo).stdout)
+        self.assertFalse(chk_pr["quorum_met"])
+        self.assertFalse(chk_pr["converged"])
+        run_board(["close", o_pr["board_id"]], state_home=self.state_home, cwd=self.repo)
+        self.assertNotIn("总体结论: 独立 CR 通过", (Path(o_pr["board_dir"]) / "cr-summary.md").read_text(encoding="utf-8"))
+
+        # Nonexistent `--round 99` returns exit code 2 cleanly (no traceback)
+        r_bad_round = run_board(["check", o_pr["board_id"], "--round", "99"], state_home=self.state_home, cwd=self.repo)
+        self.assertEqual(r_bad_round.returncode, 2)
+        self.assertNotIn("Traceback", r_bad_round.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
