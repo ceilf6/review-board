@@ -174,6 +174,10 @@ class Round12RegressionTests(unittest.TestCase):
                 f"grep_search({inp})",
             },
         )
+        prompt_arg = next(tok for tok in agy_argv if tok.startswith("-p="))
+        self.assertIn("【权限红线】", prompt_arg)
+        self.assertIn("不超过 10 个", prompt_arg)
+        self.assertIn(f"{wt}/<相对路径>", prompt_arg)
 
         claude_argv, claude_stdin = build_true_cli_command(
             seat_cfg={"kind": "claude", "cli": str(fake_exe), "model": "claude-opus-5-5-high"},

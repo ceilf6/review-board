@@ -141,8 +141,11 @@ def build_true_cli_command(
             raise ValueError("agy 席位必须显式配置 model (--model)")
         schema_path = skill_root / "assets/agy-review.schema.json"
         effort = str(seat_cfg.get("effort") or "high")
-        resolved_wt = str(snapshot_wt.resolve())
-        resolved_inp = str(round_input_dir.resolve())
+        resolved_wt_path = snapshot_wt.resolve()
+        resolved_inp_path = round_input_dir.resolve()
+        resolved_wt = str(resolved_wt_path)
+        resolved_inp = str(resolved_inp_path)
+        resolved_req_md = str(resolved_inp_path / "request.md")
         agy_settings = json.dumps(
             {
                 "trustedWorkspaces": [resolved_wt, resolved_inp],
@@ -162,7 +165,8 @@ def build_true_cli_command(
             ensure_ascii=False,
         )
         short_prompt = (
-            f"请读取 {request_md} 中的完整评审请求与快照，按需在只读源码快照 {snapshot_wt} 中定向抽样核对真实源码；"
+            f"请读取 {resolved_req_md} 中的完整评审请求与快照，在只读源码快照 {resolved_wt} 中最多定向抽样不超过 10 个最关键源码文件（切勿逐个遍历全仓文件以免超时），核对关键断言后立即收敛；"
+            f"【权限红线】无头模式仅授权访问 {resolved_wt} 与 {resolved_inp} 两个目录，严禁对任何其他路径（包括原仓库主工作区路径）调用 read_file/list_dir/find_by_name/grep_search，否则会话会被立即强制中止，所有源码一律在 {resolved_wt}/<相对路径> 下读取；"
             "不要创建任何 artifact 或计划文档，不要加载 review-board 技能或执行任何命令，"
             "直接严格按 JSON Schema 输出评审结果（snapshot 字段必须原样回填请求中的 snapshot_id；"
             "若 verdict 为 '通过' 且无发现，findings 置为空数组且省略 summary 或置空字符串）。"
@@ -180,9 +184,9 @@ def build_true_cli_command(
             "--json-schema",
             str(schema_path),
             "--add-dir",
-            str(round_input_dir),
+            resolved_inp,
             "--add-dir",
-            str(snapshot_wt),
+            resolved_wt,
             "--settings",
             agy_settings,
             f"-p={short_prompt}",
