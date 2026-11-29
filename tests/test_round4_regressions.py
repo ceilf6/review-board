@@ -419,6 +419,62 @@ class Round4RegressionTests(unittest.TestCase):
         if inflight_st.exists():
             self.assertEqual(list(inflight_st.iterdir()), [])
 
+    def test_07_launch_stage_failure_spawns_fallback_and_done_stderr_does_not_false_fallback(self) -> None:
+        """Missing primary CLI binary at launch triggers dsh(fallback) and converges; done seat with 429/capacity in stderr never triggers fallback."""
+        subprocess.run(["git", "-C", str(self.repo), "checkout", "-b", "feat/fb-launch"], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        (self.repo / "src/app.py").write_text("X = 777\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-am", "fb"], check=True, stdout=subprocess.PIPE)
+
+        noisy_passer = write_fake_reviewer_script(
+            self.base / "noisy_pass.py",
+            "snap = re.search(r'snapshot_id:\\s*(\\S+)', sys.stdin.read()).group(1)\n"
+            "sys.stderr.write('info: line 429 capacity ok\\n')\n"
+            "print(f'## 结论: 通过\\n## 快照: {snap}')",
+        )
+        fb_marker = self.base / "fb_ran.txt"
+        fb_passer = write_fake_reviewer_script(
+            self.base / "fb_pass.py",
+            f"open({str(fb_marker)!r}, 'w').write('ran')\n"
+            "snap = re.search(r'snapshot_id:\\s*(\\S+)', sys.stdin.read()).group(1)\n"
+            "print(f'## 结论: 通过\\n## 快照: {snap}')",
+        )
+
+        # 1. Done seat with `429` & `capacity` in stderr MUST NOT trigger fallback
+        cfg_done = self.base / "cfg_done_noisy.json"
+        cfg_done.write_text(json.dumps({
+            "default_seats": ["codex"],
+            "fallback_seats": ["dsh"],
+            "seats": {
+                "codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(noisy_passer)]},
+                "dsh": {"kind": "command", "model": "deepseek-flash", "egress": "none", "argv": [sys.executable, str(fb_passer)]},
+            },
+        }), encoding="utf-8")
+        o_done = json.loads(run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "noisy-ok", "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg_done)], state_home=self.state_home, cwd=self.repo).stdout)
+        d_done = json.loads(run_board(["dispatch", o_done["board_id"], "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo).stdout)
+        self.assertEqual(len(d_done["seats"]), 1)
+        self.assertFalse(fb_marker.exists())
+
+        # 2. Launch-stage failure (missing `agy` binary) triggers `dsh(fallback)` and converges in both plan and code modes!
+        cfg_missing = self.base / "cfg_missing_cli.json"
+        cfg_missing.write_text(json.dumps({
+            "default_seats": ["agy"],
+            "fallback_seats": ["dsh"],
+            "seats": {
+                "agy": {"kind": "agy", "cli": "/nonexistent/bin/agy-missing", "model": "gemini-4-carbon-high", "egress": "none"},
+                "dsh": {"kind": "command", "model": "deepseek-flash", "egress": "none", "argv": [sys.executable, str(fb_passer)]},
+            },
+        }), encoding="utf-8")
+        for mode_args, alias in (
+            (["site/sessions/plans/2026-11-28-theme-switching.md"], "launch-fb-plan"),
+            (["--code", "--base", "main", "--head", "HEAD"], "launch-fb-code"),
+        ):
+            o_m = json.loads(run_board(["open", *mode_args, "--id", alias, "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg_missing)], state_home=self.state_home, cwd=self.repo).stdout)
+            d_m = json.loads(run_board(["dispatch", o_m["board_id"], "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo).stdout)
+            self.assertEqual([s["display_name"] for s in d_m["seats"]], ["agy", "dsh(fallback)"])
+            self.assertEqual(d_m["seats"][1]["status"], "done")
+            self.assertEqual(run_board(["check", o_m["board_id"]], state_home=self.state_home, cwd=self.repo).returncode, 0)
+            self.assertEqual(run_board(["close", o_m["board_id"]], state_home=self.state_home, cwd=self.repo).returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

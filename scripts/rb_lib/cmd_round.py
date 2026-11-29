@@ -25,7 +25,7 @@ from .locks import (
     try_file_lock,
     utc_now_iso,
 )
-from .parser import parse_review_markdown
+from .parser import FAILURE_SEAT_STATUSES, parse_review_markdown
 from .runners import (
     RETRYABLE_FAILURE_STATUSES,
     EgressScriptMissingError,
@@ -255,10 +255,14 @@ def _run_dispatch_locked(
                             continue
                     # Orphan died without exit.rc or stage_dir missing -> relaunch cleanly
                     _launch_seat_record(srec)
+                    if srec.get("status") in FAILURE_SEAT_STATUSES:
+                        recovered_failures.append(srec)
                     continue
 
                 if st == "pending" or (args.retry_failed and st in RETRYABLE_FAILURE_STATUSES):
                     _launch_seat_record(srec)
+                    if srec.get("status") in FAILURE_SEAT_STATUSES:
+                        recovered_failures.append(srec)
 
             if (
                 recovered_failures

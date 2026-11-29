@@ -33,7 +33,7 @@ class EgressScriptMissingError(FileNotFoundError):
     """Raised when residential egress wrapper script is required (`egress == 'run_with_proxy'`) but missing."""
 
 QUOTA_OR_TRANSIENT_PATTERNS = re.compile(
-    r"(?i)(rate[ _-]?limit|429|quota|insufficient[_ -]?balance|overloaded|capacity|temporarily unavailable)"
+    r"(?i)(rate[ _-]?limit|\b429\b|quota|insufficient[_ -]?balance|overloaded|\bcapacity\b|temporarily unavailable)"
 )
 
 
@@ -305,8 +305,23 @@ def build_true_cli_command(
         argv = [exe, "-p"]
         if model:
             argv.extend(["--model", model])
-        max_turns = str(seat_cfg.get("max_turns") or 6)
-        argv.extend(["--max-turns", max_turns, "--allowedTools", "Read,Grep,Glob", "--output-format", "text"])
+        max_turns = str(seat_cfg.get("max_turns") or 8)
+        argv.extend([
+            "--permission-mode",
+            "plan",
+            "--permission-prompts",
+            "none",
+            "--tools",
+            "Read,Grep,Glob",
+            "--add-dir",
+            str(round_input_dir),
+            "--add-dir",
+            str(snapshot_wt),
+            "--max-turns",
+            max_turns,
+            "--output-format",
+            "text",
+        ])
         return argv, True
 
     if kind == "command":
@@ -765,11 +780,11 @@ def kill_running_seat(running: RunningSeat) -> None:
 
 
 def should_trigger_fallback(seat: dict[str, Any]) -> bool:
+    if seat.get("status") == "done" and seat.get("parse_state") != "incomplete":
+        return False
     if seat.get("parse_state") == "incomplete":
         return True
     if seat.get("status") in FAILURE_SEAT_STATUSES:
-        return True
-    if QUOTA_OR_TRANSIENT_PATTERNS.search(seat.get("stderr_tail") or ""):
         return True
     return False
 
