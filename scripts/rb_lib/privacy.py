@@ -242,8 +242,10 @@ def scan_repository_files(repo_dir: Path) -> list[dict[str, Any]]:
     """Scan tracked or non-git files in repo_dir for self-check in CI (§10.6)."""
     hits: list[dict[str, Any]] = []
     skip_dirs = {".git", "__pycache__", ".worktrees", "sessions", "node_modules", ".venv"}
-    for path in sorted(repo_dir.rglob("*")):
-        if any(part in skip_dirs for part in path.parts):
+    repo_resolved = repo_dir.resolve()
+    for path in sorted(repo_resolved.rglob("*")):
+        rel_parts = path.relative_to(repo_resolved).parts
+        if any(part in skip_dirs for part in rel_parts):
             continue
         if not path.is_file():
             continue
@@ -251,7 +253,7 @@ def scan_repository_files(repo_dir: Path) -> list[dict[str, Any]]:
             content = path.read_text(encoding="utf-8")
         except UnicodeDecodeError:
             continue
-        rel = str(path.relative_to(repo_dir))
+        rel = str(path.relative_to(repo_resolved))
         for hit in scan_text(content, source_label=rel):
             hits.append(hit)
     return hits

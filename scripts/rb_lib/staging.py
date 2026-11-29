@@ -255,66 +255,97 @@ def read_staged_seat_review_readonly(
     return None
 
 
+def archive_and_remove_stage_dir(
+    round_dir: Path,
+    state_root: Path,
+    board_id: str,
+    round_num: int,
+    seat_id: str,
+    staged_dir_raw: Any,
+) -> bool:
+    """Archive diagnostics (`stderr.log`, `raw.json`, `invalid.md`) from a superseded owned attempt dir and remove it."""
+    sdir_resolved = validate_seat_stage_dir(state_root, board_id, round_num, seat_id, staged_dir_raw)
+    if sdir_resolved is None or is_seat_pid_alive(None, sdir_resolved):
+        return False
+    logs_dir = round_dir / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    att_name = sdir_resolved.name
+    for suffix in ("stderr.log", "raw.json", "invalid.md"):
+        src_f = sdir_resolved / f"{seat_id}.{suffix}"
+        if src_f.is_file() and src_f.stat().st_size > 0:
+            atomic_write_text(
+                logs_dir / f"{att_name}.{suffix}",
+                src_f.read_text(encoding="utf-8", errors="replace"),
+                mode=0o600,
+            )
+    shutil.rmtree(sdir_resolved, ignore_errors=True)
+    return True
+
+
 def publish_persisted_staged_seats(round_dir: Path, seats: list[dict[str, Any]], state_root: Path) -> None:
     """Publish validated per-seat staged files into `round_dir/{reviews,logs}/` and clean only owned dirs."""
     board_id, round_num = _infer_board_and_round(round_dir)
     if not board_id or round_num <= 0:
         return
+    inflight_base = (state_root.resolve() / "inflight" / board_id / f"round-{round_num:02d}").resolve()
     reviews_dir = round_dir / "reviews"
     logs_dir = round_dir / "logs"
     reviews_dir.mkdir(parents=True, exist_ok=True)
     logs_dir.mkdir(parents=True, exist_ok=True)
 
     for s in seats:
-        sdir_raw = s.get("staged_dir")
-        if not sdir_raw:
-            continue
-        raw_path = Path(str(sdir_raw))
-        if not raw_path.exists() and not raw_path.is_symlink():
-            s["staged_dir"] = None
-            continue
         sid = str(s.get("seat_id") or "")
-        sdir_resolved = validate_seat_stage_dir(state_root, board_id, round_num, sid, sdir_raw)
-        if sdir_resolved is None:
-            # Refuse unowned / cross-seat / parent-dir paths without deleting anything
-            continue
+        sdir_raw = s.get("staged_dir")
+        active_sdir: Path | None = None
+        if sdir_raw:
+            raw_path = Path(str(sdir_raw))
+            if not raw_path.exists() and not raw_path.is_symlink():
+                s["staged_dir"] = None
+            else:
+                sdir_resolved = validate_seat_stage_dir(state_root, board_id, round_num, sid, sdir_raw)
+                if sdir_resolved is not None:
+                    if is_seat_pid_alive(s.get("pid"), sdir_resolved):
+                        active_sdir = sdir_resolved
+                    else:
+                        st_err = sdir_resolved / f"{sid}.stderr.log"
+                        st_raw = sdir_resolved / f"{sid}.raw.json"
+                        st_inv = sdir_resolved / f"{sid}.invalid.md"
+                        st_rev = sdir_resolved / f"{sid}.md"
 
-        if is_seat_pid_alive(s.get("pid"), sdir_resolved):
-            continue
+                        att_name = sdir_resolved.name
+                        if st_err.is_file():
+                            err_txt = st_err.read_text(encoding="utf-8", errors="replace")
+                            if err_txt.strip():
+                                atomic_write_text(logs_dir / f"{att_name}.stderr.log", err_txt, mode=0o600)
+                                atomic_write_text(logs_dir / f"{sid}.stderr.log", err_txt, mode=0o600)
+                            elif not (logs_dir / f"{sid}.stderr.log").exists():
+                                atomic_write_text(logs_dir / f"{sid}.stderr.log", err_txt, mode=0o600)
+                        if st_raw.is_file():
+                            raw_txt = st_raw.read_text(encoding="utf-8", errors="replace")
+                            atomic_write_text(logs_dir / f"{att_name}.raw.json", raw_txt, mode=0o600)
+                            atomic_write_text(logs_dir / f"{sid}.raw.json", raw_txt, mode=0o600)
+                        if st_inv.is_file():
+                            inv_txt = st_inv.read_text(encoding="utf-8", errors="replace")
+                            atomic_write_text(logs_dir / f"{att_name}.invalid.md", inv_txt, mode=0o600)
+                            atomic_write_text(logs_dir / f"{sid}.invalid.md", inv_txt, mode=0o600)
+                        if st_rev.is_file() and s.get("status") == "done":
+                            atomic_write_text(
+                                reviews_dir / f"{sid}.md",
+                                st_rev.read_text(encoding="utf-8", errors="replace"),
+                                mode=0o600,
+                            )
 
-        st_err = sdir_resolved / f"{sid}.stderr.log"
-        st_raw = sdir_resolved / f"{sid}.raw.json"
-        st_inv = sdir_resolved / f"{sid}.invalid.md"
-        st_rev = sdir_resolved / f"{sid}.md"
+                        shutil.rmtree(sdir_resolved, ignore_errors=True)
+                        s["staged_dir"] = None
+                        s["pid"] = None
 
-        if st_err.is_file():
-            atomic_write_text(
-                logs_dir / f"{sid}.stderr.log",
-                st_err.read_text(encoding="utf-8", errors="replace"),
-                mode=0o600,
-            )
-        if st_raw.is_file():
-            atomic_write_text(
-                logs_dir / f"{sid}.raw.json",
-                st_raw.read_text(encoding="utf-8", errors="replace"),
-                mode=0o600,
-            )
-        if st_inv.is_file():
-            atomic_write_text(
-                logs_dir / f"{sid}.invalid.md",
-                st_inv.read_text(encoding="utf-8", errors="replace"),
-                mode=0o600,
-            )
-        if st_rev.is_file() and s.get("status") == "done":
-            atomic_write_text(
-                reviews_dir / f"{sid}.md",
-                st_rev.read_text(encoding="utf-8", errors="replace"),
-                mode=0o600,
-            )
-
-        shutil.rmtree(sdir_resolved, ignore_errors=True)
-        s["staged_dir"] = None
-        s["pid"] = None
+        # Also clean up any superseded attempt directories recorded in `attempt_history` for this seat
+        for hist_att in list(s.get("attempt_history") or []):
+            cand = inflight_base / str(hist_att)
+            if active_sdir is not None and cand.resolve() == active_sdir:
+                continue
+            if cand.is_dir():
+                archive_and_remove_stage_dir(round_dir, state_root, board_id, round_num, sid, cand)
 
 
 def is_terminal_seat_status(status: str) -> bool:

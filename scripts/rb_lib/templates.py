@@ -252,9 +252,15 @@ def render_verdict_markdown(
         lines.extend([
             f"- 裁决: {decision}",
             f"- 理由类别: {reason_cat}",
-            f"- 说明: {note}",
-            "",
         ])
+        if "\n" in note:
+            note_lines = note.splitlines()
+            lines.append(f"- 说明: {note_lines[0]}")
+            for cont in note_lines[1:]:
+                lines.append(f"  {cont}" if cont else "")
+        else:
+            lines.append(f"- 说明: {note}")
+        lines.append("")
 
     return "\n".join(lines).rstrip() + "\n"
 
@@ -303,10 +309,11 @@ def append_ledgers_idempotent(
             for entry in blocking_entries:
                 eid = entry["id"]
                 v = verdicts.get(eid, {})
+                note_compact = " / ".join(ln.strip() for ln in v.get("note", "").splitlines() if ln.strip())
                 h_lines.append(
                     f"- `{eid}` [{entry['severity']}] {entry['title']} → **{v.get('decision', '')}**"
                     + (f"（{v.get('reason_category')}）" if v.get("decision") == "不触达" else "")
-                    + f"：{v.get('note', '')}"
+                    + f"：{note_compact}"
                 )
         atomic_write_text(history_path, "\n".join(h_lines).rstrip() + "\n")
         written["history"] = True
@@ -326,10 +333,11 @@ def append_ledgers_idempotent(
             if v.get("decision") == "不触达":
                 did = f"D{next_d_num}"
                 next_d_num += 1
+                note_compact = " / ".join(ln.strip() for ln in v.get("note", "").splitlines() if ln.strip())
                 new_d_blocks.extend([
                     f"### [{did}] {entry['title']} (源自 `{eid}`)",
                     f"- 理由类别: {v.get('reason_category', '')}",
-                    f"- 说明: {v.get('note', '')}",
+                    f"- 说明: {note_compact}",
                     f"- 原依据: {entry.get('evidence', '')}",
                     "",
                 ])

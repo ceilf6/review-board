@@ -121,10 +121,78 @@ def translate_agy_json_to_markdown(raw_json_text: str) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
+FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+
+
 def _extract_field(block: str, label: str) -> str:
     pat = re.compile(rf"^\s*-\s*{label}\s*[:：]\s*(.+?)\s*$", re.MULTILINE)
     m = pat.search(block)
     return m.group(1).strip() if m else ""
+
+
+def _extract_verdict_note(block: str) -> str:
+    """Extract single-line or indented multi-line `- 说明:` value without truncating continuation lines."""
+    lines = block.splitlines()
+    for idx, line in enumerate(lines):
+        m = re.match(r"^\s*-\s*说明\s*[:：]\s*(.*)$", line)
+        if not m:
+            continue
+        collected = [m.group(1).rstrip()]
+        for sub in lines[idx + 1 :]:
+            if re.match(r"^\s*-\s*(?:裁决|理由类别|说明)\s*[:：]", sub) or re.match(r"^###\s+", sub):
+                break
+            if sub.startswith("  "):
+                collected.append(sub[2:].rstrip())
+            else:
+                collected.append(sub.rstrip())
+        while len(collected) > 1 and not collected[-1].strip():
+            collected.pop()
+        return "\n".join(collected).strip()
+    return ""
+
+
+def _scan_unfenced_body_structure(body_text: str) -> tuple[bool, list[tuple[int, int, str, str]], str]:
+    """Scan lines outside fenced code blocks and blockquotes for duplicate headers and `### [Rn]` headings."""
+    lines = body_text.splitlines(keepends=True)
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    offset = 0
+    headings: list[tuple[int, int, str, str]] = []
+    unfenced_nonquote_lines: list[str] = []
+
+    for raw_line in lines:
+        line_start = offset
+        offset += len(raw_line)
+        stripped_nl = raw_line.rstrip("\r\n")
+
+        if in_fence:
+            m_close = re.match(rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_len},}}\s*$", stripped_nl)
+            if m_close:
+                in_fence = False
+            continue
+
+        m_open = FENCE_OPEN_RE.match(stripped_nl)
+        if m_open:
+            marker = m_open.group(1)
+            in_fence = True
+            fence_char = marker[0]
+            fence_len = len(marker)
+            continue
+
+        if stripped_nl.lstrip().startswith(">"):
+            continue
+
+        if VERDICT_LINE_RE.match(stripped_nl) or SNAPSHOT_LINE_RE.match(stripped_nl):
+            return True, [], ""
+
+        m_item = ITEM_HEADING_RE.match(stripped_nl)
+        if m_item:
+            headings.append((line_start, offset, m_item.group(1).strip(), m_item.group(2).strip()))
+        else:
+            unfenced_nonquote_lines.append(stripped_nl)
+
+    return False, headings, "\n".join(unfenced_nonquote_lines).strip()
 
 
 def parse_review_markdown(
@@ -135,8 +203,8 @@ def parse_review_markdown(
     seat_id: str,
     seat_label: str,
 ) -> dict[str, Any]:
-    """Parse a single seat review file into structured state + sorted/truncated items (§5, §6.3)."""
-    cleaned = strip_ansi(text).strip()
+    """Parse a single seat review file with anchored document-head contract headers (§5, §6.3)."""
+    cleaned = strip_ansi(text).lstrip("\ufeff").strip()
     if not cleaned:
         return {
             "seat_state": "incomplete",
@@ -148,7 +216,15 @@ def parse_review_markdown(
             "warnings": ["输出为空"],
         }
 
-    m_verdict = VERDICT_LINE_RE.search(cleaned)
+    all_lines = cleaned.splitlines(keepends=True)
+    pos = 0
+    line_idx = 0
+    while line_idx < len(all_lines) and not all_lines[line_idx].strip():
+        pos += len(all_lines[line_idx])
+        line_idx += 1
+
+    first_line = all_lines[line_idx].rstrip("\r\n") if line_idx < len(all_lines) else ""
+    m_verdict = VERDICT_LINE_RE.match(first_line)
     if not m_verdict:
         return {
             "seat_state": "incomplete",
@@ -157,7 +233,7 @@ def parse_review_markdown(
             "snapshot_id": None,
             "items": [],
             "overflow_items": [],
-            "warnings": ["缺少合法 `## 结论:` 行"],
+            "warnings": ["文档首行必须锚定为 `## 结论:`（禁止前置引言或示例覆盖结论）"],
         }
     verdict = m_verdict.group(1).strip()
     if verdict not in VALID_VERDICTS:
@@ -171,7 +247,14 @@ def parse_review_markdown(
             "warnings": [f"非法结论枚举: {verdict}"],
         }
 
-    m_snap = SNAPSHOT_LINE_RE.search(cleaned)
+    pos += len(all_lines[line_idx])
+    line_idx += 1
+    while line_idx < len(all_lines) and not all_lines[line_idx].strip():
+        pos += len(all_lines[line_idx])
+        line_idx += 1
+
+    second_line = all_lines[line_idx].rstrip("\r\n") if line_idx < len(all_lines) else ""
+    m_snap = SNAPSHOT_LINE_RE.match(second_line)
     if not m_snap:
         return {
             "seat_state": "incomplete",
@@ -180,7 +263,7 @@ def parse_review_markdown(
             "snapshot_id": None,
             "items": [],
             "overflow_items": [],
-            "warnings": ["缺少 `## 快照:` 行"],
+            "warnings": ["紧随 `## 结论:` 之后必须锚定 `## 快照:` 行"],
         }
     snap_id = m_snap.group(1).strip()
     if snap_id != expected_snapshot_id:
@@ -194,23 +277,34 @@ def parse_review_markdown(
             "warnings": [f"快照 ID 不匹配: 收到 {snap_id}，期望 {expected_snapshot_id}"],
         }
 
-    # Extract structured agy summary note (if present) and strip the header lines before checking body
-    agy_sum_m = AGY_SUMMARY_RE.search(cleaned)
-    agy_summary_note = agy_sum_m.group(1).strip() if agy_sum_m else ""
-    body_wo_headers = AGY_SUMMARY_RE.sub(
-        "",
-        VERDICT_LINE_RE.sub("", SNAPSHOT_LINE_RE.sub("", cleaned, count=1), count=1),
-    ).strip()
+    pos += len(all_lines[line_idx])
+    after_headers = cleaned[pos:]
 
-    matches = list(ITEM_HEADING_RE.finditer(cleaned))
+    # Extract structured agy summary note (if present) and strip it from body
+    agy_sum_m = AGY_SUMMARY_RE.search(after_headers)
+    agy_summary_note = agy_sum_m.group(1).strip() if agy_sum_m else ""
+    body_text = AGY_SUMMARY_RE.sub("", after_headers)
+    body_wo_headers = body_text.strip()
+
+    has_dup_header, headings, _ = _scan_unfenced_body_structure(body_text)
+    if has_dup_header:
+        return {
+            "seat_state": "incomplete",
+            "reason": "duplicate_contract_header",
+            "verdict": verdict,
+            "snapshot_id": snap_id,
+            "items": [],
+            "overflow_items": [],
+            "warnings": ["正文非引用区出现重复的 `## 结论:` 或 `## 快照:` 头"],
+        }
+
     raw_items: list[dict[str, Any]] = []
     seat_compact = seat_id.replace("-", "")
     warnings: list[str] = []
 
-    if matches:
+    if headings:
         seen_local_codes: set[str] = set()
-        for idx, m in enumerate(matches):
-            local_code = m.group(1).strip()
+        for idx, (_h_start, h_end, local_code, title) in enumerate(headings):
             if local_code in seen_local_codes:
                 return {
                     "seat_state": "incomplete",
@@ -222,10 +316,8 @@ def parse_review_markdown(
                     "warnings": [f"同一席位内出现重复本地条目编号 `[{local_code}]`"],
                 }
             seen_local_codes.add(local_code)
-            title = m.group(2).strip()
-            start = m.end()
-            end = matches[idx + 1].start() if idx + 1 < len(matches) else len(cleaned)
-            block = cleaned[start:end].strip()
+            end = headings[idx + 1][0] if idx + 1 < len(headings) else len(body_text)
+            block = body_text[h_end:end].strip()
             sev = _extract_field(block, "严重度").lower()
             unparsed_flag = False
             if sev not in SEVERITY_ORDER:
@@ -321,12 +413,8 @@ def parse_review_markdown(
 
     preamble_note = agy_summary_note
     if verdict == "需人工判断" and not preamble_note:
-        if matches:
-            before_first = cleaned[: matches[0].start()]
-            preamble_note = AGY_SUMMARY_RE.sub(
-                "",
-                VERDICT_LINE_RE.sub("", SNAPSHOT_LINE_RE.sub("", before_first, count=1), count=1),
-            ).strip()
+        if headings:
+            preamble_note = body_text[: headings[0][0]].strip()
         else:
             preamble_note = body_wo_headers
 
@@ -419,7 +507,7 @@ def parse_verdict_markdown(verdict_md: str) -> dict[str, dict[str, str]]:
         block = verdict_md[start:end]
         decision = _extract_field(block, "裁决")
         category = _extract_field(block, "理由类别")
-        note = _extract_field(block, "说明")
+        note = _extract_verdict_note(block)
         result[entry_id] = {
             "decision": decision,
             "reason_category": category,

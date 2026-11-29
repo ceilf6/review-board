@@ -30,8 +30,11 @@ from .parser import (
     validate_verdicts_and_convergence,
 )
 from .privacy import scan_repository_files
-from .runners import is_terminal_seat_status, publish_persisted_staged_seats
-from .staging import read_staged_seat_review_readonly
+from .staging import (
+    is_terminal_seat_status,
+    publish_persisted_staged_seats,
+    read_staged_seat_review_readonly,
+)
 from .snapshots import (
     SnapshotError,
     canonical_snapshot_worktree,

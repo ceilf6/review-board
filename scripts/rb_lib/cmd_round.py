@@ -32,6 +32,7 @@ from .runners import (
     EgressScriptMissingError,
     RunningSeat,
     allocate_inflight_stage_dir,
+    archive_and_remove_stage_dir,
     build_running_seat_handle,
     build_seat_record,
     derive_vendor,
@@ -181,7 +182,13 @@ def _run_dispatch_locked(
             return
         sync_seat_config_fields(srec, scfg, author_vendor)
         srec["author_vendor"] = author_vendor
+        if srec.get("staged_dir"):
+            archive_and_remove_stage_dir(round_dir, state_root, board_id, round_num, srec["seat_id"], srec.get("staged_dir"))
         stage_dir = allocate_inflight_stage_dir(state_root, board_id, round_num, srec["seat_id"])
+        hist = list(srec.get("attempt_history") or [])
+        if stage_dir.name not in hist:
+            hist.append(stage_dir.name)
+        srec["attempt_history"] = hist
         srec["attempt_id"] = stage_dir.name
         srec["staged_dir"] = str(stage_dir)
         srec["status"] = "running"
@@ -672,6 +679,20 @@ def cmd_submit(args: argparse.Namespace) -> int:
             print(f"错误: 未找到与凭据匹配的席位 {seat_id}", file=sys.stderr)
             return 2
 
+        seat_already_done = matched_seat is not None and (
+            matched_seat.get("status") == "done" or (round_dir / "reviews" / f"{seat_id}.md").is_file()
+        )
+        if seat_already_done:
+            if is_round_sealed:
+                print(
+                    f"错误: 席位 {seat_id} 已在本轮完成交稿且本轮已封轮，禁止再次写入 late/（如需补充意见请 join 最新轮次）",
+                    file=sys.stderr,
+                )
+                return 2
+            if not args.replace:
+                print(f"错误: 席位 {seat_id} 已完成交稿，拒绝重复覆盖（如需覆盖请显式传 --replace）", file=sys.stderr)
+                return 2
+
         if is_round_sealed or matched_seat is None:
             late_dir = round_dir / "late"
             late_dir.mkdir(parents=True, exist_ok=True)
@@ -705,10 +726,6 @@ def cmd_submit(args: argparse.Namespace) -> int:
                 "path": str(late_path),
             }, ensure_ascii=False, indent=2))
             return 0
-
-        if matched_seat.get("status") == "done" and not args.replace:
-            print(f"错误: 席位 {seat_id} 已完成交稿，拒绝重复覆盖（如需覆盖请显式传 --replace）", file=sys.stderr)
-            return 2
 
         existing_stage = matched_seat.get("staged_dir")
         if existing_stage:

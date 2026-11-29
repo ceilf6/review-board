@@ -13,6 +13,16 @@ import subprocess
 import time
 from typing import Any
 
+from .cli_specs import (
+    DEFAULT_XDG_RWP_PATH as _SPEC_DEFAULT_XDG_RWP_PATH,
+    STRIPPED_SEAT_ENV_KEYS,
+    TRANSPARENT_BODY,
+    EgressScriptMissingError,
+    build_sanitized_seat_env,
+    build_seat_wrapper_argv,
+    build_true_cli_command,
+    resolve_cli_binary,
+)
 from .locks import atomic_write_json, atomic_write_text, utc_now_iso
 from .parser import (
     FAILURE_SEAT_STATUSES,
@@ -25,6 +35,7 @@ from .privacy import strip_ip_literals
 from .staging import (
     ALIVE_LOCK_MIN_FD,
     allocate_inflight_stage_dir,
+    archive_and_remove_stage_dir,
     codex_receiver_has_wakeup,
     extract_dsh_agent_default_model,
     is_pid_alive,
@@ -40,22 +51,7 @@ from .staging import (
 )
 
 
-TRANSPARENT_BODY = 'exec "$@" >&3 2>&4 3>&- 4>&-'
-DEFAULT_XDG_RWP_PATH = Path.home() / ".local/share/run-with-proxy/run-with-proxy.sh"
-STRIPPED_SEAT_ENV_KEYS = frozenset({
-    "BASH_ENV",
-    "ENV",
-    "RUN_WITH_PROXY_BACKEND",
-    "CLAUDECODE",
-    "CODEX_THREAD_ID",
-    "CLAUDE_SESSION_ID",
-    "ANTIGRAVITY_CONVERSATION_ID",
-    "REVIEW_BOARD_AUTHOR_SESSION",
-})
-
-
-class EgressScriptMissingError(FileNotFoundError):
-    """Raised when residential egress wrapper script is required (`egress == 'run_with_proxy'`) but missing."""
+DEFAULT_XDG_RWP_PATH = _SPEC_DEFAULT_XDG_RWP_PATH
 
 
 def derive_vendor(model: str | None) -> str:
@@ -185,58 +181,6 @@ def resolve_rwp_script(seat_cfg: dict[str, Any], global_rwp_script: str | None =
     )
 
 
-def resolve_cli_binary(cli_name: str) -> str | None:
-    if os.path.sep in cli_name:
-        p = Path(cli_name).expanduser()
-        return str(p) if p.is_file() and os.access(p, os.X_OK) else None
-    found = shutil.which(cli_name)
-    if found:
-        return found
-    for fallback_dir in (Path.home() / ".local/bin", Path("/opt/homebrew/bin"), Path("/usr/local/bin")):
-        cand = fallback_dir / cli_name
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return str(cand)
-    return None
-
-
-def build_sanitized_seat_env(
-    seat_cfg: dict[str, Any],
-    base_env: dict[str, str] | None = None,
-) -> dict[str, str]:
-    """Strip shell startup hooks, author session IDs, and inherited RUN_WITH_PROXY_BACKEND (§8.1, §9.2)."""
-    src = dict(os.environ if base_env is None else base_env)
-    keys_to_remove = [
-        k for k in src
-        if k in STRIPPED_SEAT_ENV_KEYS or k.startswith("BASH_FUNC_")
-    ]
-    for k in keys_to_remove:
-        src.pop(k, None)
-
-    extra_paths = [str(Path.home() / ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin"]
-    cur_path = src.get("PATH", "/usr/bin:/bin")
-    path_parts = cur_path.split(":")
-    for ep in reversed(extra_paths):
-        if ep not in path_parts:
-            path_parts.insert(0, ep)
-    src["PATH"] = ":".join(path_parts)
-
-    for ek, ev in (seat_cfg.get("env") or {}).items():
-        if ek in STRIPPED_SEAT_ENV_KEYS or ek == "DSH_PERMISSION_MODE" or str(ek).startswith("BASH_FUNC_"):
-            continue
-        src[str(ek)] = str(ev)
-
-    if seat_cfg.get("kind") == "dsh":
-        src["DSH_PERMISSION_MODE"] = "read-only"
-        if not src.get("DEEPSEEK_API_KEY", "").strip():
-            key_file = Path(os.environ.get("REVIEW_BOARD_DSH_KEY_FILE") or (Path.home() / ".dsh/deepseek_api_key"))
-            if key_file.is_file():
-                key_val = key_file.read_text(encoding="utf-8").strip()
-                if key_val:
-                    src["DEEPSEEK_API_KEY"] = key_val
-
-    return src
-
-
 def load_persisted_launch_spec(stage_dir: Path, seat_meta: dict[str, Any]) -> dict[str, Any]:
     """Load the immutable per-attempt launch specification (`egress`, `format`, `model`, `independence`) for crash adoption."""
     sid = str(seat_meta.get("seat_id") or "")
@@ -267,134 +211,6 @@ def load_persisted_launch_spec(stage_dir: Path, seat_meta: dict[str, Any]) -> di
             seat_meta[key] = spec[key]
     seat_meta["launch_spec"] = dict(spec)
     return spec
-
-
-def build_true_cli_command(
-    *,
-    seat_cfg: dict[str, Any],
-    skill_root: Path,
-    round_input_dir: Path,
-    snapshot_wt: Path,
-    codex_out_part: Path,
-    seat_id: str,
-    dsh_patch_file: Path | None = None,
-) -> tuple[list[str], bool]:
-    kind = seat_cfg.get("kind", "command")
-    model = str(seat_cfg.get("model") or "").strip()
-    request_md = round_input_dir / "request.md"
-
-    if kind == "codex":
-        exe = resolve_cli_binary(seat_cfg.get("cli", "codex"))
-        if not exe:
-            raise FileNotFoundError("未找到 codex 可执行文件")
-        if not model:
-            raise ValueError("codex 席位必须显式配置 model (-m)")
-        argv = [
-            exe,
-            "exec",
-            "-s",
-            "read-only",
-            "-m",
-            model,
-            "-C",
-            str(snapshot_wt),
-            "--skip-git-repo-check",
-            "-o",
-            str(codex_out_part),
-            "-",
-        ]
-        return argv, True
-
-    if kind == "agy":
-        exe = resolve_cli_binary(seat_cfg.get("cli", "agy"))
-        if not exe:
-            raise FileNotFoundError("未找到 agy 可执行文件")
-        if not model:
-            raise ValueError("agy 席位必须显式配置 model (--model)")
-        schema_path = skill_root / "assets/agy-review.schema.json"
-        effort = str(seat_cfg.get("effort") or "high")
-        short_prompt = (
-            f"请读取 {request_md} 中的完整评审请求与快照，按需在只读源码快照 {snapshot_wt} 中抽样核对真实源码，"
-            "并严格按 JSON Schema 输出评审结果（snapshot 字段必须原样回填请求中的 snapshot_id；"
-            "若 verdict 为 '通过' 且无发现，findings 置为空数组且省略 summary 或置空字符串）。"
-        )
-        argv = [
-            exe,
-            "--model",
-            model,
-            "--effort",
-            effort,
-            "--mode",
-            "plan",
-            "--output-format",
-            "json",
-            "--json-schema",
-            str(schema_path),
-            "--add-dir",
-            str(round_input_dir),
-            "--add-dir",
-            str(snapshot_wt),
-            f"-p={short_prompt}",
-        ]
-        return argv, False
-
-    if kind == "dsh":
-        exe = resolve_cli_binary(seat_cfg.get("cli", "dsh"))
-        if not exe:
-            raise FileNotFoundError("未找到 dsh 可执行文件")
-        argv = [exe, "--profile", "headless"]
-        if dsh_patch_file is not None:
-            argv.extend(["--patch", str(dsh_patch_file)])
-        argv.extend(["--approval-policy", "never", "-"])
-        return argv, True
-
-    if kind == "claude":
-        exe = resolve_cli_binary(seat_cfg.get("cli", "claude"))
-        if not exe:
-            raise FileNotFoundError("未找到 claude 可执行文件")
-        argv = [exe, "-p"]
-        if model:
-            argv.extend(["--model", model])
-        max_turns = str(seat_cfg.get("max_turns") or 8)
-        argv.extend([
-            "--permission-mode",
-            "plan",
-            "--permission-prompts",
-            "none",
-            "--tools",
-            "Read,Grep,Glob",
-            "--add-dir",
-            str(round_input_dir),
-            "--add-dir",
-            str(snapshot_wt),
-            "--max-turns",
-            max_turns,
-            "--output-format",
-            "text",
-        ])
-        return argv, True
-
-    if kind == "command":
-        raw_argv = seat_cfg.get("argv")
-        if not isinstance(raw_argv, list) or not raw_argv:
-            raise ValueError(f"command 席位 {seat_id} 缺少非空 argv 列表")
-        mapping = {
-            "{snapshot_wt}": str(snapshot_wt),
-            "{input_dir}": str(round_input_dir),
-            "{request_md}": str(request_md),
-            "{model}": model,
-            "{seat_id}": seat_id,
-        }
-        expanded = []
-        for token in raw_argv:
-            t = str(token)
-            for k, v in mapping.items():
-                t = t.replace(k, v)
-            expanded.append(t)
-        uses_stdin = bool(seat_cfg.get("stdin_request", True))
-        return expanded, uses_stdin
-
-    raise ValueError(f"未知的席位类型 kind={kind!r}")
 
 
 @dataclass
@@ -538,90 +354,21 @@ def spawn_seat(
 
     dsh_dump_file = stage_dir / f"{seat_id}.dsh-dump.yml"
     dsh_probe_rc_file = stage_dir / f"{seat_id}.dsh-probe.rc"
-
-    if egress_policy == "run_with_proxy":
-        rwp_script = resolve_rwp_script(seat_cfg, global_rwp_script)
-        if kind == "dsh" and dsh_patch_file is not None and dsh_exe is not None:
-            outer_script = (
-                'pgid_out="$1"; fd3_out="$2"; fd4_err="$3"; rc_out="$4"; rwp="$5"; egress_out="$6"; '
-                'dump_out="$7"; probe_rc_out="$8"; dsh_exe="$9"; dsh_patch="${10}"; shift 10\n'
-                'printf "%s\\n" "$$" > "$pgid_out"\n'
-                'probe_rc=0\n'
-                '( exec 3>"$dump_out" 4>>"$fd4_err"; source "$rwp" && '
-                f"run_with_proxy /bin/bash -c '{TRANSPARENT_BODY}' _ \"$dsh_exe\" --profile headless --patch \"$dsh_patch\" --dump-config </dev/null ) || probe_rc=$?\n"
-                'printf "%s\\n" "$probe_rc" > "$probe_rc_out"\n'
-                'if ! grep -q "✓ 住宅代理出口校验通过" "$egress_out" 2>/dev/null; then\n'
-                '  rc="$probe_rc"\n'
-                '  [ "$rc" -eq 0 ] && rc=1\n'
-                '  printf "%s\\n" "$rc" > "$rc_out"\n'
-                '  exit "$rc"\n'
-                'fi\n'
-                ': > "$egress_out"\n'
-                'exec 3>"$fd3_out" 4>>"$fd4_err"\n'
-                'rc=0\n'
-                '( source "$rwp" && '
-                f"run_with_proxy /bin/bash -c '{TRANSPARENT_BODY}' _ \"$@\" ) || rc=$?\n"
-                'printf "%s\\n" "$rc" > "$rc_out"\n'
-                'exit "$rc"\n'
-            )
-            launch_argv = [
-                "/bin/bash", "--noprofile", "--norc", "-c", outer_script, "_",
-                str(handle.pgid_file), str(handle.fd3_part), str(handle.staged_stderr), str(handle.exit_rc_file),
-                str(rwp_script), str(handle.egress_log), str(dsh_dump_file),
-                str(dsh_probe_rc_file), dsh_exe, str(dsh_patch_file), *true_argv,
-            ]
-        else:
-            outer_script = (
-                'pgid_out="$1"; fd3_out="$2"; fd4_err="$3"; rc_out="$4"; rwp="$5"; shift 5\n'
-                'printf "%s\\n" "$$" > "$pgid_out"\n'
-                'exec 3>"$fd3_out" 4>"$fd4_err"\n'
-                'rc=0\n'
-                '( source "$rwp" && '
-                f"run_with_proxy /bin/bash -c '{TRANSPARENT_BODY}' _ \"$@\" ) || rc=$?\n"
-                'printf "%s\\n" "$rc" > "$rc_out"\n'
-                'exit "$rc"\n'
-            )
-            launch_argv = [
-                "/bin/bash", "--noprofile", "--norc", "-c", outer_script, "_",
-                str(handle.pgid_file), str(handle.fd3_part), str(handle.staged_stderr), str(handle.exit_rc_file),
-                str(rwp_script), *true_argv,
-            ]
-    else:
-        if kind == "dsh" and dsh_patch_file is not None and dsh_exe is not None:
-            outer_script = (
-                'pgid_out="$1"; fd3_out="$2"; fd4_err="$3"; rc_out="$4"; '
-                'dump_out="$5"; probe_rc_out="$6"; dsh_exe="$7"; dsh_patch="$8"; shift 8\n'
-                'printf "%s\\n" "$$" > "$pgid_out"\n'
-                'probe_rc=0\n'
-                '( exec 3>"$dump_out" 4>>"$fd4_err"; '
-                f"/bin/bash --noprofile --norc -c '{TRANSPARENT_BODY}' _ \"$dsh_exe\" --profile headless --patch \"$dsh_patch\" --dump-config </dev/null ) || probe_rc=$?\n"
-                'printf "%s\\n" "$probe_rc" > "$probe_rc_out"\n'
-                'exec 3>"$fd3_out" 4>>"$fd4_err"\n'
-                'rc=0\n'
-                f"/bin/bash --noprofile --norc -c '{TRANSPARENT_BODY}' _ \"$@\" || rc=$?\n"
-                'printf "%s\\n" "$rc" > "$rc_out"\n'
-                'exit "$rc"\n'
-            )
-            launch_argv = [
-                "/bin/bash", "--noprofile", "--norc", "-c", outer_script, "_",
-                str(handle.pgid_file), str(handle.fd3_part), str(handle.staged_stderr), str(handle.exit_rc_file),
-                str(dsh_dump_file), str(dsh_probe_rc_file), dsh_exe, str(dsh_patch_file), *true_argv,
-            ]
-        else:
-            outer_script = (
-                'pgid_out="$1"; fd3_out="$2"; fd4_err="$3"; rc_out="$4"; shift 4\n'
-                'printf "%s\\n" "$$" > "$pgid_out"\n'
-                'exec 3>"$fd3_out" 4>"$fd4_err"\n'
-                'rc=0\n'
-                f"/bin/bash --noprofile --norc -c '{TRANSPARENT_BODY}' _ \"$@\" || rc=$?\n"
-                'printf "%s\\n" "$rc" > "$rc_out"\n'
-                'exit "$rc"\n'
-            )
-            launch_argv = [
-                "/bin/bash", "--noprofile", "--norc", "-c", outer_script, "_",
-                str(handle.pgid_file), str(handle.fd3_part), str(handle.staged_stderr), str(handle.exit_rc_file),
-                *true_argv,
-            ]
+    rwp_script = resolve_rwp_script(seat_cfg, global_rwp_script) if egress_policy == "run_with_proxy" else None
+    launch_argv = build_seat_wrapper_argv(
+        egress_policy=egress_policy,
+        rwp_script=rwp_script,
+        pgid_file=handle.pgid_file,
+        fd3_part=handle.fd3_part,
+        staged_stderr=handle.staged_stderr,
+        exit_rc_file=handle.exit_rc_file,
+        egress_log=handle.egress_log,
+        dsh_exe=dsh_exe if (kind == "dsh" and dsh_patch_file is not None) else None,
+        dsh_patch_file=dsh_patch_file if kind == "dsh" else None,
+        dsh_dump_file=dsh_dump_file,
+        dsh_probe_rc_file=dsh_probe_rc_file,
+        true_argv=true_argv,
+    )
 
     egress_fd_raw = os.open(str(handle.egress_log), os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_APPEND, 0o600)
     latest_egress_link = handle.egress_log.parent / f"{seat_id}.log"
