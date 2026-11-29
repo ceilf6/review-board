@@ -42,7 +42,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_open.add_argument("--author-session", help="作者原生会话 ID（用于 codex queue 唤醒与消费回执）")
     p_open.add_argument("--skip-scan", action="store_true", help="跳过隐私扫描拦截（记入 round.json）")
     p_open.add_argument("--i-know", action="store_true", help="code 模式配合 --skip-scan 的二次确认")
-    p_open.add_argument("--max-inline-bytes", type=int, default=120_000, help="内联进 request.md 的最大字节数")
+    p_open.add_argument("--max-inline-bytes", type=int, default=250_000, help="内联进 request.md 的最大字节数")
     p_open.add_argument("--probe-instruction", help="附加到 request.md 末尾的验证指令")
     p_open.add_argument("--cwd", help="指定仓库工作目录")
     p_open.set_defaults(func=cmd_open)

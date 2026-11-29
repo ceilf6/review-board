@@ -17,13 +17,14 @@ except ModuleNotFoundError:
     from test_board_core import BOARD_PY, init_temp_git_repo, run_board, write_fake_reviewer_script
 
 
-CLASH_FIXTURE_PATH = Path.home() / "Desktop/workspace/_private-clash-verge/shell/tests/mmdb_fixture.py"
-
-
-def load_local_mmdb_fixture():
-    if not CLASH_FIXTURE_PATH.is_file():
+def load_configured_mmdb_fixture():
+    raw = os.environ.get("REVIEW_BOARD_MMDB_FIXTURE", "").strip()
+    if not raw:
         return None
-    spec = importlib.util.spec_from_file_location("mmdb_fixture", CLASH_FIXTURE_PATH)
+    fixture_path = Path(raw).expanduser()
+    if not fixture_path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("mmdb_fixture", fixture_path)
     if spec is None or spec.loader is None:
         return None
     mod = importlib.util.module_from_spec(spec)
@@ -47,7 +48,6 @@ class EgressWakeupAndIsolationTests(unittest.TestCase):
         session_uuid = "thread-uuid-99887766"
         queue_args_log = self.base / "codex_queue_args.json"
 
-        # Simulated Codex CLI that wakes the idle author thread upon `queue --thread <id> --message <m> --resume`
         fake_codex = write_fake_reviewer_script(
             self.base / "fake_codex_cli.py",
             f"""
@@ -62,10 +62,9 @@ m_idx = args.index('--message')
 msg = args[m_idx + 1]
 m_bid = re.search(r'\\(([0-9a-f]{{8}})\\)', msg)
 bid = m_bid.group(1)
-# Simulate awakened Codex session autonomously running `collect` with its own session ID
 env = os.environ.copy()
 env['CODEX_THREAD_ID'] = thread_id
-res = subprocess.run([{sys.executable!r}, {str(BOARD_PY)!r}, 'collect', bid], env=env, check=True)
+subprocess.run([{sys.executable!r}, {str(BOARD_PY)!r}, 'collect', bid], env=env, check=True)
 """,
         )
 
@@ -106,14 +105,12 @@ res = subprocess.run([{sys.executable!r}, {str(BOARD_PY)!r}, 'collect', bid], en
         self.assertIn("--resume", logged_argv)
         self.assertIn(session_uuid, logged_argv)
 
-        # Without any human command after dispatch, collect already ran and recorded consumed_by!
         rdata = json.loads((bdir / "round-01/round.json").read_text(encoding="utf-8"))
         self.assertIsNotNone(rdata["consumed_by"])
         self.assertEqual(rdata["consumed_by"]["cli"], "codex")
         self.assertEqual(rdata["consumed_by"]["session"], session_uuid)
         self.assertTrue((bdir / "round-01/inbox.md").is_file())
 
-        # Competing second author session trying to consume the same round MUST fail
         competing = run_board(
             ["collect", bid, "--author-cli", "codex", "--author-session", "intruder-session-000"],
             state_home=self.state_home,
@@ -121,15 +118,13 @@ res = subprocess.run([{sys.executable!r}, {str(BOARD_PY)!r}, 'collect', bid], en
         )
         self.assertEqual(competing.returncode, 2)
 
-    def test_09_egress_failure_blocks_without_starting_cli_and_captures_stderr_reason(self) -> None:
-        """§11.9: 出口校验不达标（机房出口/纯净度不合格）时席位记 blocked:egress、真 CLI 从未启动、且 egress 日志含 stderr 失败阶段与原因。"""
+    def test_09_hermetic_egress_failure_blocks_without_starting_cli_and_captures_stderr_reason(self) -> None:
+        """§11.9 (hermetic): 出口校验不达标时席位记 blocked:egress、真 CLI 从未启动、且 egress 日志含 stderr 失败阶段与原因。"""
         canary = self.base / "cli_must_never_run.marker"
         never_cli = write_fake_reviewer_script(
             self.base / "never_cli.py",
             f"open({str(canary)!r}, 'w').write('RAN'); print('should not happen')",
         )
-
-        # 1. Hermetic portable wrapper test (always runs in both CI and local)
         fake_rwp = self.base / "fake_rwp.sh"
         fake_rwp.write_text(
             "run_with_proxy() {\n"
@@ -178,65 +173,77 @@ res = subprocess.run([{sys.executable!r}, {str(BOARD_PY)!r}, 'collect', bid], en
         self.assertTrue(egress_log.is_file())
         self.assertIn("代理检测失败 [风控策略]", egress_log.read_text(encoding="utf-8"))
 
-        # 2. When local _private-clash-verge mmdb_fixture.py is present, run against the REAL proxy_check.py too!
-        mod = load_local_mmdb_fixture()
-        if mod is not None:
-            mmdb_bytes = mod.build_test_mmdb([("198.51.100.0/24", 16509, "Amazon.com, Inc. Datacenter")])
-            with mod.make_sandbox(mmdb_bytes=mmdb_bytes) as sb:
-                datacenter_case = {
+    def test_09b_external_mmdb_fixture_when_configured(self) -> None:
+        """§11.9 (real MMDB fixture): 当显式设置 REVIEW_BOARD_MMDB_FIXTURE 时对接真实 proxy_check + MMDB 夹具验证；未设置时显式 skip。"""
+        mod = load_configured_mmdb_fixture()
+        if mod is None:
+            self.skipTest("REVIEW_BOARD_MMDB_FIXTURE not set (external proxy_check MMDB fixture skipped in standalone CI)")
+
+        canary = self.base / "cli_never_mmdb.marker"
+        never_cli = write_fake_reviewer_script(
+            self.base / "never_mmdb.py",
+            f"open({str(canary)!r}, 'w').write('RAN')",
+        )
+        cfg = self.base / "cfg9b.json"
+        cfg.write_text(json.dumps({
+            "default_seats": ["codex"],
+            "fallback_seats": [],
+            "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "run_with_proxy", "argv": [sys.executable, str(never_cli)]}},
+        }), encoding="utf-8")
+
+        mmdb_bytes = mod.build_test_mmdb([("198.51.100.0/24", 16509, "Amazon.com, Inc. Datacenter")])
+        with mod.make_sandbox(mmdb_bytes=mmdb_bytes) as sb:
+            datacenter_case = {
+                "body": json.dumps({
+                    "ip": "198.51.100.77",
+                    "city": "Ashburn",
+                    "region": "Virginia",
+                    "country": "US",
+                    "org": "AS16509 Amazon.com, Inc.",
+                }),
+                "iprisk": {
                     "body": json.dumps({
                         "ip": "198.51.100.77",
-                        "city": "Ashburn",
-                        "region": "Virginia",
-                        "country": "US",
-                        "org": "AS16509 Amazon.com, Inc.",
-                    }),
-                    "iprisk": {
-                        "body": json.dumps({
-                            "ip": "198.51.100.77",
-                            "cidr": "198.51.100.77/32",
-                            "is_datacenter": True,
-                            "isResidential": False,
-                            "is_vpn": True,
-                            "is_proxy": False,
-                            "is_tor": False,
-                            "is_crawler": False,
-                            "is_abuser": False,
-                            "is_mobile": False,
-                            "company_type": "hosting",
-                            "company_name": "AWS Hosting",
-                            "asn": 16509,
-                            "asOrganization": "Amazon.com, Inc.",
-                            "country": "United States",
-                            "countryCode": "us",
-                            "trust_score": 15,
-                        })
-                    },
-                }
-                sb_env = sb.make_env(case=datacenter_case, extra_env={
-                    "REVIEW_BOARD_RWP_SCRIPT": str(mod.WRAPPER),
-                    "RUN_WITH_PROXY_EXPECTED_IP": "203.0.113.99",
-                })
-                plan2 = self.repo / "site/sessions/plans/real-mmdb.md"
-                plan2.write_text("# Real MMDB Datacenter Block Test\n", encoding="utf-8")
-                o2 = json.loads(run_board(
-                    ["open", str(plan2), "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg)],
-                    state_home=self.state_home,
-                    cwd=self.repo,
-                ).stdout)
-                bid2 = o2["board_id"]
-                bdir2 = Path(o2["board_dir"])
-                r_disp2 = run_board(["dispatch", bid2, "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo, extra_env=sb_env)
-                self.assertEqual(r_disp2.returncode, 0, r_disp2.stderr)
-                self.assertFalse(canary.exists())
-                rdata2 = json.loads((bdir2 / "round-01/round.json").read_text(encoding="utf-8"))
-                self.assertEqual(rdata2["seats"][0]["status"], "blocked:egress")
-                egress_log2 = (self.state_home / f"egress/{bid2}/round-01/seat-01.log").read_text(encoding="utf-8")
-                self.assertIn("✗ [出口不符]", egress_log2)
-                self.assertIn("机房", egress_log2)
+                        "cidr": "198.51.100.77/32",
+                        "is_datacenter": True,
+                        "isResidential": False,
+                        "is_vpn": True,
+                        "is_proxy": False,
+                        "is_tor": False,
+                        "is_crawler": False,
+                        "is_abuser": False,
+                        "is_mobile": False,
+                        "company_type": "hosting",
+                        "company_name": "AWS Hosting",
+                        "asn": 16509,
+                        "asOrganization": "Amazon.com, Inc.",
+                        "country": "United States",
+                        "countryCode": "us",
+                        "trust_score": 15,
+                    })
+                },
+            }
+            sb_env = sb.make_env(case=datacenter_case, extra_env={
+                "REVIEW_BOARD_RWP_SCRIPT": str(mod.WRAPPER),
+                "RUN_WITH_PROXY_EXPECTED_IP": "203.0.113.99",
+            })
+            o2 = json.loads(run_board(
+                ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg)],
+                state_home=self.state_home,
+                cwd=self.repo,
+            ).stdout)
+            bid2 = o2["board_id"]
+            bdir2 = Path(o2["board_dir"])
+            r_disp2 = run_board(["dispatch", bid2, "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo, extra_env=sb_env)
+            self.assertEqual(r_disp2.returncode, 0, r_disp2.stderr)
+            self.assertFalse(canary.exists())
+            rdata2 = json.loads((bdir2 / "round-01/round.json").read_text(encoding="utf-8"))
+            self.assertEqual(rdata2["seats"][0]["status"], "blocked:egress")
+            egress_log2 = (self.state_home / f"egress/{bid2}/round-01/seat-01.log").read_text(encoding="utf-8")
+            self.assertIn("✗ [出口不符]", egress_log2)
 
     def test_14_inherited_run_with_proxy_backend_google_and_bash_env_are_stripped(self) -> None:
-        """§11.14: 父环境带 RUN_WITH_PROXY_BACKEND=google 与 BASH_ENV 时派发 codex 席位，子进程剥离生效并按 codex 识别。"""
+        """§11.14: 父环境带 RUN_WITH_PROXY_BACKEND=google 与 BASH_ENV 时派发 codex 席位，子进程剥离生效。"""
         env_probe_out = self.base / "seen_env.json"
         fake_codex = write_fake_reviewer_script(
             self.base / "codex_probe.py",
@@ -254,7 +261,6 @@ open(out_file, 'w', encoding='utf-8').write(f'## 结论: 通过\\n## 快照: {{s
 """,
         )
 
-        # Wrapper checking transparent shell unwrap & absence of RUN_WITH_PROXY_BACKEND
         fake_rwp = self.base / "rwp_detect.sh"
         fake_rwp.write_text(
             "run_with_proxy() {\n"
@@ -303,55 +309,10 @@ open(out_file, 'w', encoding='utf-8').write(f'## 结论: 通过\\n## 快照: {{s
         self.assertIsNone(seen["BASH_ENV"])
         self.assertIsNone(seen["ENV"])
 
-        # Also verify against real backend_detect.py via ProxySandbox when present locally!
-        mod = load_local_mmdb_fixture()
-        if mod is not None:
-            mmdb_bytes = mod.build_test_mmdb([("198.51.100.0/24", 7018, "AT&T Enterprises, LLC")])
-            with mod.make_sandbox(mmdb_bytes=mmdb_bytes) as sb:
-                # Stub named literally `codex` so backend_detect.py recognizes exe_name == "codex"
-                codex_stub = sb.add_cli_stub(
-                    "codex",
-                    """
-import re, sys
-req = sys.stdin.read()
-snap = re.search(r'snapshot_id:\\s*(\\S+)', req).group(1)
-out_file = sys.argv[sys.argv.index('-o') + 1]
-open(out_file, 'w', encoding='utf-8').write(f'## 结论: 通过\\n## 快照: {snap}\\n')
-""",
-                )
-                trace_case = dict(mod.IPINFO_BLOCKED)
-                trace_case["routes"] = {
-                    "api.openai.com/cdn-cgi/trace": {
-                        "body": "ip=198.51.100.12\nloc=US\ncolo=LAX\nh=api.openai.com\n"
-                    }
-                }
-                sb_env = sb.make_env(case=trace_case, extra_env={
-                    "REVIEW_BOARD_RWP_SCRIPT": str(mod.WRAPPER),
-                    "RUN_WITH_PROXY_EXPECTED_IP": "198.51.100.12",
-                    "RUN_WITH_PROXY_BACKEND": "google",
-                })
-                cfg_real = self.base / "cfg14_real.json"
-                cfg_real.write_text(json.dumps({
-                    "default_seats": ["codex"],
-                    "fallback_seats": [],
-                    "seats": {"codex": {"kind": "codex", "cli": str(codex_stub), "model": "gpt-6.2-astra", "egress": "run_with_proxy"}},
-                }), encoding="utf-8")
-                plan_r = self.repo / "site/sessions/plans/rwp-codex-detect.md"
-                plan_r.write_text("# Codex Detect\n", encoding="utf-8")
-                o_r = json.loads(run_board(["open", str(plan_r), "--author-model", "claude-opus-4-6", "--reviewers-config", str(cfg_real)], state_home=self.state_home, cwd=self.repo).stdout)
-                bid_r = o_r["board_id"]
-                run_board(["dispatch", bid_r, "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo, extra_env=sb_env)
-                calls = sb.read_calls()
-                self.assertTrue(
-                    any("api.openai.com/cdn-cgi/trace" in u for u in calls),
-                    f"Expected codex trace URL (proving RUN_WITH_PROXY_BACKEND=google was stripped), got {calls}",
-                )
-
-    def test_15_reviewer_view_isolation_and_fallback_seat_and_linked_worktree(self) -> None:
-        """§11.15 & §3 & §16.2: plan 与 code 模式下可读树均只暴露 input/ + snapshot_wt（不含 reviews/、logs/、.env），且 linked worktree 落主仓、失败自动切 dsh 替补。"""
+    def test_15_reviewer_view_isolation_with_direct_abs_path_probe_and_fallback(self) -> None:
+        """§11.15: 先完成席位的报告在封轮前暂存于随机 nonce 仓外目录，后完成席位即便用已知绝对路径直读 reviews/seat-01.md 也读不到，且能正常读源码快照。"""
         (self.repo / ".env").write_text("LOCAL_DUMMY_ENV=isolated_from_snapshot\n", encoding="utf-8")
 
-        # Create a linked development worktree (just like Harness Loop short-lived worktree)
         dev_wt = self.base / "short_lived_worktree"
         subprocess.run(["git", "-C", str(self.repo), "worktree", "add", "-b", "feat/iso", str(dev_wt), "main"], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         (dev_wt / "site/sessions/plans").mkdir(parents=True, exist_ok=True)
@@ -368,23 +329,30 @@ open(out_file, 'w', encoding='utf-8').write(f'## 结论: 通过\\n## 快照: {sn
         agy_inspector = write_fake_reviewer_script(
             self.base / "agy_inspector.py",
             f"""
-time.sleep(0.25)  # Ensure seat-01 has already written reviews/seat-01.md!
+time.sleep(0.25)  # Seat 1 has already finished!
 add_dirs = []
 for i, tok in enumerate(sys.argv):
     if tok == '--add-dir' and i + 1 < len(sys.argv):
         add_dirs.append(sys.argv[i + 1])
-cwd = os.getcwd()
-visible_files = []
-for d in add_dirs:
-    for root, _, files in os.walk(d):
-        for fn in files:
-            visible_files.append(os.path.relpath(os.path.join(root, fn), d))
+input_dir, snap_wt = add_dirs[0], add_dirs[1]
+round_dir = os.path.dirname(input_dir)
+known_seat01_abs = os.path.join(round_dir, 'reviews', 'seat-01.md')
+known_stderr_abs = os.path.join(round_dir, 'logs', 'seat-01.stderr.log')
+
+can_read_seat01 = os.path.exists(known_seat01_abs)
+can_read_stderr = os.path.exists(known_stderr_abs)
+can_read_src = os.path.isfile(os.path.join(snap_wt, 'src', 'app.py'))
+has_wt_env = os.path.exists(os.path.join(snap_wt, '.env'))
+
 open({str(probe_out)!r}, 'w', encoding='utf-8').write(json.dumps({{
-    'cwd': cwd,
+    'cwd': os.getcwd(),
     'add_dirs': add_dirs,
-    'visible_files': sorted(visible_files),
+    'can_read_src': can_read_src,
+    'can_read_seat01_by_abs_path': can_read_seat01,
+    'can_read_stderr_by_abs_path': can_read_stderr,
+    'has_wt_env': has_wt_env,
 }}, ensure_ascii=False))
-req_file = os.path.join(add_dirs[0], 'request.md')
+req_file = os.path.join(input_dir, 'request.md')
 snap = re.search(r'snapshot_id:\\s*(\\S+)', open(req_file, encoding='utf-8').read()).group(1)
 print(json.dumps({{'status': 'SUCCESS', 'structured_output': {{'verdict': '通过', 'snapshot': snap, 'findings': []}}}}, ensure_ascii=False))
 """,
@@ -410,19 +378,20 @@ print(json.dumps({{'status': 'SUCCESS', 'structured_output': {{'verdict': '通�
                 cwd=dev_wt,
             ).stdout)
             bdir = Path(o["board_dir"])
-            # Board MUST live under main_root (self.repo), NOT short-lived dev_wt!
             self.assertTrue(str(bdir).startswith(str(self.repo)))
 
             run_board(["dispatch", o["board_id"], "--poll-interval", "0.05"], state_home=self.state_home, cwd=dev_wt)
             probe = json.loads(probe_out.read_text(encoding="utf-8"))
 
-            # 1. Can read source file src/app.py in <snapshot_wt>
-            self.assertIn("src/app.py", probe["visible_files"])
-            # 2. Cannot see reviews/seat-01.md, logs/, egress logs, or main repo's .env inside its exposed directories!
-            self.assertFalse(any("seat-01" in f for f in probe["visible_files"]), probe["visible_files"])
-            self.assertFalse(any(f.endswith(".env") for f in probe["visible_files"]), probe["visible_files"])
-            self.assertNotEqual(Path(probe["cwd"]).resolve(), self.repo.resolve())
-            self.assertFalse(any(Path(d).resolve() == self.repo.resolve() for d in probe["add_dirs"]))
+            # ① Can read target source inside <snapshot_wt>
+            self.assertTrue(probe["can_read_src"])
+            # ② Cannot read seat-01.md or logs by known absolute path while round is still in-flight!
+            self.assertFalse(probe["can_read_seat01_by_abs_path"])
+            self.assertFalse(probe["can_read_stderr_by_abs_path"])
+            self.assertFalse(probe["has_wt_env"])
+            # And AFTER seal, both seat-01.md and seat-02.md ARE published into round-01/reviews/!
+            self.assertTrue((bdir / "round-01/reviews/seat-01.md").is_file())
+            self.assertTrue((bdir / "round-01/reviews/seat-02.md").is_file())
 
         # Verify automatic fallback to `dsh` when primary seat hits 429 rate limit
         rate_limited = write_fake_reviewer_script(

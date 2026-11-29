@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import signal
 import subprocess
@@ -19,7 +20,7 @@ from .privacy import strip_ip_literals
 
 
 TRANSPARENT_BODY = 'exec "$@" >&3 2>&4 3>&- 4>&-'
-DEFAULT_RWP_PATH = Path.home() / "Desktop/workspace/_private-clash-verge/shell/run-with-proxy.sh"
+DEFAULT_XDG_RWP_PATH = Path.home() / ".local/share/run-with-proxy/run-with-proxy.sh"
 
 QUOTA_OR_TRANSIENT_PATTERNS = re.compile(
     r"(?i)(rate[ _-]?limit|429|quota|insufficient[_ -]?balance|overloaded|capacity|temporarily unavailable)"
@@ -65,15 +66,34 @@ def load_reviewers_config(skill_root: Path, state_root: Path, explicit_path: Pat
 
 def _merge_reviewer_cfg(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
     merged = dict(base)
-    if "default_seats" in override:
-        merged["default_seats"] = list(override["default_seats"])
-    if "fallback_seats" in override:
-        merged["fallback_seats"] = list(override["fallback_seats"])
+    for top_key in ("default_seats", "fallback_seats", "rwp_script"):
+        if top_key in override:
+            merged[top_key] = override[top_key]
     seats = dict(base.get("seats", {}))
     for k, v in (override.get("seats") or {}).items():
         seats[k] = v
     merged["seats"] = seats
     return merged
+
+
+def resolve_rwp_script(seat_cfg: dict[str, Any], global_rwp_script: str | None = None) -> Path:
+    """Resolve residential exit preflight wrapper without hardcoding personal repo paths (§10.6)."""
+    candidates = [
+        os.environ.get("REVIEW_BOARD_RWP_SCRIPT", "").strip(),
+        str(seat_cfg.get("rwp_script") or "").strip(),
+        str(global_rwp_script or "").strip(),
+        str(DEFAULT_XDG_RWP_PATH),
+    ]
+    for raw in candidates:
+        if not raw:
+            continue
+        p = Path(raw).expanduser()
+        if p.is_file():
+            return p.resolve()
+    raise FileNotFoundError(
+        "未找到住宅出口校验脚本（已检查环境变量 REVIEW_BOARD_RWP_SCRIPT、~/.review-board/reviewers.json 的 rwp_script "
+        f"以及默认路径 {DEFAULT_XDG_RWP_PATH}）。请配置脚本路径，或在本地测试席位显式设置 egress='none'。"
+    )
 
 
 def resolve_cli_binary(cli_name: str) -> str | None:
@@ -104,7 +124,6 @@ def build_sanitized_seat_env(
     for k in keys_to_remove:
         src.pop(k, None)
 
-    # Ensure ~/.local/bin and /opt/homebrew/bin are reachable in non-login bash
     extra_paths = [str(Path.home() / ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin"]
     cur_path = src.get("PATH", "/usr/bin:/bin")
     path_parts = cur_path.split(":")
@@ -114,7 +133,6 @@ def build_sanitized_seat_env(
     src["PATH"] = ":".join(path_parts)
 
     if seat_cfg.get("kind") == "dsh":
-        # Must live in Popen(env=...), NEVER as positional arg after `_` (§8.1)
         src["DSH_PERMISSION_MODE"] = "read-only"
         if not src.get("DEEPSEEK_API_KEY", "").strip():
             key_file = Path(os.environ.get("REVIEW_BOARD_DSH_KEY_FILE") or (Path.home() / ".dsh/deepseek_api_key"))
@@ -179,7 +197,6 @@ def build_true_cli_command(
             f"请读取 {request_md} 中的完整评审请求与快照，按需在只读源码快照 {snapshot_wt} 中抽样核对真实源码，"
             "并严格按 JSON Schema 输出评审结果（snapshot 字段必须原样回填请求中的 snapshot_id）。"
         )
-        # Note: omit --disable-slash-commands because agy warns it disables --mode plan
         argv = [
             exe,
             "--model",
@@ -204,15 +221,7 @@ def build_true_cli_command(
         exe = resolve_cli_binary(seat_cfg.get("cli", "dsh"))
         if not exe:
             raise FileNotFoundError("未找到 dsh 可执行文件")
-        argv = [
-            exe,
-            "--profile",
-            "headless",
-            "--approval-policy",
-            "never",
-            "-",
-        ]
-        return argv, True
+        return [exe, "--profile", "headless", "--approval-policy", "never", "-"], True
 
     if kind == "claude":
         exe = resolve_cli_binary(seat_cfg.get("cli", "claude"))
@@ -254,21 +263,16 @@ class RunningSeat:
     seat_cfg: dict[str, Any]
     proc: subprocess.Popen[bytes]
     started_at: float
+    stage_dir: Path
     fd3_part: Path
     codex_out_part: Path
-    stderr_log: Path
+    staged_stderr: Path
+    staged_raw_json: Path
+    staged_review: Path
     egress_log: Path
-    raw_json_final: Path
-    review_final: Path
-    open_files: list[Any]
-
-    def close_fds(self) -> None:
-        for fh in self.open_files:
-            try:
-                fh.close()
-            except OSError:
-                pass
-        self.open_files.clear()
+    final_stderr: Path
+    final_raw_json: Path
+    final_review: Path
 
 
 def spawn_seat(
@@ -281,8 +285,9 @@ def spawn_seat(
     round_num: int,
     round_dir: Path,
     snapshot_wt: Path,
+    global_rwp_script: str | None = None,
 ) -> RunningSeat:
-    """Spawn a single seat process via §9.2 transparent wrapper (`egress=run_with_proxy` or `none`)."""
+    """Spawn a seat in an isolated in-flight staging dir so peers cannot read early outputs before seal."""
     egress_policy = str(seat_cfg.get("egress") or "run_with_proxy")
     if egress_policy not in ("run_with_proxy", "none"):
         raise ValueError(
@@ -291,20 +296,28 @@ def spawn_seat(
 
     seat_id = seat_meta["seat_id"]
     fmt = str(seat_cfg.get("format") or ("agy-json" if seat_cfg.get("kind") == "agy" else "markdown"))
-    reviews_dir = round_dir / "reviews"
-    logs_dir = round_dir / "logs"
-    egress_dir = state_root / "egress" / board_id / f"round-{round_num:02d}"
-    reviews_dir.mkdir(parents=True, exist_ok=True)
-    logs_dir.mkdir(parents=True, exist_ok=True)
-    egress_dir.mkdir(parents=True, exist_ok=True)
 
-    review_final = reviews_dir / f"{seat_id}.md"
-    raw_json_final = logs_dir / f"{seat_id}.raw.json"
-    # §8.1: agy's fd 3 points directly to logs/seat-NN.raw.json.part, never reviews/
-    fd3_part = (logs_dir / f"{seat_id}.raw.json.part") if fmt == "agy-json" else (reviews_dir / f"{seat_id}.md.part")
-    codex_out_part = logs_dir / f"{seat_id}.codex-last.part"
-    stderr_log = logs_dir / f"{seat_id}.stderr.log"
+    # Stage in-flight outputs under an unguessable nonce outside <board> until seal (§3, §11.15)
+    nonce = secrets.token_hex(8)
+    stage_dir = state_root / "inflight" / board_id / f"round-{round_num:02d}" / f"{seat_id}-{nonce}"
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(stage_dir, 0o700)
+
+    egress_dir = state_root / "egress" / board_id / f"round-{round_num:02d}"
+    egress_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(egress_dir, 0o700)
+
+    fd3_part = (stage_dir / f"{seat_id}.raw.json.part") if fmt == "agy-json" else (stage_dir / f"{seat_id}.md.part")
+    codex_out_part = stage_dir / f"{seat_id}.codex-last.part"
+    staged_stderr = stage_dir / f"{seat_id}.stderr.log"
+    staged_raw_json = stage_dir / f"{seat_id}.raw.json"
+    staged_review = stage_dir / f"{seat_id}.md"
     egress_log = egress_dir / f"{seat_id}.log"
+
+    final_reviews_dir = round_dir / "reviews"
+    final_logs_dir = round_dir / "logs"
+    final_reviews_dir.mkdir(parents=True, exist_ok=True)
+    final_logs_dir.mkdir(parents=True, exist_ok=True)
 
     true_argv, uses_stdin = build_true_cli_command(
         seat_cfg=seat_cfg,
@@ -317,12 +330,7 @@ def spawn_seat(
     child_env = build_sanitized_seat_env(seat_cfg)
 
     if egress_policy == "run_with_proxy":
-        rwp_override = os.environ.get("REVIEW_BOARD_RWP_SCRIPT", "").strip()
-        rwp_script = Path(rwp_override) if rwp_override else DEFAULT_RWP_PATH
-        if not rwp_script.is_file():
-            raise FileNotFoundError(f"未找到住宅出口校验脚本: {rwp_script}")
-
-        # Outer bash opens fd 3 & fd 4 cleanly, then invokes run_with_proxy with exact §9.2 TRANSPARENT_BODY
+        rwp_script = resolve_rwp_script(seat_cfg, global_rwp_script)
         outer_script = (
             'fd3_out="$1"; fd4_err="$2"; rwp="$3"; shift 3\n'
             'exec 3>"$fd3_out" 4>"$fd4_err"\n'
@@ -337,7 +345,7 @@ def spawn_seat(
             outer_script,
             "_",
             str(fd3_part),
-            str(stderr_log),
+            str(staged_stderr),
             str(rwp_script),
             *true_argv,
         ]
@@ -355,7 +363,7 @@ def spawn_seat(
             outer_script,
             "_",
             str(fd3_part),
-            str(stderr_log),
+            str(staged_stderr),
             *true_argv,
         ]
 
@@ -386,7 +394,6 @@ def spawn_seat(
                 fh.close()
             except OSError:
                 pass
-        open_handles.clear()
 
     return RunningSeat(
         seat_id=seat_id,
@@ -394,13 +401,16 @@ def spawn_seat(
         seat_cfg=seat_cfg,
         proc=proc,
         started_at=time.monotonic(),
+        stage_dir=stage_dir,
         fd3_part=fd3_part,
         codex_out_part=codex_out_part,
-        stderr_log=stderr_log,
+        staged_stderr=staged_stderr,
+        staged_raw_json=staged_raw_json,
+        staged_review=staged_review,
         egress_log=egress_log,
-        raw_json_final=raw_json_final,
-        review_final=review_final,
-        open_files=open_handles,
+        final_stderr=final_logs_dir / f"{seat_id}.stderr.log",
+        final_raw_json=final_logs_dir / f"{seat_id}.raw.json",
+        final_review=final_reviews_dir / f"{seat_id}.md",
     )
 
 
@@ -419,15 +429,14 @@ def finalize_finished_seat(
     expected_snapshot_id: str,
     round_num: int,
     timed_out: bool = False,
-) -> dict[str, Any]:
-    """Finalize seat artifacts (.part -> os.replace) and classify status/parse_state (§5, §8.1, §9.3)."""
-    running.close_fds()
+) -> tuple[dict[str, Any], RunningSeat]:
+    """Validate and finalize seat output inside its isolated staging directory; publish only at seal."""
     elapsed = round(time.monotonic() - running.started_at, 2)
     seat = dict(running.seat_meta)
     seat["exit_code"] = rc
     seat["duration_sec"] = elapsed
     seat["finished_at"] = utc_now_iso()
-    seat["stderr_tail"] = _tail_text(running.stderr_log)
+    seat["stderr_tail"] = _tail_text(running.staged_stderr)
 
     egress_policy = str(running.seat_cfg.get("egress") or "run_with_proxy")
     egress_txt = running.egress_log.read_text(encoding="utf-8", errors="replace") if running.egress_log.is_file() else ""
@@ -437,7 +446,7 @@ def finalize_finished_seat(
         seat["parse_state"] = "incomplete"
         seat["failure_reason"] = "deadline_timeout"
         _cleanup_parts(running)
-        return seat
+        return seat, running
 
     if egress_policy == "run_with_proxy":
         passed_banner = "✓ 住宅代理出口校验通过" in egress_txt
@@ -447,7 +456,7 @@ def finalize_finished_seat(
             seat["egress_verified"] = False
             seat["failure_reason"] = strip_ip_literals(egress_txt.strip()[-500:] or f"egress preflight failed (rc={rc})")
             _cleanup_parts(running)
-            return seat
+            return seat, running
         seat["egress_verified"] = passed_banner
     else:
         seat["egress_verified"] = None
@@ -457,7 +466,7 @@ def finalize_finished_seat(
         seat["parse_state"] = "incomplete"
         seat["failure_reason"] = f"exit_code={rc}: {seat['stderr_tail']}"
         _cleanup_parts(running)
-        return seat
+        return seat, running
 
     fmt = str(running.seat_cfg.get("format") or ("agy-json" if running.seat_cfg.get("kind") == "agy" else "markdown"))
     try:
@@ -465,11 +474,10 @@ def finalize_finished_seat(
             if not running.fd3_part.is_file():
                 raise ValueError("agy 未产出 JSON 文件")
             raw_json = running.fd3_part.read_text(encoding="utf-8", errors="replace")
-            os.replace(running.fd3_part, running.raw_json_final)
+            os.replace(running.fd3_part, running.staged_raw_json)
             md_text = translate_agy_json_to_markdown(raw_json)
-            atomic_write_text(running.review_final, md_text)
+            atomic_write_text(running.staged_review, md_text)
         else:
-            # Prefer codex `-o` last-message file when non-empty; otherwise use fd 3 stream
             source_part = None
             if running.codex_out_part.is_file() and running.codex_out_part.stat().st_size > 0:
                 source_part = running.codex_out_part
@@ -481,19 +489,18 @@ def finalize_finished_seat(
                 seat["parse_state"] = "incomplete"
                 seat["failure_reason"] = "empty_output"
                 _cleanup_parts(running)
-                return seat
+                return seat, running
 
-            os.replace(source_part, running.review_final)
+            os.replace(source_part, running.staged_review)
             _cleanup_parts(running)
     except Exception as exc:
         seat["status"] = "failed"
         seat["parse_state"] = "incomplete"
         seat["failure_reason"] = f"translation_or_io_error: {exc}"
         _cleanup_parts(running)
-        return seat
+        return seat, running
 
-    # Validate output contract immediately so parse_state & verdict are recorded on round.json
-    md_content = running.review_final.read_text(encoding="utf-8", errors="replace")
+    md_content = running.staged_review.read_text(encoding="utf-8", errors="replace")
     parsed = parse_review_markdown(
         md_content,
         expected_snapshot_id=expected_snapshot_id,
@@ -506,7 +513,25 @@ def finalize_finished_seat(
     seat["verdict"] = parsed["verdict"]
     if parsed["seat_state"] == "incomplete":
         seat["failure_reason"] = parsed["reason"]
-    return seat
+        # Do not publish invalid_contract review into reviews/ (§11.11)
+        if running.staged_review.exists():
+            running.staged_review.unlink()
+    return seat, running
+
+
+def publish_staged_seats(staged_list: list[RunningSeat]) -> None:
+    """Publish staged seat artifacts into `<board>/round-NN/{reviews,logs}/` once round seals."""
+    for r in staged_list:
+        try:
+            if r.staged_stderr.is_file():
+                atomic_write_text(r.final_stderr, r.staged_stderr.read_text(encoding="utf-8", errors="replace"))
+            if r.staged_raw_json.is_file():
+                atomic_write_text(r.final_raw_json, r.staged_raw_json.read_text(encoding="utf-8", errors="replace"))
+            if r.staged_review.is_file():
+                atomic_write_text(r.final_review, r.staged_review.read_text(encoding="utf-8", errors="replace"))
+        finally:
+            if r.stage_dir.exists():
+                shutil.rmtree(r.stage_dir, ignore_errors=True)
 
 
 def _cleanup_parts(running: RunningSeat) -> None:
@@ -539,7 +564,6 @@ def kill_process_group(proc: subprocess.Popen[bytes]) -> None:
 
 
 def should_trigger_fallback(seat: dict[str, Any]) -> bool:
-    """Return True if a primary seat failed / timed out / hit quota and fallback seat should step in."""
     if seat.get("parse_state") == "incomplete":
         return True
     if seat.get("status") in ("failed", "timeout", "blocked:egress", "invalid_contract"):
@@ -588,12 +612,16 @@ def try_seal_round(
     round_dir: Path,
     round_file: Path,
     dispatch_started_monotonic: float,
+    staged_completed: list[RunningSeat],
     force_deadline: bool = False,
 ) -> tuple[bool, dict[str, Any]]:
-    """Atomically inspect roster under `.seal.lock` -> `<board>/.lock` and seal if complete (§3.2)."""
+    """Atomically inspect roster under `.seal.lock` -> `<board>/.lock`, publish staged outputs, and seal (§3.2)."""
     with seal_and_board_lock(round_dir, board_dir):
         rdata = json.loads(round_file.read_text(encoding="utf-8"))
         if rdata.get("sealed"):
+            if staged_completed:
+                publish_staged_seats(staged_completed)
+                staged_completed.clear()
             return True, rdata
 
         join_grace = float(rdata.get("join_grace_sec", 0))
@@ -608,22 +636,23 @@ def try_seal_round(
                     s["parse_state"] = "incomplete"
                     s["failure_reason"] = "deadline_timeout"
                     s["finished_at"] = utc_now_iso()
+            publish_staged_seats(staged_completed)
+            staged_completed.clear()
             rdata["sealed"] = True
             rdata["sealed_at"] = utc_now_iso()
             rdata["seal_reason"] = "deadline"
             atomic_write_json(round_file, rdata)
             return True, rdata
 
-        # Wait until expected external seats have joined
         if joined_external < expected_external:
             return False, rdata
 
-        # Wait until join_grace_sec has elapsed since dispatch start
         if (time.monotonic() - dispatch_started_monotonic) < join_grace:
             return False, rdata
 
-        # Every registered seat (headless + any joined interactive seats) must be terminal
         if seats and all(is_terminal_seat_status(str(s.get("status", ""))) for s in seats):
+            publish_staged_seats(staged_completed)
+            staged_completed.clear()
             rdata["sealed"] = True
             rdata["sealed_at"] = utc_now_iso()
             rdata["seal_reason"] = "all_seats_terminal"

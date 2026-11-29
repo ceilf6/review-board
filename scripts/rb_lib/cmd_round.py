@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import time
@@ -43,6 +44,7 @@ from .runners import (
 from .snapshots import (
     DirtyWorktreeError,
     SnapshotError,
+    canonical_snapshot_worktree,
     cleanup_snapshot_worktree,
     compute_board_base_dir,
     create_round_snapshot,
@@ -101,13 +103,26 @@ def _derive_default_alias(kind: str, plan_paths: list[Path], live_top: Path, bas
     return f"{safe_branch}-{b_short}..{h_short}"
 
 
-def _collect_prior_late_notes(board_dir: Path, prev_round: int) -> list[tuple[str, str]]:
-    if prev_round < 1:
-        return []
-    late_dir = board_dir / f"round-{prev_round:02d}" / "late"
-    if not late_dir.is_dir():
-        return []
-    return [(p.stem, p.read_text(encoding="utf-8", errors="replace")) for p in sorted(late_dir.glob("*.md"))]
+def _collect_uningested_late_notes(
+    board_dir: Path,
+    upto_round: int,
+    already_ingested: list[str],
+) -> tuple[list[tuple[str, str]], list[str]]:
+    """Collect any un-ingested late/*.md across all prior rounds 1..upto_round so none are orphaned."""
+    ingested_set = set(already_ingested)
+    notes: list[tuple[str, str]] = []
+    newly_ingested: list[str] = []
+    for rnum in range(1, upto_round + 1):
+        late_dir = board_dir / f"round-{rnum:02d}" / "late"
+        if not late_dir.is_dir():
+            continue
+        for p in sorted(late_dir.glob("*.md")):
+            rel_key = f"round-{rnum:02d}/late/{p.name}"
+            if rel_key in ingested_set:
+                continue
+            notes.append((f"r{rnum:02d}-{p.stem}", p.read_text(encoding="utf-8", errors="replace")))
+            newly_ingested.append(rel_key)
+    return notes, newly_ingested
 
 
 def _parse_out_of_scope(raw_list: list[str] | None) -> list[str]:
@@ -120,9 +135,23 @@ def _parse_out_of_scope(raw_list: list[str] | None) -> list[str]:
     return items
 
 
+def _scan_round_inputs(request_md_text: str, full_scan_sources: list[tuple[str, str]]) -> list[dict[str, Any]]:
+    """Scan both `input/request.md` and un-truncated `input/target.diff` / `input/docs/*` (§10.5, R3)."""
+    combined: list[dict[str, Any]] = []
+    seen: set[tuple[str, int, str]] = set()
+    for label, text in [("input/request.md", request_md_text), *full_scan_sources]:
+        for hit in scan_text(text, source_label=label):
+            key = (hit["source"], int(hit["line"]), hit["rule"])
+            if key not in seen:
+                seen.add(key)
+                combined.append(hit)
+    return combined
+
+
 def cmd_open(args: argparse.Namespace) -> int:
     cwd = Path(args.cwd).resolve() if args.cwd else Path.cwd().resolve()
     state_root = get_state_root()
+    wt_base = state_root.resolve() / "worktrees"
     live_top, main_root = find_repo_roots(cwd)
 
     kind = "code" if args.code else "plan"
@@ -177,16 +206,23 @@ def cmd_open(args: argparse.Namespace) -> int:
         if (board_dir / "board.json").is_file():
             board_meta = read_json(board_dir / "board.json")
             cur_round = int(board_meta.get("current_round", 0))
+            reuse_aborted_round = False
             if cur_round >= 1:
                 cur_rdir = board_dir / f"round-{cur_round:02d}"
+                cur_rfile = cur_rdir / "round.json"
                 if cur_rdir.is_dir() and not (cur_rdir / ".closed").exists():
-                    print(
-                        f"错误: 讨论区 {board_id} ({alias}) 的第 {cur_round:02d} 轮尚未 close，同时只允许一个 open 轮次。",
-                        file=sys.stderr,
-                    )
-                    return 2
+                    cur_rmeta = read_json(cur_rfile) if cur_rfile.is_file() else {}
+                    if cur_rmeta.get("status") == "aborted:privacy":
+                        # Allow clean recovery after fixing privacy scan hit!
+                        reuse_aborted_round = True
+                    else:
+                        print(
+                            f"错误: 讨论区 {board_id} ({alias}) 的第 {cur_round:02d} 轮尚未 close，同时只允许一个 open 轮次。",
+                            file=sys.stderr,
+                        )
+                        return 2
             max_rounds = int(args.max_rounds if args.max_rounds is not None else board_meta.get("max_rounds", 4))
-            next_round = cur_round + 1
+            next_round = cur_round if reuse_aborted_round else (cur_round + 1)
             if next_round > max_rounds and not args.force_extra_round:
                 print(
                     f"错误: 已达轮次上限 ({cur_round}/{max_rounds})，停止自动开新轮，请转人工决断（或显式传 --force-extra-round）。",
@@ -199,6 +235,7 @@ def cmd_open(args: argparse.Namespace) -> int:
                     merged_oos.append(item)
             board_meta["out_of_scope"] = merged_oos
             board_meta["max_rounds"] = max_rounds
+            board_meta["source_worktree"] = str(live_top)
             if args.require_clean is not None:
                 board_meta["require_clean"] = int(args.require_clean)
             if author_cli:
@@ -215,6 +252,7 @@ def cmd_open(args: argparse.Namespace) -> int:
                 "alias": alias,
                 "kind": kind,
                 "repo_root": str(main_root),
+                "source_worktree": str(live_top),
                 "targets": [str(p) for p in plan_paths] if kind == "plan" else {"base": args.base, "head": args.head},
                 "author_cli": author_cli,
                 "author_model": author_model,
@@ -225,11 +263,14 @@ def cmd_open(args: argparse.Namespace) -> int:
                 "require_clean": int(args.require_clean if args.require_clean is not None else 1),
                 "max_rounds": int(args.max_rounds if args.max_rounds is not None else 4),
                 "out_of_scope": out_of_scope_new,
+                "ingested_late_files": [],
                 "created_at": utc_now_iso(),
             }
 
         round_dir = board_dir / f"round-{next_round:02d}"
         round_input_dir = round_dir / "input"
+        if round_input_dir.exists():
+            shutil.rmtree(round_input_dir, ignore_errors=True)
         for sub in ("reviews", "logs", "late", "input"):
             (round_dir / sub).mkdir(parents=True, exist_ok=True)
 
@@ -255,7 +296,11 @@ def cmd_open(args: argparse.Namespace) -> int:
 
         deferred_md = (board_dir / "deferred.md").read_text(encoding="utf-8") if (board_dir / "deferred.md").is_file() else ""
         history_md = (board_dir / "history.md").read_text(encoding="utf-8") if (board_dir / "history.md").is_file() else ""
-        prior_late = _collect_prior_late_notes(board_dir, next_round - 1)
+        prior_late, newly_ingested_late = _collect_uningested_late_notes(
+            board_dir,
+            next_round - 1,
+            list(board_meta.get("ingested_late_files") or []),
+        )
 
         request_md_text = build_request_markdown(
             board_meta=board_meta,
@@ -269,7 +314,7 @@ def cmd_open(args: argparse.Namespace) -> int:
         request_md_path = round_input_dir / "request.md"
         atomic_write_text(request_md_path, request_md_text)
 
-        hits = scan_text(request_md_text, source_label="input/request.md")
+        hits = _scan_round_inputs(request_md_text, snapshot.get("full_scan_sources") or [])
         bypassed = False
         if hits and args.skip_scan:
             if kind == "code" and not args.i_know:
@@ -285,7 +330,14 @@ def cmd_open(args: argparse.Namespace) -> int:
                 )
 
         cfg_path = Path(args.reviewers_config).resolve() if args.reviewers_config else None
-        rev_cfg = load_reviewers_config(SKILL_ROOT, state_root, cfg_path)
+        canonical_wt = canonical_snapshot_worktree(state_root, board_id, next_round)
+        try:
+            rev_cfg = load_reviewers_config(SKILL_ROOT, state_root, cfg_path)
+        except Exception as exc:
+            cleanup_snapshot_worktree(main_root, canonical_wt, canonical_wt, trusted_worktrees_root=wt_base)
+            print(f"错误: 读取 reviewers 配置失败: {exc}", file=sys.stderr)
+            return 2
+
         seat_names = (
             [s.strip() for s in args.seats.split(",") if s.strip()]
             if args.seats
@@ -295,7 +347,7 @@ def cmd_open(args: argparse.Namespace) -> int:
         for idx, sname in enumerate(seat_names, start=1):
             scfg = rev_cfg.get("seats", {}).get(sname)
             if not scfg:
-                cleanup_snapshot_worktree(main_root, Path(snapshot["snapshot_worktree"]), snapshot["snapshot_worktree"])
+                cleanup_snapshot_worktree(main_root, canonical_wt, canonical_wt, trusted_worktrees_root=wt_base)
                 print(f"错误: 未在 reviewers 配置中找到席位 `{sname}`", file=sys.stderr)
                 return 2
             smodel = str(scfg.get("model") or "").strip()
@@ -323,10 +375,22 @@ def cmd_open(args: argparse.Namespace) -> int:
         timeout_sec = int(args.timeout or 600)
         deadline_dt = datetime.now(timezone.utc) + timedelta(seconds=timeout_sec)
 
+        blocked_by_privacy = bool(hits) and not bypassed
+        if blocked_by_privacy:
+            # Clean up snapshot worktree & input files immediately so nothing leaks or deadlocks!
+            cleanup_snapshot_worktree(main_root, canonical_wt, canonical_wt, trusted_worktrees_root=wt_base)
+            shutil.rmtree(round_input_dir, ignore_errors=True)
+            round_input_dir.mkdir(parents=True, exist_ok=True)
+        else:
+            board_meta["ingested_late_files"] = list(board_meta.get("ingested_late_files") or []) + newly_ingested_late
+
         round_meta = {
             "board_id": board_id,
             "round": next_round,
+            "status": "aborted:privacy" if blocked_by_privacy else "open",
             "kind": kind,
+            "source_worktree": str(live_top),
+            "prior_clean_streak": int(board_meta.get("clean_streak", 0)),
             "snapshot_type": snapshot["snapshot_type"],
             "snapshot_id": snapshot["snapshot_id"],
             "snapshot_sha256": snapshot["snapshot_sha256"],
@@ -334,7 +398,7 @@ def cmd_open(args: argparse.Namespace) -> int:
             "head_sha": snapshot.get("head_sha"),
             "reviewed_head_sha": snapshot.get("reviewed_head_sha"),
             "endorsement_scope": snapshot["endorsement_scope"],
-            "snapshot_worktree": snapshot["snapshot_worktree"],
+            "snapshot_worktree": None if blocked_by_privacy else snapshot["snapshot_worktree"],
             "changed_files": snapshot["changed_files"],
             "reviewers_config": str(cfg_path) if cfg_path else None,
             "fallback_seats": [] if args.no_fallback else list(rev_cfg.get("fallback_seats", ["dsh"])),
@@ -343,8 +407,8 @@ def cmd_open(args: argparse.Namespace) -> int:
             "join_grace_sec": join_grace,
             "timeout_sec": timeout_sec,
             "deadline": deadline_dt.replace(microsecond=0).isoformat().replace("+00:00", "Z"),
-            "sealed": False,
-            "sealed_at": None,
+            "sealed": blocked_by_privacy,
+            "sealed_at": utc_now_iso() if blocked_by_privacy else None,
             "consumed_by": None,
             "privacy_scan": {
                 "scanned_at": utc_now_iso(),
@@ -363,10 +427,10 @@ def cmd_open(args: argparse.Namespace) -> int:
         atomic_write_json(round_dir / "round.json", round_meta)
         atomic_write_json(board_dir / "board.json", board_meta)
 
-    if hits and not bypassed:
-        print(f"隐私闸门拦截: `input/request.md` 命中 {len(hits)} 处敏感模式，已中止派发准备：", file=sys.stderr)
+    if blocked_by_privacy:
+        print(f"隐私闸门拦截: 快照内容命中 {len(hits)} 处敏感模式，已清理快照并中止本轮（修复后可直接重新运行 open）：", file=sys.stderr)
         for h in hits[:20]:
-            print(f"  - 第 {h['line']} 行 [{h['rule']}]: {h['excerpt']}", file=sys.stderr)
+            print(f"  - {h['source']}:{h['line']} [{h['rule']}]: {h['excerpt']}", file=sys.stderr)
         return 2
 
     print(json.dumps({
@@ -411,21 +475,29 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
     if not pscan.get("passed") and not pscan.get("bypassed"):
         print(f"隐私闸门拦截: 第 {round_num:02d} 轮未通过隐私扫描，拒绝派发。", file=sys.stderr)
         for h in (pscan.get("hits") or [])[:20]:
-            print(f"  - 第 {h['line']} 行 [{h['rule']}]: {h['excerpt']}", file=sys.stderr)
+            print(f"  - {h['source']}:{h['line']} [{h['rule']}]: {h['excerpt']}", file=sys.stderr)
         return 2
 
     cfg_path_str = args.reviewers_config or round_meta.get("reviewers_config")
     cfg_path = Path(cfg_path_str).resolve() if cfg_path_str else None
     rev_cfg = load_reviewers_config(SKILL_ROOT, state_root, cfg_path)
-    snapshot_wt = Path(round_meta["snapshot_worktree"])
+    global_rwp = rev_cfg.get("rwp_script")
+    snapshot_wt = canonical_snapshot_worktree(state_root, board_id, round_num)
     expected_snapshot_id = str(round_meta["snapshot_id"])
 
     timeout_sec = int(args.timeout or round_meta.get("timeout_sec", 600))
     poll_interval = float(args.poll_interval or 1.0)
     dispatch_start = time.monotonic()
     deadline_mono = dispatch_start + timeout_sec
+    effective_deadline_iso = (
+        (datetime.now(timezone.utc) + timedelta(seconds=timeout_sec))
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
 
     active_procs: dict[str, RunningSeat] = {}
+    staged_completed: list[RunningSeat] = []
 
     def _launch_seat_record(srec: dict[str, Any]) -> None:
         skey = srec.get("seat_key") or srec["display_name"]
@@ -435,6 +507,14 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
             srec["parse_state"] = "incomplete"
             srec["failure_reason"] = f"missing seat config: {skey}"
             return
+        # R6: Re-sync model, vendor, independence, and egress from the effective runtime seat config!
+        smodel = str(scfg.get("model") or "").strip()
+        svendor = derive_vendor(smodel)
+        srec["model"] = smodel or None
+        srec["vendor"] = svendor
+        srec["independence"] = compute_independence(board_meta.get("author_vendor", "unknown"), svendor)
+        srec["egress"] = scfg.get("egress", "run_with_proxy")
+
         try:
             running = spawn_seat(
                 seat_meta=srec,
@@ -445,6 +525,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
                 round_num=round_num,
                 round_dir=round_dir,
                 snapshot_wt=snapshot_wt,
+                global_rwp_script=global_rwp,
             )
             srec["status"] = "running"
             srec["started_at"] = utc_now_iso()
@@ -465,6 +546,8 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
             round_meta["sealed"] = False
             round_meta["sealed_at"] = None
         if not round_meta.get("sealed"):
+            round_meta["deadline"] = effective_deadline_iso
+            round_meta["timeout_sec"] = timeout_sec
             for srec in round_meta.get("seats", []):
                 if srec.get("origin") != "headless":
                     continue
@@ -473,24 +556,29 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
                     _launch_seat_record(srec)
             atomic_write_json(round_file, round_meta)
 
-    def _reap_finished(timed_out: bool = False) -> None:
+    def _reap_finished(at_deadline: bool = False) -> None:
         finished_updates: dict[str, dict[str, Any]] = {}
         for sid, running in list(active_procs.items()):
             rc = running.proc.poll()
-            if rc is None and timed_out:
+            killed_by_timeout = False
+            if rc is None and at_deadline:
+                # Only mark timed_out=True when process had NOT exited cleanly yet (Repo Guard #3)!
                 kill_process_group(running.proc)
+                killed_by_timeout = True
                 rc = running.proc.poll()
                 if rc is None:
                     rc = -9
             if rc is not None:
                 active_procs.pop(sid, None)
-                finished_updates[sid] = finalize_finished_seat(
+                updated_seat, staged_obj = finalize_finished_seat(
                     running,
                     rc=rc,
                     expected_snapshot_id=expected_snapshot_id,
                     round_num=round_num,
-                    timed_out=timed_out,
+                    timed_out=killed_by_timeout,
                 )
+                finished_updates[sid] = updated_seat
+                staged_completed.append(staged_obj)
 
         if not finished_updates:
             return
@@ -503,7 +591,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
                     seats_list[idx] = finished_updates[s["seat_id"]]
 
             if (
-                not timed_out
+                not at_deadline
                 and not rdata.get("sealed")
                 and not rdata.get("fallback_triggered")
                 and (time.monotonic() + 5.0 < deadline_mono)
@@ -541,23 +629,25 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
             atomic_write_json(round_file, rdata)
 
     while True:
-        _reap_finished(timed_out=False)
+        _reap_finished(at_deadline=False)
         sealed, final_rdata = try_seal_round(
             board_dir=board_dir,
             round_dir=round_dir,
             round_file=round_file,
             dispatch_started_monotonic=dispatch_start,
+            staged_completed=staged_completed,
             force_deadline=False,
         )
         if sealed:
             break
         if time.monotonic() >= deadline_mono:
-            _reap_finished(timed_out=True)
+            _reap_finished(at_deadline=True)
             _, final_rdata = try_seal_round(
                 board_dir=board_dir,
                 round_dir=round_dir,
                 round_file=round_file,
                 dispatch_started_monotonic=dispatch_start,
+                staged_completed=staged_completed,
                 force_deadline=True,
             )
             break
@@ -663,7 +753,7 @@ def cmd_join(args: argparse.Namespace) -> int:
             rdata["late_tickets"] = late_tickets
             atomic_write_json(round_file, rdata)
             mode = "late"
-            notice = f"第 {round_num:02d} 轮已封轮；你的提交将归入 round-{round_num:02d}/late/，不阻塞当前轮次，下一轮自动带入。"
+            notice = f"第 {round_num:02d} 轮已封轮；你的提交将归入 round-{round_num:02d}/late/，不阻塞当前轮次，后续开启的新轮次将自动带入。"
         else:
             seats_list = rdata.get("seats", [])
             seat_id = f"seat-{len(seats_list) + 1:02d}"

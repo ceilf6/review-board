@@ -12,13 +12,29 @@
    - `code` 模式严格按生效模型前缀推导厂商独立性，并在产出 `cr-summary.md` 时二次核对 `reviewed_head_sha == HEAD`；
    - 原生透传集成住宅出口前置校验（`fd 3` 正文 / `fd 4` 错误流 / 仓外出口日志分离）与 `open` 阶段通用正则隐私闸门。
 
-## 安装
+## 安装与前置配置
 
 ```bash
 ./install.sh
 ```
 
 脚本会将仓库软链接至 `~/.claude/skills/review-board`、`~/.codex/skills/review-board`、`~/.agents/skills/review-board`，并将可执行入口链接至 `~/.local/bin/review-board`。
+
+### 住宅出口前置校验配置（`egress`）
+
+默认席位（`assets/reviewers.default.json`）均启用 `egress: "run_with_proxy"`，通过 `/bin/bash --noprofile --norc` + `TRANSPARENT_SHELL_BODIES` 透传启动评审器并校验出口环境。脚本按以下顺序查找 `run-with-proxy.sh`：
+
+1. 环境变量 `REVIEW_BOARD_RWP_SCRIPT`
+2. `~/.review-board/reviewers.json` 中的席位级或顶层 `"rwp_script"` 字段
+3. 默认安装路径 `~/.local/share/run-with-proxy/run-with-proxy.sh`
+
+若你的本机环境未安装住宅出口校验器，可在 `~/.review-board/reviewers.json` 中显式覆盖席位配置（仅限本地/无需出口校验的场景设为 `"egress": "none"`）：
+
+```json
+{
+  "rwp_script": "/path/to/run-with-proxy.sh"
+}
+```
 
 ## 快速使用
 

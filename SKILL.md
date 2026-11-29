@@ -17,6 +17,8 @@ description: "跨 CLI 多厂商方案（plan）与代码（code）协作评审�
 RB_BIN="$(command -v review-board 2>/dev/null || echo "python3 $HOME/.agents/skills/review-board/scripts/board.py")"
 ```
 
+> **出口校验前置说明**：默认席位要求存在住宅出口校验脚本（按 `REVIEW_BOARD_RWP_SCRIPT` → `~/.review-board/reviewers.json` 的 `rwp_script` → `~/.local/share/run-with-proxy/run-with-proxy.sh` 查找）；未配置时席位会安全阻断为 `blocked:egress`。
+
 ---
 
 ## 一、作者侧工作流（Agent A：手里有方案或代码）

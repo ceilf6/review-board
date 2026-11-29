@@ -31,13 +31,29 @@ from .parser import (
 )
 from .privacy import scan_repository_files
 from .runners import is_terminal_seat_status
-from .snapshots import SnapshotError, cleanup_snapshot_worktree, find_repo_roots, get_current_head_sha
+from .snapshots import (
+    SnapshotError,
+    canonical_snapshot_worktree,
+    cleanup_snapshot_worktree,
+    find_repo_roots,
+    get_current_head_sha,
+)
 from .templates import (
     append_ledgers_idempotent,
     render_cr_summary_markdown,
     render_inbox_markdown,
     render_verdict_markdown,
 )
+
+
+def _resolve_head_check_worktree(board_meta: dict[str, Any], round_meta: dict[str, Any]) -> Path:
+    """Resolve the active worktree for HEAD comparison (linked source_worktree first, else main repo_root; R5)."""
+    for candidate_raw in (round_meta.get("source_worktree"), board_meta.get("source_worktree"), board_meta.get("repo_root")):
+        if candidate_raw:
+            cand = Path(str(candidate_raw))
+            if cand.is_dir():
+                return cand
+    return Path(board_meta["repo_root"])
 
 
 def build_or_refresh_inbox(
@@ -59,7 +75,7 @@ def build_or_refresh_inbox(
     for s in round_meta.get("seats", []):
         sid = s["seat_id"]
         rfile = round_dir / "reviews" / f"{sid}.md"
-        if not rfile.is_file() or s.get("status") in ("blocked:egress", "timeout", "failed", "pending", "joined"):
+        if not rfile.is_file() or s.get("status") in ("blocked:egress", "timeout", "failed", "pending", "running", "joined"):
             if s.get("parse_state") is None and is_terminal_seat_status(str(s.get("status", ""))):
                 s["parse_state"] = "incomplete"
             continue
@@ -211,29 +227,27 @@ def cmd_check(args: argparse.Namespace) -> int:
         print(f"错误: {exc}", file=sys.stderr)
         return 2
 
-    board_meta = read_json(board_dir / "board.json")
-    round_num = int(args.round or board_meta["current_round"])
-    round_dir = board_dir / f"round-{round_num:02d}"
-    round_meta = read_json(round_dir / "round.json")
+    with board_lock(board_dir):
+        board_meta = read_json(board_dir / "board.json")
+        round_num = int(args.round or board_meta["current_round"])
+        round_dir = board_dir / f"round-{round_num:02d}"
+        round_meta = read_json(round_dir / "round.json")
 
-    inbox_json_path = round_dir / "inbox.json"
-    if inbox_json_path.is_file():
-        inbox_data = read_json(inbox_json_path)
-    else:
+        # R4: Always refresh from live reviews/ rather than trusting stale inbox.json!
         inbox_data, _ = build_or_refresh_inbox(board_dir, board_meta, round_dir, round_meta)
+        verdict_path = round_dir / "verdict.md"
+        verdicts = parse_verdict_markdown(verdict_path.read_text(encoding="utf-8")) if verdict_path.is_file() else {}
+        deferred_md = (board_dir / "deferred.md").read_text(encoding="utf-8") if (board_dir / "deferred.md").is_file() else ""
+        deferred_ids = {d["id"] for d in parse_deferred_entries(deferred_md)}
 
-    verdict_path = round_dir / "verdict.md"
-    verdicts = parse_verdict_markdown(verdict_path.read_text(encoding="utf-8")) if verdict_path.is_file() else {}
-    deferred_md = (board_dir / "deferred.md").read_text(encoding="utf-8") if (board_dir / "deferred.md").is_file() else ""
-    deferred_ids = {d["id"] for d in parse_deferred_entries(deferred_md)}
+        res = validate_verdicts_and_convergence(
+            board_meta=board_meta,
+            round_meta=round_meta,
+            inbox_data=inbox_data,
+            verdicts=verdicts,
+            deferred_ids=deferred_ids,
+        )
 
-    res = validate_verdicts_and_convergence(
-        board_meta=board_meta,
-        round_meta=round_meta,
-        inbox_data=inbox_data,
-        verdicts=verdicts,
-        deferred_ids=deferred_ids,
-    )
     print(json.dumps(res, ensure_ascii=False, indent=2))
 
     if res["status"] == "incomplete":
@@ -245,6 +259,7 @@ def cmd_check(args: argparse.Namespace) -> int:
 
 def cmd_close(args: argparse.Namespace) -> int:
     state_root = get_state_root()
+    wt_base = state_root.resolve() / "worktrees"
     repo_hint: Path | None = None
     try:
         _, repo_hint = find_repo_roots(Path.cwd())
@@ -265,25 +280,33 @@ def cmd_close(args: argparse.Namespace) -> int:
         round_meta = read_json(round_file)
         closed_marker = round_dir / ".closed"
         repo_root = Path(board_meta["repo_root"])
+        head_check_wt = _resolve_head_check_worktree(board_meta, round_meta)
+        canonical_wt = canonical_snapshot_worktree(state_root, board_id, round_num)
 
-        if not (round_dir / "inbox.json").is_file():
-            inbox_data, existing_verdicts = build_or_refresh_inbox(board_dir, board_meta, round_dir, round_meta)
-            atomic_write_json(round_dir / "inbox.json", inbox_data)
-            if not (round_dir / "verdict.md").is_file():
-                atomic_write_text(
-                    round_dir / "verdict.md",
-                    render_verdict_markdown(
-                        board_meta=board_meta,
-                        round_num=round_num,
-                        blocking_entries=inbox_data["blocking_entries"],
-                        existing_verdicts=existing_verdicts,
-                    ),
-                )
-        else:
-            inbox_data = read_json(round_dir / "inbox.json")
+        # R4: Always rebuild inbox from live reviews/ and sync missing items into verdict.md under lock!
+        inbox_data, existing_verdicts = build_or_refresh_inbox(board_dir, board_meta, round_dir, round_meta)
+        atomic_write_json(round_dir / "inbox.json", inbox_data)
+        atomic_write_text(
+            round_dir / "inbox.md",
+            render_inbox_markdown(
+                board_meta=board_meta,
+                round_meta=round_meta,
+                blocking_entries=inbox_data["blocking_entries"],
+                non_blocking_items=inbox_data["non_blocking_items"],
+                overflow_items=inbox_data["overflow_items"],
+            ),
+        )
+        atomic_write_text(
+            round_dir / "verdict.md",
+            render_verdict_markdown(
+                board_meta=board_meta,
+                round_num=round_num,
+                blocking_entries=inbox_data["blocking_entries"],
+                existing_verdicts=existing_verdicts,
+            ),
+        )
 
-        verdict_path = round_dir / "verdict.md"
-        verdicts = parse_verdict_markdown(verdict_path.read_text(encoding="utf-8")) if verdict_path.is_file() else {}
+        verdicts = parse_verdict_markdown((round_dir / "verdict.md").read_text(encoding="utf-8"))
         deferred_md_before = (board_dir / "deferred.md").read_text(encoding="utf-8") if (board_dir / "deferred.md").is_file() else ""
         deferred_ids = {d["id"] for d in parse_deferred_entries(deferred_md_before)}
 
@@ -298,27 +321,35 @@ def cmd_close(args: argparse.Namespace) -> int:
         if closed_marker.is_file():
             wt_str = round_meta.get("snapshot_worktree")
             cleanup_info = (
-                cleanup_snapshot_worktree(repo_root, Path(wt_str), wt_str)
+                cleanup_snapshot_worktree(repo_root, Path(wt_str), canonical_wt, trusted_worktrees_root=wt_base)
                 if wt_str
                 else {"cleaned": True, "status": "none"}
             )
+            settled = round_meta.get("settled_result") or {
+                "status": check_res["status"],
+                "clean": check_res["clean"],
+                "converged": check_res["converged"],
+                "effective_clean_streak": check_res["effective_clean_streak"],
+                "message": check_res["message"],
+            }
             out_already: dict[str, Any] = {
                 "board_id": board_id,
                 "round": round_num,
                 "already_closed": True,
-                "check_status": check_res["status"],
-                "converged": check_res["converged"],
+                "check_status": settled["status"],
+                "clean": settled["clean"],
+                "converged": settled["converged"],
                 "worktree_cleanup": cleanup_info,
             }
             if board_meta["kind"] == "code":
                 deferred_now = (board_dir / "deferred.md").read_text(encoding="utf-8") if (board_dir / "deferred.md").is_file() else ""
-                cur_head = get_current_head_sha(repo_root)
+                cur_head = get_current_head_sha(head_check_wt)
                 cr_md = render_cr_summary_markdown(
                     board_meta=board_meta,
                     round_meta=round_meta,
                     inbox_data=inbox_data,
                     verdicts=verdicts,
-                    check_result=check_res,
+                    check_result=settled,
                     deferred_md=deferred_now,
                     current_head_sha=cur_head,
                 )
@@ -348,6 +379,13 @@ def cmd_close(args: argparse.Namespace) -> int:
             crash_after_first_ledger=crash_hook,
         )
 
+        settled_snapshot = {
+            "status": check_res["status"],
+            "clean": check_res["clean"],
+            "converged": check_res["converged"],
+            "effective_clean_streak": check_res["effective_clean_streak"],
+            "message": check_res["message"],
+        }
         board_meta["clean_streak"] = check_res["effective_clean_streak"]
         board_meta["converged"] = check_res["converged"]
         board_meta["updated_at"] = utc_now_iso()
@@ -356,13 +394,13 @@ def cmd_close(args: argparse.Namespace) -> int:
         cr_summary_path: Path | None = None
         if board_meta["kind"] == "code":
             deferred_after = (board_dir / "deferred.md").read_text(encoding="utf-8") if (board_dir / "deferred.md").is_file() else ""
-            cur_head = get_current_head_sha(repo_root)
+            cur_head = get_current_head_sha(head_check_wt)
             cr_md = render_cr_summary_markdown(
                 board_meta=board_meta,
                 round_meta=round_meta,
                 inbox_data=inbox_data,
                 verdicts=verdicts,
-                check_result=check_res,
+                check_result=settled_snapshot,
                 deferred_md=deferred_after,
                 current_head_sha=cur_head,
             )
@@ -372,11 +410,12 @@ def cmd_close(args: argparse.Namespace) -> int:
 
         round_meta["sealed"] = True
         round_meta["closed_at"] = utc_now_iso()
+        round_meta["settled_result"] = settled_snapshot
         atomic_write_text(closed_marker, f"closed_at={round_meta['closed_at']}\n")
 
         wt_str = round_meta.get("snapshot_worktree")
         cleanup_info = (
-            cleanup_snapshot_worktree(repo_root, Path(wt_str), wt_str)
+            cleanup_snapshot_worktree(repo_root, Path(wt_str), canonical_wt, trusted_worktrees_root=wt_base)
             if wt_str
             else {"cleaned": True, "status": "none"}
         )

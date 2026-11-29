@@ -387,6 +387,22 @@ def validate_verdicts_and_convergence(
     """Evaluate blocking item verdicts, valid-judgment settlement, quorum, and convergence (§5, §6)."""
     kind = board_meta["kind"]
     seats: list[dict[str, Any]] = round_meta.get("seats", [])
+
+    # R4: Unsealed rounds or rounds with non-terminal seats must NEVER report clean or settle!
+    terminal_statuses = {"done", "failed", "timeout", "blocked:egress", "invalid_contract", "skipped"}
+    non_terminal = [s["seat_id"] for s in seats if str(s.get("status", "")) not in terminal_statuses]
+    if not round_meta.get("sealed") or non_terminal:
+        return {
+            "status": "incomplete",
+            "message": f"评审尚未封轮：仍有运行中或未交稿席位 ({', '.join(non_terminal) or 'unsealed'})",
+            "quorum_met": False,
+            "all_resolved": False,
+            "clean": False,
+            "converged": False,
+            "unresolved_ids": [],
+            "errors": ["轮次未封轮，禁止提前判定 clean 或结算"],
+        }
+
     valid_seats = [
         s for s in seats
         if s.get("parse_state") in ("valid-pass", "valid-issues", "valid-judgment")
@@ -484,7 +500,8 @@ def validate_verdicts_and_convergence(
     )
     clean = all_resolved and new_blocking_count == 0 and quorum_met and (not has_unsettled_judgment)
 
-    prior_clean_streak = int(board_meta.get("clean_streak", 0))
+    # R7: Read round-pinned prior_clean_streak so repeated check/close on the same round never double-increments!
+    prior_clean_streak = int(round_meta.get("prior_clean_streak", board_meta.get("clean_streak", 0)))
     effective_streak = (prior_clean_streak + 1) if clean else 0
     require_clean = int(board_meta.get("require_clean", 1))
     max_rounds = int(board_meta.get("max_rounds", 4))

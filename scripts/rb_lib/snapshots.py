@@ -74,6 +74,13 @@ def compute_board_base_dir(
     return (main_root / "sessions" / "reviews").resolve()
 
 
+def canonical_snapshot_worktree(state_root: Path, board_id: str, round_num: int) -> Path:
+    """Independently derive the canonical snapshot worktree path from trusted state_root + board_id + round."""
+    if not board_id or "/" in board_id or "\\" in board_id or ".." in board_id:
+        raise ValueError(f"非法 board_id: {board_id!r}")
+    return (state_root.resolve() / "worktrees" / board_id / f"round-{int(round_num):02d}").resolve()
+
+
 def chmod_readonly_recursive(root: Path) -> None:
     """Strip write permissions bottom-up (`chmod -R a-w`) so reviewers cannot mutate snapshot worktrees."""
     if not root.exists():
@@ -121,11 +128,11 @@ def chmod_owner_writable_recursive(root: Path) -> None:
             os.chmod(fp, mode | stat.S_IWUSR)
 
 
-def list_git_worktrees(repo_root: Path) -> dict[Path, dict[str, Any]]:
-    """Parse `git worktree list --porcelain` keyed by resolved worktree path."""
+def list_git_worktrees(repo_root: Path) -> dict[Path, dict[str, Any]] | None:
+    """Parse `git worktree list --porcelain` keyed by resolved path; return None on git query error."""
     res = _run_git(repo_root, ["worktree", "list", "--porcelain"])
     if res.returncode != 0:
-        return {}
+        return None
     entries: dict[Path, dict[str, Any]] = {}
     current_path: Path | None = None
     current_info: dict[str, Any] = {}
@@ -153,18 +160,54 @@ def list_git_worktrees(repo_root: Path) -> dict[Path, dict[str, Any]]:
 def cleanup_snapshot_worktree(
     repo_root: Path,
     wt_path: Path,
-    recorded_snapshot_wt: str | Path | None,
+    expected_canonical_wt: str | Path,
+    *,
+    trusted_worktrees_root: Path | None = None,
     skip_chmod_for_test: bool = False,
 ) -> dict[str, Any]:
-    """Safely remove snapshot worktree obeying §2.1 table (rc=255 vs locked rc=128)."""
+    """Safely remove snapshot worktree obeying §2.1 table and independent ownership verification."""
+    wt_resolved = wt_path.resolve() if wt_path.exists() else Path(os.path.abspath(str(wt_path)))
+    expected_resolved = (
+        Path(expected_canonical_wt).resolve()
+        if Path(expected_canonical_wt).exists()
+        else Path(os.path.abspath(str(expected_canonical_wt)))
+    )
+
+    # Strict ownership check BEFORE touching permissions or deleting anything (R1)
+    if wt_resolved != expected_resolved:
+        return {
+            "cleaned": False,
+            "rc": -1,
+            "status": "refused_unowned_path",
+            "stderr": f"target {wt_resolved} != canonical {expected_resolved}",
+        }
+    if trusted_worktrees_root is not None:
+        wt_base = trusted_worktrees_root.resolve()
+        try:
+            wt_resolved.relative_to(wt_base)
+        except ValueError:
+            return {
+                "cleaned": False,
+                "rc": -1,
+                "status": "refused_outside_state_root",
+                "stderr": f"target {wt_resolved} outside {wt_base}",
+            }
+
     if not wt_path.exists():
         _run_git(repo_root, ["worktree", "prune"])
         return {"cleaned": True, "rc": 0, "status": "already_absent"}
 
-    wt_resolved = wt_path.resolve()
     before_map = list_git_worktrees(repo_root)
-    is_locked = bool(before_map.get(wt_resolved, {}).get("locked"))
+    if before_map is None:
+        # Git query failed -> fail closed and preserve directory untouched!
+        return {
+            "cleaned": False,
+            "rc": -1,
+            "status": "preserved_git_query_failed",
+            "stderr": "git worktree list failed",
+        }
 
+    is_locked = bool(before_map.get(wt_resolved, {}).get("locked"))
     if not is_locked and not skip_chmod_for_test:
         chmod_owner_writable_recursive(wt_resolved)
 
@@ -174,13 +217,17 @@ def cleanup_snapshot_worktree(
         _run_git(repo_root, ["worktree", "prune"])
         return {"cleaned": True, "rc": 0, "status": "removed", "stderr": stderr_txt}
 
-    # Re-query registration to distinguish unregistered leftover (rc=255) vs locked/protected (rc=128)
     after_map = list_git_worktrees(repo_root)
-    still_registered = wt_resolved in after_map
-    expected_resolved = Path(recorded_snapshot_wt).resolve() if recorded_snapshot_wt else None
-    matches_recorded = expected_resolved is not None and wt_resolved == expected_resolved
+    if after_map is None:
+        return {
+            "cleaned": False,
+            "rc": rem.returncode,
+            "status": "preserved_git_query_failed",
+            "stderr": stderr_txt,
+        }
 
-    if (not still_registered) and matches_recorded:
+    still_registered = wt_resolved in after_map
+    if not still_registered:
         chmod_owner_writable_recursive(wt_resolved)
         shutil.rmtree(wt_resolved)
         _run_git(repo_root, ["worktree", "prune"])
@@ -195,13 +242,13 @@ def cleanup_snapshot_worktree(
         "cleaned": False,
         "rc": rem.returncode,
         "status": "preserved_locked_or_registered",
-        "still_registered": still_registered,
+        "still_registered": True,
         "stderr": stderr_txt,
     }
 
 
-def _populate_worktree_uncommitted(live_top: Path, wt_dir: Path) -> tuple[bytes, list[str]]:
-    """Apply `git diff --binary HEAD` and copy `git ls-files --others --exclude-standard` into wt_dir."""
+def _populate_worktree_uncommitted(live_top: Path, wt_dir: Path) -> tuple[bytes, list[str], list[str]]:
+    """Apply `git diff --binary HEAD` and copy regular untracked files; never dereference symlinks (R2)."""
     diff_res = _run_git(live_top, ["diff", "--binary", "HEAD"])
     if diff_res.returncode != 0:
         raise SnapshotError(f"生成二进制补丁失败: {diff_res.stderr.decode('utf-8', 'replace').strip()}")
@@ -216,10 +263,16 @@ def _populate_worktree_uncommitted(live_top: Path, wt_dir: Path) -> tuple[bytes,
     if ls_res.returncode != 0:
         raise SnapshotError(f"读取未跟踪文件列表失败: {ls_res.stderr.decode('utf-8', 'replace').strip()}")
 
-    untracked_rels = [item.decode("utf-8") for item in ls_res.stdout.split(b"\x00") if item]
-    for rel in untracked_rels:
+    raw_rels = [item.decode("utf-8") for item in ls_res.stdout.split(b"\x00") if item]
+    copied_rels: list[str] = []
+    skipped_symlinks: list[str] = []
+
+    for rel in raw_rels:
         src = live_top / rel
-        if src.is_symlink() or not src.is_file():
+        if src.is_symlink():
+            skipped_symlinks.append(rel)
+            continue
+        if not src.is_file():
             continue
         dst = (wt_dir / rel).resolve()
         try:
@@ -228,8 +281,9 @@ def _populate_worktree_uncommitted(live_top: Path, wt_dir: Path) -> tuple[bytes,
             raise SnapshotError(f"拒绝越界未跟踪路径: {rel}") from exc
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
+        copied_rels.append(rel)
 
-    return patch_bytes, untracked_rels
+    return patch_bytes, copied_rels, skipped_symlinks
 
 
 def get_current_head_sha(repo_dir: Path) -> str:
@@ -258,12 +312,13 @@ def create_round_snapshot(
     base_ref: str = "origin/main",
     head_ref: str = "HEAD",
     allow_dirty: bool = False,
-    max_inline_bytes: int = 120_000,
+    max_inline_bytes: int = 250_000,
 ) -> dict[str, Any]:
     """Create immutable snapshot + detached read-only worktree for round-NN (§2.1, §2.2, §8.1)."""
-    wt_dir = (state_root / "worktrees" / board_id / f"round-{round_num:02d}").resolve()
+    wt_dir = canonical_snapshot_worktree(state_root, board_id, round_num)
+    wt_base = state_root.resolve() / "worktrees"
     if wt_dir.exists():
-        cleanup_snapshot_worktree(main_root, wt_dir, wt_dir)
+        cleanup_snapshot_worktree(main_root, wt_dir, wt_dir, trusted_worktrees_root=wt_base)
     wt_dir.parent.mkdir(parents=True, exist_ok=True)
     round_input_dir.mkdir(parents=True, exist_ok=True)
 
@@ -273,6 +328,7 @@ def create_round_snapshot(
         hasher = hashlib.sha256()
         docs_info: list[dict[str, str]] = []
         inline_parts: list[str] = []
+        full_scan_sources: list[tuple[str, str]] = []
         docs_snap_dir = round_input_dir / "docs"
         docs_snap_dir.mkdir(parents=True, exist_ok=True)
 
@@ -290,6 +346,7 @@ def create_round_snapshot(
             snap_copy = docs_snap_dir / f"{idx:02d}-{resolved.name}"
             snap_copy.write_bytes(raw)
             text = raw.decode("utf-8", "replace")
+            full_scan_sources.append((f"input/docs/{snap_copy.name}", text))
             docs_info.append({"path": label, "sha256": doc_sha, "snapshot_copy": str(snap_copy)})
             inline_parts.append(f"### 文档 `{label}` (sha256: `{doc_sha}`)\n\n{text}")
 
@@ -304,7 +361,7 @@ def create_round_snapshot(
                 _populate_worktree_uncommitted(live_top, wt_dir)
             chmod_readonly_recursive(wt_dir)
         except Exception:
-            cleanup_snapshot_worktree(main_root, wt_dir, wt_dir)
+            cleanup_snapshot_worktree(main_root, wt_dir, wt_dir, trusted_worktrees_root=wt_base)
             raise
 
         wt_resolved = wt_dir.resolve()
@@ -333,6 +390,7 @@ def create_round_snapshot(
             "inline_body": inline_body,
             "changed_files": [d["path"] for d in docs_info],
             "delivered_default": delivered,
+            "full_scan_sources": full_scan_sources,
         }
 
     # code mode
@@ -351,10 +409,20 @@ def create_round_snapshot(
         base_sha = p_base.stdout.decode("utf-8").strip()
         head_sha = p_head.stdout.decode("utf-8").strip()
 
-        diff_bin = _run_git(live_top, ["diff", "--binary", f"{base_sha}...{head_sha}"]).stdout
-        diff_txt = _run_git(live_top, ["diff", f"{base_sha}...{head_sha}"]).stdout.decode("utf-8", "replace")
-        names_txt = _run_git(live_top, ["diff", "--name-status", f"{base_sha}...{head_sha}"]).stdout.decode("utf-8", "replace")
-        changed_files = [ln.strip() for ln in names_txt.splitlines() if ln.strip()]
+        # Validate all three git diff exit codes (R8: reject unrelated histories / missing merge-base)
+        r_diff_bin = _run_git(live_top, ["diff", "--binary", f"{base_sha}...{head_sha}"])
+        if r_diff_bin.returncode != 0:
+            raise SnapshotError(f"无法计算 {base_sha[:8]}...{head_sha[:8]} 提交差异: {r_diff_bin.stderr.decode('utf-8', 'replace').strip()}")
+        r_diff_txt = _run_git(live_top, ["diff", f"{base_sha}...{head_sha}"])
+        if r_diff_txt.returncode != 0:
+            raise SnapshotError(f"无法生成文本提交差异: {r_diff_txt.stderr.decode('utf-8', 'replace').strip()}")
+        r_names = _run_git(live_top, ["diff", "--name-status", f"{base_sha}...{head_sha}"])
+        if r_names.returncode != 0:
+            raise SnapshotError(f"无法读取变更文件清单: {r_names.stderr.decode('utf-8', 'replace').strip()}")
+
+        diff_bin = r_diff_bin.stdout
+        diff_txt = r_diff_txt.stdout.decode("utf-8", "replace")
+        changed_files = [ln.strip() for ln in r_names.stdout.decode("utf-8", "replace").splitlines() if ln.strip()]
 
         add_res = _run_git(live_top, ["worktree", "add", "--detach", str(wt_dir), head_sha])
         if add_res.returncode != 0:
@@ -373,33 +441,46 @@ def create_round_snapshot(
         base_sha = p_base.stdout.decode("utf-8").strip()
         head_sha = get_current_head_sha(live_top)
 
+        r_wt_diff = _run_git(live_top, ["diff", base_sha])
+        if r_wt_diff.returncode != 0:
+            raise SnapshotError(f"无法生成相对 {base_sha[:8]} 的工作区差异: {r_wt_diff.stderr.decode('utf-8', 'replace').strip()}")
+        r_wt_names = _run_git(live_top, ["diff", "--name-status", base_sha])
+        if r_wt_names.returncode != 0:
+            raise SnapshotError(f"无法读取工作区变更文件清单: {r_wt_names.stderr.decode('utf-8', 'replace').strip()}")
+
         add_res = _run_git(live_top, ["worktree", "add", "--detach", str(wt_dir), head_sha])
         if add_res.returncode != 0:
             raise SnapshotError(f"创建只读源码 worktree 失败: {add_res.stderr.decode('utf-8', 'replace').strip()}")
 
         try:
-            patch_bytes, untracked_rels = _populate_worktree_uncommitted(live_top, wt_dir)
+            patch_bytes, copied_rels, skipped_symlinks = _populate_worktree_uncommitted(live_top, wt_dir)
+            diff_txt = r_wt_diff.stdout.decode("utf-8", "replace")
+            changed_files = [ln.strip() for ln in r_wt_names.stdout.decode("utf-8", "replace").splitlines() if ln.strip()]
+            hasher = hashlib.sha256(patch_bytes)
+            untracked_sections: list[str] = []
+
+            # Read ONLY from already-copied regular files inside wt_dir (never dereferencing symlinks! R2)
+            for rel in copied_rels:
+                changed_files.append(f"A?\t{rel}")
+                raw_u = (wt_dir / rel).read_bytes()
+                hasher.update(rel.encode("utf-8") + b"\x00" + raw_u)
+                if b"\x00" in raw_u:
+                    untracked_sections.append(f"diff --untracked a/{rel} b/{rel}\nBinary untracked file ({len(raw_u)} bytes)")
+                else:
+                    untracked_sections.append(
+                        f"diff --untracked /dev/null b/{rel}\n--- /dev/null\n+++ b/{rel}\n"
+                        + "\n".join(f"+{ln}" for ln in raw_u.decode("utf-8", "replace").splitlines())
+                    )
+            for srel in skipped_symlinks:
+                changed_files.append(f"S~\t{srel} (untracked symlink skipped)")
+                hasher.update(b"SYMLINK_SKIP:" + srel.encode("utf-8") + b"\x00")
+                untracked_sections.append(f"diff --untracked a/{srel} b/{srel}\n[untracked symlink skipped without dereferencing target]")
+
             chmod_readonly_recursive(wt_dir)
         except Exception:
-            cleanup_snapshot_worktree(main_root, wt_dir, wt_dir)
+            cleanup_snapshot_worktree(main_root, wt_dir, wt_dir, trusted_worktrees_root=wt_base)
             raise
 
-        diff_txt = _run_git(live_top, ["diff", base_sha]).stdout.decode("utf-8", "replace")
-        names_txt = _run_git(live_top, ["diff", "--name-status", base_sha]).stdout.decode("utf-8", "replace")
-        changed_files = [ln.strip() for ln in names_txt.splitlines() if ln.strip()]
-        hasher = hashlib.sha256(patch_bytes)
-        untracked_sections: list[str] = []
-        for rel in untracked_rels:
-            changed_files.append(f"A?\t{rel}")
-            raw_u = (live_top / rel).read_bytes()
-            hasher.update(rel.encode("utf-8") + b"\x00" + raw_u)
-            if b"\x00" in raw_u:
-                untracked_sections.append(f"diff --untracked a/{rel} b/{rel}\nBinary untracked file ({len(raw_u)} bytes)")
-            else:
-                untracked_sections.append(
-                    f"diff --untracked /dev/null b/{rel}\n--- /dev/null\n+++ b/{rel}\n"
-                    + "\n".join(f"+{ln}" for ln in raw_u.decode("utf-8", "replace").splitlines())
-                )
         if untracked_sections:
             diff_txt = (diff_txt + "\n\n" + "\n\n".join(untracked_sections)).strip()
         diff_sha = hasher.hexdigest()
@@ -446,4 +527,5 @@ def create_round_snapshot(
         "inline_body": inline_body,
         "changed_files": changed_files,
         "delivered_default": delivered,
+        "full_scan_sources": [("input/target.diff", diff_txt)],
     }
