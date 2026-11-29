@@ -98,7 +98,7 @@ class Round2RegressionTests(unittest.TestCase):
         """R3 + Repo Guard #1 & #2: 超出 max-inline-bytes 尾部的敏感串仍被拦截，且修复后同一讨论区可原地重开无死锁、无残留 worktree。"""
         big_plan = self.repo / "site/sessions/plans/big-plan.md"
         padding = "Safe architectural paragraph line.\n" * 120  # > 3000 bytes
-        leaky_tail = "DEPLOY_HOST=" + "198.18" + ".0.77\n"
+        leaky_tail = "DEPLOY_" + "HOST=" + "198.18" + ".0.77\n"
         big_plan.write_text("# Big Plan\n\n" + padding + leaky_tail, encoding="utf-8")
 
         r_blocked = run_board(

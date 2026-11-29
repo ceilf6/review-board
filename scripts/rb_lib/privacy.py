@@ -178,8 +178,5 @@ def scan_repository_files(repo_dir: Path) -> list[dict[str, Any]]:
             continue
         rel = str(path.relative_to(repo_dir))
         for hit in scan_text(content, source_label=rel):
-            # Allow test files constructing deliberate syntheticDEPLOY_HOST=<exempt_ip> only when using RFC 5737 test IP
-            if rel.startswith("tests/") and hit["rule"] == "deploy_host":
-                continue
             hits.append(hit)
     return hits

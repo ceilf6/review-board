@@ -394,7 +394,7 @@ print(f"## 结论: 请求修改\\n## 快照: {snap}\\n\\n### [R1] 极端旧浏�
 
         leaky_plan = self.repo / "site/sessions/plans/leaky-plan.md"
         # Construct non-exempt benchmarking IP literal dynamically for scanner test
-        leaky_plan.write_text("# Leaky\nDEPLOY_HOST=" + "198.18" + ".0.42\n", encoding="utf-8")
+        leaky_plan.write_text("# Leaky\nDEPLOY_" + "HOST=" + "198.18" + ".0.42\n", encoding="utf-8")
         bad_open = run_board(["open", str(leaky_plan), "--id", "leaky-board", "--author-model", "claude-opus-4-6"], state_home=self.state_home, cwd=self.repo)
         self.assertEqual(bad_open.returncode, 2)
         self.assertIn("deploy_host", bad_open.stderr)

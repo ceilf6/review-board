@@ -151,7 +151,7 @@ class Round3RegressionTests(unittest.TestCase):
         self.assertTrue((preexisting / "user_notes.txt").is_file())
 
         # R6: Full redaction of DEPLOY_HOST RHS value
-        hits = scan_text("DEPLOY_HOST=prod-box.internal\n", "test")
+        hits = scan_text("DEPLOY_" + "HOST=prod-box.internal\n", "test")
         self.assertEqual(len(hits), 1)
         self.assertNotIn("prod-box", hits[0]["excerpt"])
         self.assertNotIn("internal", hits[0]["excerpt"])
