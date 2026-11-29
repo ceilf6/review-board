@@ -1,6 +1,6 @@
-# review-board 方案（v3.1 草案）
+# review-board 方案（v3.2 定稿实现版）
 
-> 状态：**待站主确认，未开始实现**。确认后再写 `SKILL.md` 与 `scripts/board.py`。
+> 状态：**已定稿并实现**（`SKILL.md`、`scripts/board.py`、`scripts/rb_lib/`、`tests/`）。
 > v2 → v3：吸收第二轮三份外部评审（14 项）。本轮最大变化是 **§9 启动方式整体重做**——原来的「两阶段取环境再自己起进程」被代理仓库里有回归测试覆盖的透传方式取代。
 > v3 → v3.1：吸收第三轮两份评审（6 项，全部采纳）+ 一处自查发现（评审器视野隔离）。架构未变，补的都是实现级缺口。
 > v3.1 → v3.2：吸收第四轮两份评审（2 项，全部采纳）。把 v3.1 自查提出的隔离规则真正落到启动命令上（plan 模式也走只读 worktree），并给 worktree 清理的兜底加上条件。
@@ -110,7 +110,7 @@ A 建讨论区 → 拍快照 → 后台派发 codex（GPT）、agy（Gemini）�
 
 **评审器只能看见 `input/`。** v3 之前把 `--add-dir <round_dir>` 整个给 agy，于是两个问题：一是校验横幅里的真实出口 IP 落在 `logs/` 里被评审器读到（它还在 `open` 的隐私扫描之后才生成，扫不到）；二是**先完成的席位的评审正文躺在 `reviews/` 里，后完成的席位能读到，独立评审就不独立了**。所以 `request.md` 连同快照引用单独放 `input/`，评审器拿到的 `--add-dir` 只有这一个目录（code 模式再加只读 worktree）；`reviews/`、`logs/`、`verdict.md` 全在它视野之外。完整出口日志更进一步，放到**仓库之外**的 `~/.review-board/egress/<board_id>/round-NN/seat-NN.log`，讨论区只记校验结果与失败阶段。
 
-**这是「不递给它」，不是安全边界。** 实测 `codex exec` 的 `-s read-only` 只约束「执行模型生成的 shell 命令」时的写入与网络，它的 `--add-dir` 帮助原文是 "Additional directories that should be **writable**"——管的是可写范围，不是可读范围；帮助里另有 `-c 'sandbox_permissions=["disk-full-read-access"]'` 这样的配置示例，说明读权限是独立的一档，而 `read-only` 档下的默认可读范围帮助没有写明。所以路径隔离能消掉「主动递给它」和「顺手撞见」这两条路，但对一个能全盘读的评审器不构成阻挡（`board_id` 随机只是把门槛抬高）。结论：**隔离按「默认不暴露」设计，验收按「逐席位实测」执行**，而不是声称它不可逾越。
+**这是「不递给它 + 封轮前暂存」，不是同 UID 内核沙箱边界。** 实测：① 在途的无头与交互式评审产物在封轮前均暂存于 `~/.review-board/inflight/<board_id>/round-NN/<seat>-<nonce>/`，封轮瞬间才发布进 `<board>/round-NN/reviews/` 与 `logs/`，因此后完成席位即使按已知绝对路径直读 `<board>/round-NN/reviews/seat-01.md` 也读不到；② 但所有席位与调度器以同一操作系统 UID 运行，`codex exec` 的 `-s read-only` 仅限制写入与网络而不限制同 UID 全盘读取，无 OS 读沙箱约束的子进程若主动枚举或直读同 UID 已知路径（如 `<主工作树>/.env`、`~/.review-board/egress/<board_id>/round-NN/seat-01.log`、`~/.review-board/inflight/` 父目录），在操作系统权限层面仍可读。结论：**隔离按「默认不递交工作树根 + 封轮前不落讨论区」设计，同时据实记录同 UID 全盘读属于 CLI 自身沙箱能力边界而非文件布局可单独阻断的安全边界。**
 
 **位置：必须落在主工作树。** Harness Loop 在 `~/.config/superpowers/worktrees/<repo>/` 这类短分支 worktree 里开发，合并后销毁；讨论区落那里会跟着被删。解析办法实测可靠：`dirname(git rev-parse --git-common-dir)` —— 在 linked worktree 里它返回**主仓** `.git` 的绝对路径（临时仓库实测确认），而 `--show-toplevel` 返回的是 linked worktree 自己。
 
@@ -228,7 +228,7 @@ v2 的漏洞：收敛条件只看「无新增 blocker/major + 法定票数」，
 | 席位 | 命令（真实 CLI 部分，外层包装见 §9） | 实测依据 |
 | --- | --- | --- |
 | `codex` | `codex exec -s read-only -m <pinned> -C <snapshot_wt> --skip-git-repo-check - ` （prompt 走 stdin） | `--help` 确认 `[PROMPT]` 为 `-` 或缺省时读 stdin；`-C/--cd`；`--skip-git-repo-check`；`-s/--sandbox`；`-m/--model` |
-| `agy` | `agy --model <pinned> --effort high --mode plan --disable-slash-commands --output-format json --json-schema <schema> --add-dir <round_dir>/input --add-dir <snapshot_wt> -p=<短指令>` | `--help` 确认上述 flag 全部存在 |
+| `agy` | `agy --model <pinned> --effort high --mode plan --output-format json --json-schema <schema> --add-dir <round_dir>/input --add-dir <snapshot_wt> -p=<短指令>` | `--help` 与实测确认（注：不传 `--disable-slash-commands`，实测该 flag 会令 `--mode plan` 失效并告警） |
 | `dsh` | `DSH_PERMISSION_MODE=read-only dsh --profile headless --approval-policy never -` （prompt 走 stdin） | 见下 |
 
 **codex 必须显式 `-m`。** §8.3 要按生效模型判独立性，不钉模型就无法判定。原先用的 `-o/--output-last-message` 在 v3 不再需要——输出分流由 §9 的 fd 透传统一处理。
@@ -323,7 +323,7 @@ TRANSPARENT_SHELL_BODIES = frozenset({
 
 1. **删掉裸扫长十六进制。** 改为扫**带敏感键名的赋值**：`(key|secret|token|password|passwd|auth|credential)[_-]?\w*\s*[:=]\s*['"]?[0-9a-zA-Z/+=_-]{16,}`。
 2. **精确豁免脚本自己生成的字段**（`snapshot_sha256:`、`base_sha:`、`head_sha:`、diff 的 `index a..b` 行），正文照扫。
-3. **IPv4/邮箱豁免**回环与文档保留段：`127.0.0.0/8`、`0.0.0.0`、`::1`、`10/8`、`192.168/16`、`192.0.2.0/24`、`198.51.100.0/24`、`203.0.113.0/24`、`*.example.com`、`*.test`、`*.invalid`。
+3. **IPv4/邮箱豁免**回环、RFC1918 私网、链路本地与文档保留段：`127.0.0.0/8`、`0.0.0.0`、`::1`、`10/8`、`172.16/12`、`192.168/16`、`169.254/16`、`192.0.2.0/24`、`198.51.100.0/24`、`203.0.113.0/24`、`*.example.com`、`*.test`、`*.invalid`。
 4. **保留的强规则**：`-----BEGIN * KEY-----`、`AKIA[0-9A-Z]{16}`、`ghp_`/`gho_`/`ghs_`、`xox[baprs]-`、`sk-[A-Za-z0-9]{20,}`、`DEPLOY_HOST`、`.pem` 路径。
 5. **扫描时机在 `open`**（生成快照时），结果存 `round.json`，`dispatch` 与 `join` **复用同一份结果**——v1 把扫描挂在 `dispatch` 上，B 可以先 `join` 读到未扫描的内容。
 6. 脚本里不硬编码任何个人信息，规则全是通用正则。**本设计文档自身同样适用**：不写真实出口 IP、主机地址、密钥路径。

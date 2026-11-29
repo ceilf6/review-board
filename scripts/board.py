@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""review-board CLI entrypoint (v3.2 spec, Python 3.10+ stdlib only)."""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import sys
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from rb_lib.cmd_round import cmd_dispatch, cmd_join, cmd_open, cmd_submit  # noqa: E402
+from rb_lib.cmd_settle import cmd_check, cmd_close, cmd_collect, cmd_self_scan, cmd_status  # noqa: E402
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="review-board", description="Cross-CLI multi-agent plan & code review board")
+    sub = p.add_subparsers(dest="subcommand", required=True)
+
+    p_open = sub.add_parser("open", help="创建或开启新一轮讨论区与只读快照")
+    p_open.add_argument("targets", nargs="*", help="plan 模式的方案 md 文档路径")
+    p_open.add_argument("--code", action="store_true", help="开启 code (diff) 评审模式")
+    p_open.add_argument("--base", default="origin/main", help="code 模式的基准分支/提交 (默认 origin/main)")
+    p_open.add_argument("--head", default="HEAD", help="code 模式的目标提交 (默认 HEAD)")
+    p_open.add_argument("--snapshot", choices=["docs", "commits", "worktree"], help="显式指定快照类型")
+    p_open.add_argument("--allow-dirty", action="store_true", help="工作区 dirty 时仍确认使用 commits 快照")
+    p_open.add_argument("--id", help="显式指定人类可读讨论区别名")
+    p_open.add_argument("--out-of-scope", action="append", help="事前声明越界范围（分号分隔或多次传入）")
+    p_open.add_argument("--seats", help="逗号分隔的自动派发席位（默认 codex,agy）")
+    p_open.add_argument("--no-fallback", action="store_true", help="禁用限流/失败时的自动替补席位")
+    p_open.add_argument("--reviewers-config", help="自定义 reviewers.json 配置文件路径")
+    p_open.add_argument("--expect", type=int, default=0, help="预留外部交互式 join 席位数量")
+    p_open.add_argument("--join-grace", type=float, default=None, help="派发后至少等待秒数才允许封轮（默认 0）")
+    p_open.add_argument("--timeout", type=int, default=600, help="单轮等待超时秒数（默认 600）")
+    p_open.add_argument("--require-clean", type=int, default=None, help="收敛所需连续 clean 轮数（默认 1）")
+    p_open.add_argument("--max-rounds", type=int, default=None, help="最大自动轮次上限（默认 4）")
+    p_open.add_argument("--force-extra-round", action="store_true", help="达轮次上限后经人工确认继续开启新一轮")
+    p_open.add_argument("--author-cli", help="作者会话 CLI 标识 (claude|codex|agy)")
+    p_open.add_argument("--author-model", help="作者会话生效模型（用于推导厂商独立性）")
+    p_open.add_argument("--author-session", help="作者原生会话 ID（用于 codex queue 唤醒与消费回执）")
+    p_open.add_argument("--skip-scan", action="store_true", help="跳过隐私扫描拦截（记入 round.json）")
+    p_open.add_argument("--i-know", action="store_true", help="code 模式配合 --skip-scan 的二次确认")
+    p_open.add_argument("--max-inline-bytes", type=int, default=250_000, help="内联进 request.md 的最大字节数")
+    p_open.add_argument("--probe-instruction", help="附加到 request.md 末尾的验证指令")
+    p_open.add_argument("--cwd", help="指定仓库工作目录")
+    p_open.set_defaults(func=cmd_open)
+
+    p_disp = sub.add_parser("dispatch", help="并行启动无头评审席位并阻塞轮询至封轮或超时")
+    p_disp.add_argument("board", help="board_id 或别名")
+    p_disp.add_argument("--round", type=int, help="指定轮次（默认当前轮）")
+    p_disp.add_argument("--timeout", type=int, help="覆盖本轮等待超时秒数")
+    p_disp.add_argument("--poll-interval", type=float, default=1.0, help="名册轮询间隔秒数（默认 1.0）")
+    p_disp.add_argument("--retry-failed", action="store_true", help="重试之前失败或超时的无头席位")
+    p_disp.add_argument("--reviewers-config", help="覆盖 reviewers.json 路径")
+    p_disp.set_defaults(func=cmd_dispatch)
+
+    p_join = sub.add_parser("join", help="交互式评审 Agent 报名占席并获取提交凭据")
+    p_join.add_argument("board", nargs="?", default="", help="board_id 或别名（凭 --ticket 重入时可省略）")
+    p_join.add_argument("--as", dest="as_name", default="reviewer", help="席位显示名称（不作文件名）")
+    p_join.add_argument("--model", help="当前评审会话生效模型（用于跨厂商独立性判定）")
+    p_join.add_argument("--round", type=int, help="指定轮次")
+    p_join.add_argument("--repo", help="同名别名消歧时的目标仓库路径")
+    p_join.add_argument("--ticket", help="已有提交凭据重入查询")
+    p_join.set_defaults(func=cmd_join)
+
+    p_sub = sub.add_parser("submit", help="交互式评审 Agent 凭 ticket 校验契约并原子提交报告")
+    p_sub.add_argument("--ticket", required=True, help="join 返回的提交凭据")
+    p_sub.add_argument("--file", help="评审 Markdown 文件路径（省略则从 stdin 读取）")
+    p_sub.add_argument("--replace", action="store_true", help="显式覆盖该席位已提交的报告")
+    p_sub.set_defaults(func=cmd_submit)
+
+    p_col = sub.add_parser("collect", help="汇总解析本轮评审，生成稳定 ID 的 inbox.md 与幂等 verdict.md")
+    p_col.add_argument("board", help="board_id 或别名")
+    p_col.add_argument("--round", type=int, help="指定轮次")
+    p_col.add_argument("--author-cli", help="当前消费作者 CLI")
+    p_col.add_argument("--author-session", help="当前消费作者原生会话 ID")
+    p_col.set_defaults(func=cmd_collect)
+
+    p_chk = sub.add_parser("check", help="校验阻塞项裁决完整性、法定票数与收敛状态")
+    p_chk.add_argument("board", help="board_id 或别名")
+    p_chk.add_argument("--round", type=int, help="指定轮次")
+    p_chk.set_defaults(func=cmd_check)
+
+    p_cls = sub.add_parser("close", help="幂等结算本轮账本、清理快照 worktree 并产出 cr-summary.md")
+    p_cls.add_argument("board", help="board_id 或别名")
+    p_cls.add_argument("--round", type=int, help="指定轮次")
+    p_cls.set_defaults(func=cmd_close)
+
+    p_st = sub.add_parser("status", help="查看单个或全部讨论区进度")
+    p_st.add_argument("board", nargs="?", help="board_id 或别名（省略则列出全部注册讨论区）")
+    p_st.add_argument("--round", type=int, help="指定轮次")
+    p_st.set_defaults(func=cmd_status)
+
+    p_scan = sub.add_parser("self-scan", help="对仓库自身文件运行隐私扫描（CI 门禁）")
+    p_scan.add_argument("path", nargs="?", default=".", help="扫描目录路径")
+    p_scan.set_defaults(func=cmd_self_scan)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
