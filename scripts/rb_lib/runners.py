@@ -25,14 +25,18 @@ from .privacy import strip_ip_literals
 from .staging import (
     ALIVE_LOCK_MIN_FD,
     allocate_inflight_stage_dir,
+    codex_receiver_has_wakeup,
+    extract_dsh_agent_default_model,
     is_pid_alive,
     is_seat_pid_alive,
     is_seat_stage_locked,
     is_terminal_seat_status,
     open_high_alive_lock_fd,
     publish_persisted_staged_seats,
+    read_persisted_seat_pgid,
     try_seal_round,
     validate_seat_stage_dir,
+    write_dsh_model_patch,
 )
 
 
@@ -233,54 +237,6 @@ def build_sanitized_seat_env(
     return src
 
 
-def _extract_dsh_agent_default_model(dump_text: str) -> str | None:
-    """Extract `config.model` under `- id: agent-default-model` from `dsh --dump-config` YAML output."""
-    in_entry = False
-    entry_indent = 0
-    for line in dump_text.splitlines():
-        m_id = re.match(r"^(\s*)-\s+id:\s*(['\"]?)([A-Za-z0-9._-]+)\2\s*$", line)
-        if m_id:
-            if m_id.group(3) == "agent-default-model":
-                in_entry = True
-                entry_indent = len(m_id.group(1))
-            elif in_entry and len(m_id.group(1)) <= entry_indent:
-                in_entry = False
-            continue
-        if in_entry:
-            m_other = re.match(r"^(\s*)-\s+", line)
-            if m_other and len(m_other.group(1)) <= entry_indent:
-                in_entry = False
-                continue
-            m_mod = re.match(r"^\s+model:\s*(['\"]?)([A-Za-z0-9._:/-]+)\1\s*$", line)
-            if m_mod:
-                return m_mod.group(2)
-    return None
-
-
-def write_dsh_model_patch(
-    *,
-    model: str,
-    provider: str,
-    stage_dir: Path,
-    seat_id: str,
-) -> Path | None:
-    """Write a Cordis `--patch` overlay file pinning `agent-default-model` without starting any process."""
-    if not model:
-        return None
-    if not re.fullmatch(r"[A-Za-z0-9._:/-]+", model) or not re.fullmatch(r"[A-Za-z0-9._:/-]+", provider):
-        raise ValueError(f"非法 dsh 模型或 provider 标识符: model={model!r}, provider={provider!r}")
-    patch_file = stage_dir / f"{seat_id}.dsh-model-patch.yml"
-    patch_yaml = (
-        "- id: agent-default-model\n"
-        '  name: "@deepseek-ai/dsh-agent-default-model"\n'
-        "  config:\n"
-        f"    provider: {provider}\n"
-        f"    model: {model}\n"
-    )
-    atomic_write_text(patch_file, patch_yaml, mode=0o600)
-    return patch_file
-
-
 def load_persisted_launch_spec(stage_dir: Path, seat_meta: dict[str, Any]) -> dict[str, Any]:
     """Load the immutable per-attempt launch specification (`egress`, `format`, `model`, `independence`) for crash adoption."""
     sid = str(seat_meta.get("seat_id") or "")
@@ -456,6 +412,7 @@ class RunningSeat:
     staged_raw_json: Path
     staged_review: Path
     exit_rc_file: Path
+    pgid_file: Path
     alive_lock_file: Path
     egress_log: Path
 
@@ -492,6 +449,7 @@ def build_running_seat_handle(
         staged_raw_json=stage_dir / f"{seat_id}.raw.json",
         staged_review=stage_dir / f"{seat_id}.md",
         exit_rc_file=stage_dir / f"{seat_id}.exit.rc",
+        pgid_file=stage_dir / f"{seat_id}.pgid",
         alive_lock_file=stage_dir / f"{seat_id}.alive.lock",
         egress_log=egress_dir / attempt_egress_name,
     )
@@ -585,8 +543,9 @@ def spawn_seat(
         rwp_script = resolve_rwp_script(seat_cfg, global_rwp_script)
         if kind == "dsh" and dsh_patch_file is not None and dsh_exe is not None:
             outer_script = (
-                'fd3_out="$1"; fd4_err="$2"; rc_out="$3"; rwp="$4"; egress_out="$5"; '
-                'dump_out="$6"; probe_rc_out="$7"; dsh_exe="$8"; dsh_patch="$9"; shift 9\n'
+                'pgid_out="$1"; fd3_out="$2"; fd4_err="$3"; rc_out="$4"; rwp="$5"; egress_out="$6"; '
+                'dump_out="$7"; probe_rc_out="$8"; dsh_exe="$9"; dsh_patch="${10}"; shift 10\n'
+                'printf "%s\\n" "$$" > "$pgid_out"\n'
                 'probe_rc=0\n'
                 '( exec 3>"$dump_out" 4>>"$fd4_err"; source "$rwp" && '
                 f"run_with_proxy /bin/bash -c '{TRANSPARENT_BODY}' _ \"$dsh_exe\" --profile headless --patch \"$dsh_patch\" --dump-config </dev/null ) || probe_rc=$?\n"
@@ -607,13 +566,14 @@ def spawn_seat(
             )
             launch_argv = [
                 "/bin/bash", "--noprofile", "--norc", "-c", outer_script, "_",
-                str(handle.fd3_part), str(handle.staged_stderr), str(handle.exit_rc_file),
+                str(handle.pgid_file), str(handle.fd3_part), str(handle.staged_stderr), str(handle.exit_rc_file),
                 str(rwp_script), str(handle.egress_log), str(dsh_dump_file),
                 str(dsh_probe_rc_file), dsh_exe, str(dsh_patch_file), *true_argv,
             ]
         else:
             outer_script = (
-                'fd3_out="$1"; fd4_err="$2"; rc_out="$3"; rwp="$4"; shift 4\n'
+                'pgid_out="$1"; fd3_out="$2"; fd4_err="$3"; rc_out="$4"; rwp="$5"; shift 5\n'
+                'printf "%s\\n" "$$" > "$pgid_out"\n'
                 'exec 3>"$fd3_out" 4>"$fd4_err"\n'
                 'rc=0\n'
                 '( source "$rwp" && '
@@ -623,14 +583,15 @@ def spawn_seat(
             )
             launch_argv = [
                 "/bin/bash", "--noprofile", "--norc", "-c", outer_script, "_",
-                str(handle.fd3_part), str(handle.staged_stderr), str(handle.exit_rc_file),
+                str(handle.pgid_file), str(handle.fd3_part), str(handle.staged_stderr), str(handle.exit_rc_file),
                 str(rwp_script), *true_argv,
             ]
     else:
         if kind == "dsh" and dsh_patch_file is not None and dsh_exe is not None:
             outer_script = (
-                'fd3_out="$1"; fd4_err="$2"; rc_out="$3"; '
-                'dump_out="$4"; probe_rc_out="$5"; dsh_exe="$6"; dsh_patch="$7"; shift 7\n'
+                'pgid_out="$1"; fd3_out="$2"; fd4_err="$3"; rc_out="$4"; '
+                'dump_out="$5"; probe_rc_out="$6"; dsh_exe="$7"; dsh_patch="$8"; shift 8\n'
+                'printf "%s\\n" "$$" > "$pgid_out"\n'
                 'probe_rc=0\n'
                 '( exec 3>"$dump_out" 4>>"$fd4_err"; '
                 f"/bin/bash --noprofile --norc -c '{TRANSPARENT_BODY}' _ \"$dsh_exe\" --profile headless --patch \"$dsh_patch\" --dump-config </dev/null ) || probe_rc=$?\n"
@@ -643,12 +604,13 @@ def spawn_seat(
             )
             launch_argv = [
                 "/bin/bash", "--noprofile", "--norc", "-c", outer_script, "_",
-                str(handle.fd3_part), str(handle.staged_stderr), str(handle.exit_rc_file),
+                str(handle.pgid_file), str(handle.fd3_part), str(handle.staged_stderr), str(handle.exit_rc_file),
                 str(dsh_dump_file), str(dsh_probe_rc_file), dsh_exe, str(dsh_patch_file), *true_argv,
             ]
         else:
             outer_script = (
-                'fd3_out="$1"; fd4_err="$2"; rc_out="$3"; shift 3\n'
+                'pgid_out="$1"; fd3_out="$2"; fd4_err="$3"; rc_out="$4"; shift 4\n'
+                'printf "%s\\n" "$$" > "$pgid_out"\n'
                 'exec 3>"$fd3_out" 4>"$fd4_err"\n'
                 'rc=0\n'
                 f"/bin/bash --noprofile --norc -c '{TRANSPARENT_BODY}' _ \"$@\" || rc=$?\n"
@@ -657,7 +619,7 @@ def spawn_seat(
             )
             launch_argv = [
                 "/bin/bash", "--noprofile", "--norc", "-c", outer_script, "_",
-                str(handle.fd3_part), str(handle.staged_stderr), str(handle.exit_rc_file),
+                str(handle.pgid_file), str(handle.fd3_part), str(handle.staged_stderr), str(handle.exit_rc_file),
                 *true_argv,
             ]
 
@@ -787,7 +749,7 @@ def finalize_finished_seat(
         verified = False
         if expected_model and dsh_probe_rc.is_file() and dsh_dump.is_file():
             if dsh_probe_rc.read_text(encoding="utf-8", errors="replace").strip() == "0":
-                eff_m = _extract_dsh_agent_default_model(dsh_dump.read_text(encoding="utf-8", errors="replace"))
+                eff_m = extract_dsh_agent_default_model(dsh_dump.read_text(encoding="utf-8", errors="replace"))
                 verified = eff_m == expected_model
         seat["model_verified"] = verified
         seat["independence"] = (
@@ -876,14 +838,18 @@ def poll_running_seat(running: RunningSeat) -> int | None:
 
 
 def kill_running_seat(running: RunningSeat) -> None:
-    """Terminate a verified live or adopted seat process group (including SIGTERM-ignoring grandchildren) and reap."""
+    """Terminate a verified live or adopted seat process group (recovering `.pgid` if parent died before saving PID) and reap."""
     proc_done = running.proc is None or running.proc.poll() is not None
     if proc_done and not is_seat_stage_locked(running.stage_dir):
         return
-    pid = running.proc.pid if running.proc is not None else running.pid
-    if pid <= 0:
-        return
     if running.proc is None and not is_seat_stage_locked(running.stage_dir):
+        return
+    pid = (
+        running.proc.pid
+        if running.proc is not None
+        else read_persisted_seat_pgid(running.stage_dir, running.seat_id, running.pid)
+    )
+    if pid <= 0:
         return
     try:
         os.killpg(pid, signal.SIGTERM)
@@ -933,19 +899,31 @@ def trigger_author_wakeup(
     round_num: int,
     board_dir: Path,
     timeout_sec: float = 15.0,
+    round_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Deliver wake notification when author_cli == 'codex' with bounded timeout (§7, RG2-5)."""
+    """Idempotently deliver wake notification when author_cli == 'codex', deduplicating via receiver queue & receipt (§7)."""
     author_cli = str(board_meta.get("author_cli") or "").strip().lower()
     author_session = str(board_meta.get("author_session") or "").strip()
     if author_cli != "codex" or not author_session:
         return {"triggered": False, "channel": author_cli or "background_exit"}
+
+    wakeup_token = f"[review-board:wakeup:{board_meta['board_id']}:r{round_num:02d}]"
+    dedupe_reason = codex_receiver_has_wakeup(author_session, wakeup_token, round_meta)
+    if dedupe_reason is not None:
+        return {
+            "triggered": True,
+            "deduped": True,
+            "reason": dedupe_reason,
+            "wakeup_id": wakeup_token,
+            "channel": "codex_queue_resume",
+        }
 
     codex_bin = os.environ.get("REVIEW_BOARD_CODEX_BIN", "").strip() or resolve_cli_binary("codex")
     if not codex_bin:
         return {"triggered": False, "channel": "codex", "error": "codex binary not found"}
 
     msg = (
-        f"[review-board] 讨论区 {board_meta['alias']} ({board_meta['board_id']}) 第 {round_num:02d} 轮评审已全部封轮。"
+        f"{wakeup_token} 讨论区 {board_meta['alias']} ({board_meta['board_id']}) 第 {round_num:02d} 轮评审已全部封轮。"
         f"请执行 `review-board collect {board_meta['board_id']}` 并消费 {board_dir / f'round-{round_num:02d}' / 'inbox.md'}。"
     )
     try:
@@ -959,11 +937,13 @@ def trigger_author_wakeup(
     except subprocess.TimeoutExpired:
         return {
             "triggered": False,
+            "wakeup_id": wakeup_token,
             "channel": "codex_queue_resume",
             "error": f"wakeup command timed out after {timeout_sec}s",
         }
     return {
         "triggered": res.returncode == 0,
+        "wakeup_id": wakeup_token,
         "channel": "codex_queue_resume",
         "rc": res.returncode,
         "stderr": res.stderr.decode("utf-8", "replace").strip()[:300],

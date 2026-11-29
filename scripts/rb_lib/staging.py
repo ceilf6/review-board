@@ -6,8 +6,10 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
+import sqlite3
 import time
 from typing import Any
 
@@ -107,6 +109,108 @@ def is_seat_pid_alive(pid: int | None, stage_dir: Path | str | None) -> bool:
     """Verify seat liveness via kernel-held `alive.lock` file descriptor inside `stage_dir`."""
     _ = pid
     return is_seat_stage_locked(stage_dir)
+
+
+def read_persisted_seat_pgid(stage_dir: Path, seat_id: str, fallback_pid: int = 0) -> int:
+    """Recover session/process-group ID written by wrapper (`<seat_id>.pgid`) before CLI exec when `alive.lock` is held."""
+    if fallback_pid > 0:
+        return fallback_pid
+    pgid_file = stage_dir / f"{seat_id}.pgid"
+    wait_deadline = time.monotonic() + 0.5
+    while not pgid_file.is_file() and is_seat_stage_locked(stage_dir) and time.monotonic() < wait_deadline:
+        time.sleep(0.02)
+    if pgid_file.is_file():
+        try:
+            parsed = int(pgid_file.read_text(encoding="utf-8").strip(), 10)
+            if parsed > 0:
+                return parsed
+        except (OSError, ValueError):
+            return 0
+    return 0
+
+
+def extract_dsh_agent_default_model(dump_text: str) -> str | None:
+    """Extract `config.model` under `- id: agent-default-model` from `dsh --dump-config` YAML output."""
+    in_entry = False
+    entry_indent = 0
+    for line in dump_text.splitlines():
+        m_id = re.match(r"^(\s*)-\s+id:\s*(['\"]?)([A-Za-z0-9._-]+)\2\s*$", line)
+        if m_id:
+            if m_id.group(3) == "agent-default-model":
+                in_entry = True
+                entry_indent = len(m_id.group(1))
+            elif in_entry and len(m_id.group(1)) <= entry_indent:
+                in_entry = False
+            continue
+        if in_entry:
+            m_other = re.match(r"^(\s*)-\s+", line)
+            if m_other and len(m_other.group(1)) <= entry_indent:
+                in_entry = False
+                continue
+            m_mod = re.match(r"^\s+model:\s*(['\"]?)([A-Za-z0-9._:/-]+)\1\s*$", line)
+            if m_mod:
+                return m_mod.group(2)
+    return None
+
+
+def write_dsh_model_patch(*, model: str, provider: str, stage_dir: Path, seat_id: str) -> Path | None:
+    """Write a Cordis `--patch` overlay file pinning `agent-default-model` without starting any process."""
+    if not model:
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9._:/-]+", model) or not re.fullmatch(r"[A-Za-z0-9._:/-]+", provider):
+        raise ValueError(f"非法 dsh 模型或 provider 标识符: model={model!r}, provider={provider!r}")
+    patch_file = stage_dir / f"{seat_id}.dsh-model-patch.yml"
+    patch_yaml = (
+        "- id: agent-default-model\n"
+        '  name: "@deepseek-ai/dsh-agent-default-model"\n'
+        "  config:\n"
+        f"    provider: {provider}\n"
+        f"    model: {model}\n"
+    )
+    atomic_write_text(patch_file, patch_yaml, mode=0o600)
+    return patch_file
+
+
+def codex_receiver_has_wakeup(
+    author_session: str,
+    wakeup_token: str,
+    round_meta: dict[str, Any] | None = None,
+) -> str | None:
+    """Check if the Codex receiver already consumed or queued `wakeup_token` (preventing duplicate wakeup after crash)."""
+    if isinstance(round_meta, dict):
+        consumed = round_meta.get("consumed_by")
+        if isinstance(consumed, dict) and consumed.get("session") == author_session:
+            return "already_consumed"
+
+    codex_home_raw = os.environ.get("CODEX_HOME", "").strip()
+    codex_home = Path(codex_home_raw).expanduser() if codex_home_raw else (Path.home() / ".codex")
+    if not codex_home.is_dir():
+        return None
+
+    for qdb in sorted(codex_home.glob("queue_*.sqlite")):
+        try:
+            con = sqlite3.connect(f"file:{qdb}?mode=ro", uri=True, timeout=1.0)
+            try:
+                row = con.execute(
+                    "SELECT 1 FROM queued_items WHERE thread_id = ? AND payload_json LIKE ? LIMIT 1",
+                    (author_session, f"%{wakeup_token}%"),
+                ).fetchone()
+                if row is not None:
+                    return "already_in_codex_queue"
+            finally:
+                con.close()
+        except sqlite3.Error:
+            continue
+
+    sessions_dir = codex_home / "sessions"
+    if sessions_dir.is_dir():
+        for rollout in sessions_dir.rglob(f"*{author_session}*.jsonl"):
+            try:
+                if wakeup_token in rollout.read_text(encoding="utf-8", errors="replace"):
+                    return "already_in_codex_rollout"
+            except OSError:
+                continue
+    return None
 
 
 def _infer_board_and_round(round_dir: Path) -> tuple[str, int]:

@@ -41,6 +41,7 @@ from .runners import (
     load_reviewers_config,
     poll_running_seat,
     publish_persisted_staged_seats,
+    read_persisted_seat_pgid,
     seat_output_format,
     should_trigger_fallback,
     spawn_seat,
@@ -81,9 +82,10 @@ def _maybe_spawn_fallback_unlocked(
             delivered=rdata.get("delivered_default") or "full",
             is_fallback=True,
         )
-        launch_fn(fb_rec)
         seats_list.append(fb_rec)
+        rdata["seats"] = seats_list
         rdata["fallback_triggered"] = True
+        launch_fn(fb_rec)
         break
 
 
@@ -280,6 +282,11 @@ def _run_dispatch_locked(
                         continue
                     if sdir_valid is not None:
                         adopted_cfg = load_persisted_launch_spec(sdir_valid, srec)
+                        recovered_pid = read_persisted_seat_pgid(
+                            sdir_valid, srec["seat_id"], int(srec.get("pid") or 0)
+                        )
+                        if recovered_pid > 0:
+                            srec["pid"] = recovered_pid
                         adopted = build_running_seat_handle(
                             seat_meta=srec,
                             seat_cfg=adopted_cfg,
@@ -288,7 +295,7 @@ def _run_dispatch_locked(
                             round_num=round_num,
                             stage_dir=sdir_valid,
                             proc=None,
-                            pid=int(srec.get("pid") or 0),
+                            pid=recovered_pid,
                             started_at=dispatch_start,
                         )
                         rc = poll_running_seat(adopted)
@@ -350,7 +357,7 @@ def _run_dispatch_locked(
         board_meta_latest = read_json(board_dir / "board.json")
         final_rdata = read_json(round_file)
         if "wakeup" not in final_rdata:
-            wake_info = trigger_author_wakeup(board_meta_latest, round_num, board_dir)
+            wake_info = trigger_author_wakeup(board_meta_latest, round_num, board_dir, round_meta=final_rdata)
             with board_lock(board_dir):
                 final_rdata = read_json(round_file)
                 if "wakeup" not in final_rdata:
@@ -429,7 +436,7 @@ def _run_dispatch_locked(
         time.sleep(poll_interval)
 
     board_meta_latest = read_json(board_dir / "board.json")
-    wake_info = trigger_author_wakeup(board_meta_latest, round_num, board_dir)
+    wake_info = trigger_author_wakeup(board_meta_latest, round_num, board_dir, round_meta=final_rdata)
     with board_lock(board_dir):
         final_rdata = read_json(round_file)
         final_rdata["wakeup"] = wake_info
