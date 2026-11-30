@@ -104,6 +104,19 @@ def load_redaction_literals(stage_dir: Path | None, seat_id: str, key: str = "li
     return [str(x) for x in lits] if isinstance(lits, list) else []
 
 
+def load_secret_literals_strict(stage_dir: Path, seat_id: str) -> list[str] | None:
+    """`None` = list exists but is unreadable; body must not be published. Missing file (interactive submit) = empty."""
+    rfile = redaction_file(stage_dir, seat_id)
+    if not rfile.is_file():
+        return []
+    try:
+        data = json.loads(rfile.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    lits = data.get("secret_literals") if isinstance(data, dict) else None
+    return [str(x) for x in lits] if isinstance(lits, list) else None
+
+
 def redact_stage_text(text: str, stage_dir: Path | None, seat_id: str) -> str:
     return redact_text(text, load_redaction_literals(stage_dir, seat_id))
 
@@ -293,11 +306,9 @@ def read_staged_seat_review_readonly(
     if sdir_resolved is None or is_seat_pid_alive(seat.get("pid"), sdir_resolved):
         return None
     st_rev = sdir_resolved / f"{sid}.md"
-    if st_rev.is_file():
-        return mask_literals(
-            st_rev.read_text(encoding="utf-8", errors="replace"),
-            load_redaction_literals(sdir_resolved, sid, "secret_literals"),
-        )
+    secret_literals = load_secret_literals_strict(sdir_resolved, sid)
+    if st_rev.is_file() and secret_literals is not None:
+        return mask_literals(st_rev.read_text(encoding="utf-8", errors="replace"), secret_literals)
     return None
 
 
@@ -376,13 +387,16 @@ def publish_persisted_staged_seats(round_dir: Path, seats: list[dict[str, Any]],
                             inv_txt = redact_text(st_inv.read_text(encoding="utf-8", errors="replace"), literals)
                             atomic_write_text(logs_dir / f"{att_name}.invalid.md", inv_txt, mode=0o600)
                             atomic_write_text(logs_dir / f"{sid}.invalid.md", inv_txt, mode=0o600)
+                        secret_literals = load_secret_literals_strict(sdir_resolved, sid)
+                        if st_rev.is_file() and s.get("status") == "done" and secret_literals is None:
+                            s["status"] = "failed"
+                            s["parse_state"] = "incomplete"
+                            s["failure_reason"] = "redaction_list_unreadable"
+                            continue
                         if st_rev.is_file() and s.get("status") == "done":
                             atomic_write_text(
                                 reviews_dir / f"{sid}.md",
-                                mask_literals(
-                                    st_rev.read_text(encoding="utf-8", errors="replace"),
-                                    load_redaction_literals(sdir_resolved, sid, "secret_literals"),
-                                ),
+                                mask_literals(st_rev.read_text(encoding="utf-8", errors="replace"), secret_literals or []),
                                 mode=0o600,
                             )
 

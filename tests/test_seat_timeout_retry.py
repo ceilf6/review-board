@@ -892,3 +892,19 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PublishFailClosedTests(unittest.TestCase):
+    def test_unreadable_redaction_list_blocks_publish_and_keeps_stage(self):
+        from rb_lib.staging import load_secret_literals_strict
+        with tempfile.TemporaryDirectory() as td:
+            sd = Path(td)
+            self.assertEqual(load_secret_literals_strict(sd, "seat-01"), [])
+            (sd / "seat-01.redact.json").write_text("{not json", encoding="utf-8")
+            self.assertIsNone(load_secret_literals_strict(sd, "seat-01"))
+            (sd / "seat-01.redact.json").write_text(json.dumps({"secret_literals": ["seven77"]}), encoding="utf-8")
+            self.assertEqual(load_secret_literals_strict(sd, "seat-01"), ["seven77"])
+
+    def test_short_named_credential_is_masked_in_secret_literals(self):
+        self.assertIn("seven77", collect_secret_literals({"DB_PASSWORD": "seven77"}))
+        self.assertEqual(collect_secret_literals({"DB_PASSWORD": ""}), [])

@@ -582,13 +582,21 @@ def _run_dispatch_locked(
 
         expected_snapshot_id = str(round_meta["snapshot_id"])
         v2 = is_scheduling_v2(round_meta)
+        rev_cfg: dict[str, Any] | None = None
+        if args.reviewers_config:
+            try:
+                rev_cfg = _load_dispatch_reviewers_config(args, state_root, board_id, round_num, round_meta)
+            except Exception as exc:
+                print(f"错误: 读取 reviewers 配置失败: {exc}", file=sys.stderr)
+                return 2
         if round_meta.get("sealed") and not args.retry_failed:
             was_already_sealed = True
             publish_persisted_staged_seats(round_dir, round_meta.get("seats", []), state_root)
             atomic_write_json(round_file, round_meta)
         else:
             try:
-                rev_cfg = _load_dispatch_reviewers_config(args, state_root, board_id, round_num, round_meta)
+                if rev_cfg is None:
+                    rev_cfg = _load_dispatch_reviewers_config(args, state_root, board_id, round_num, round_meta)
             except Exception as exc:
                 print(f"错误: 读取 reviewers 配置失败: {exc}", file=sys.stderr)
                 return 2
