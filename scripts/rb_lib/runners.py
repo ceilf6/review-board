@@ -6,7 +6,6 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import signal
 import subprocess
@@ -21,6 +20,8 @@ from .cli_specs import (
     build_sanitized_seat_env,
     build_seat_wrapper_argv,
     build_true_cli_command,
+    collect_redaction_literals,
+    collect_secret_literals,
     resolve_cli_binary,
 )
 from .locks import atomic_write_json, atomic_write_text, utc_now_iso
@@ -31,7 +32,8 @@ from .parser import (
     parse_review_markdown,
     translate_agy_json_to_markdown,
 )
-from .privacy import strip_ip_literals
+from .privacy import redact_text
+from .scheduling import as_epoch, derive_vendor, is_same_cli_seat
 from .staging import (
     ALIVE_LOCK_MIN_FD,
     allocate_inflight_stage_dir,
@@ -42,38 +44,24 @@ from .staging import (
     is_seat_pid_alive,
     is_seat_stage_locked,
     is_terminal_seat_status,
+    load_redaction_literals,
     open_high_alive_lock_fd,
     publish_persisted_staged_seats,
     read_persisted_seat_pgid,
     try_seal_round,
     validate_seat_stage_dir,
     write_dsh_model_patch,
+    write_redaction_literals,
 )
 
 
 DEFAULT_XDG_RWP_PATH = _SPEC_DEFAULT_XDG_RWP_PATH
 
 
-def derive_vendor(model: str | None) -> str:
-    """Derive vendor strictly from effective pinned model string prefix (§8.3)."""
-    if not model:
-        return "unknown"
-    m = model.strip().lower()
-    if not m:
-        return "unknown"
-    if m.startswith("claude-"):
-        return "anthropic"
-    if m.startswith(("gpt-", "codex")) or re.match(r"^o\d", m):
-        return "openai"
-    if m.startswith("gemini-"):
-        return "google"
-    if m.startswith("deepseek-"):
-        return "deepseek"
-    return "unknown"
-
-
-def compute_independence(author_vendor: str, seat_vendor: str) -> str:
-    """Only explicitly pinned cross-vendor seats qualify as `independent` (§8.3)."""
+def compute_independence(author_vendor: str, seat_vendor: str, same_cli: bool = False) -> str:
+    """Only explicitly pinned cross-vendor seats on a CLI other than the author's qualify as `independent` (§8.3)."""
+    if same_cli:
+        return "peer"
     if author_vendor == "unknown" or seat_vendor == "unknown":
         return "peer"
     return "independent" if seat_vendor != author_vendor else "peer"
@@ -95,6 +83,7 @@ def build_seat_record(
     delivered: str,
     status: str = "pending",
     is_fallback: bool = False,
+    same_cli: bool = False,
     extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Single canonical factory for seat dictionaries across open, dispatch, fallback, and join."""
@@ -107,7 +96,7 @@ def build_seat_record(
         "origin": origin,
         "model": clean_model,
         "vendor": svendor,
-        "independence": compute_independence(author_vendor, svendor),
+        "independence": compute_independence(author_vendor, svendor, same_cli),
         "egress": egress,
         "delivered": delivered,
         "status": status,
@@ -117,19 +106,35 @@ def build_seat_record(
     }
     if is_fallback:
         record["is_fallback"] = True
+    if same_cli:
+        record["same_cli"] = True
     if extra:
         record.update(extra)
     return record
 
 
-def sync_seat_config_fields(srec: dict[str, Any], scfg: dict[str, Any], author_vendor: str) -> None:
+def sync_seat_config_fields(
+    srec: dict[str, Any],
+    scfg: dict[str, Any],
+    author_vendor: str,
+    author_cli: str | None = None,
+) -> None:
     """Re-synchronize model, vendor, independence, and egress when launching/retrying a headless seat."""
     clean_model = str(scfg.get("model") or "").strip() or None
     svendor = derive_vendor(clean_model)
+    # Recompute from the current config whenever the author CLI is known; keep the recorded flag otherwise.
+    if author_cli:
+        same_cli = is_same_cli_seat(str(srec.get("seat_key") or ""), scfg, author_cli)
+    else:
+        same_cli = bool(srec.get("same_cli"))
     srec["model"] = clean_model
     srec["vendor"] = svendor
     srec["author_vendor"] = author_vendor
-    srec["independence"] = compute_independence(author_vendor, svendor)
+    if same_cli:
+        srec["same_cli"] = True
+    else:
+        srec.pop("same_cli", None)
+    srec["independence"] = compute_independence(author_vendor, svendor, same_cli)
     srec["egress"] = str(scfg.get("egress") or "run_with_proxy")
 
 
@@ -151,6 +156,7 @@ def build_launch_spec(seat_meta: dict[str, Any], seat_cfg: dict[str, Any]) -> di
         "author_vendor": seat_meta.get("author_vendor"),
         "independence": seat_meta.get("independence"),
         "model_verified": seat_meta.get("model_verified"),
+        "same_cli": bool(seat_meta.get("same_cli")),
     }
     seat_meta["launch_spec"] = dict(spec)
     return spec
@@ -168,11 +174,24 @@ def load_reviewers_config(skill_root: Path, state_root: Path, explicit_path: Pat
     return default_cfg
 
 
+MERGEABLE_TOP_LEVEL_KEYS = (
+    "candidate_seats",
+    "default_seat_count",
+    "default_seats",
+    "fallback_seats",
+    "rwp_script",
+    "default_seat_timeout_sec",
+)
+
+
 def _merge_reviewer_cfg(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
     merged = dict(base)
-    for top_key in ("default_seats", "fallback_seats", "rwp_script"):
+    for top_key in MERGEABLE_TOP_LEVEL_KEYS:
         if top_key in override:
             merged[top_key] = override[top_key]
+    if "default_seats" in override and "candidate_seats" not in override:
+        # Legacy static override: an explicit `default_seats` list disables inherited dynamic selection.
+        merged.pop("candidate_seats", None)
     seats = {k: (dict(v) if isinstance(v, dict) else v) for k, v in (base.get("seats") or {}).items()}
     for k, v in (override.get("seats") or {}).items():
         base_seat = seats.get(k)
@@ -184,6 +203,45 @@ def _merge_reviewer_cfg(base: dict[str, Any], override: dict[str, Any]) -> dict[
             seats[k] = v
     merged["seats"] = seats
     return merged
+
+
+def dispatch_config_snapshot_path(state_root: Path, board_id: str, round_num: int) -> Path:
+    return state_root.resolve() / "configs" / board_id / f"round-{int(round_num):02d}.dispatch-config.json"
+
+
+def write_dispatch_config_snapshot(state_root: Path, board_id: str, round_num: int, cfg: dict[str, Any]) -> Path:
+    """Freeze the effective reviewers config for this round outside the repo (0600) for crash re-entry."""
+    snap = dispatch_config_snapshot_path(state_root, board_id, round_num)
+    for d in (snap.parent.parent, snap.parent):
+        d.mkdir(parents=True, exist_ok=True)
+        os.chmod(d, 0o700)
+    atomic_write_json(snap, cfg, mode=0o600)
+    return snap
+
+
+def read_dispatch_config_snapshot(state_root: Path, board_id: str, round_num: int) -> dict[str, Any] | None:
+    snap = dispatch_config_snapshot_path(state_root, board_id, round_num)
+    if not snap.exists() and not snap.is_symlink():
+        return None
+    try:
+        data = json.loads(snap.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"第 {int(round_num):02d} 轮冻结配置快照读取失败或已损坏 ({snap}): {exc}（可通过 --reviewers-config 显式覆盖恢复）") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"第 {int(round_num):02d} 轮冻结配置快照顶层不是 JSON 对象 ({snap})（可通过 --reviewers-config 显式覆盖恢复）")
+    return data
+
+
+def remove_dispatch_config_snapshot(state_root: Path, board_id: str, round_num: int) -> None:
+    snap = dispatch_config_snapshot_path(state_root, board_id, round_num)
+    try:
+        snap.unlink()
+    except FileNotFoundError:
+        pass
+    try:
+        snap.parent.rmdir()
+    except OSError:
+        pass
 
 
 def resolve_rwp_script(seat_cfg: dict[str, Any], global_rwp_script: str | None = None) -> Path:
@@ -233,6 +291,11 @@ def load_persisted_launch_spec(stage_dir: Path, seat_meta: dict[str, Any]) -> di
     for key in ("model", "vendor", "author_vendor", "independence", "egress", "model_verified"):
         if key in spec:
             seat_meta[key] = spec[key]
+    if "same_cli" in spec:
+        if spec["same_cli"]:
+            seat_meta["same_cli"] = True
+        else:
+            seat_meta.pop("same_cli", None)
     seat_meta["launch_spec"] = dict(spec)
     return spec
 
@@ -255,6 +318,7 @@ class RunningSeat:
     pgid_file: Path
     alive_lock_file: Path
     egress_log: Path
+    seat_deadline_mono: float | None = None
 
 
 def build_running_seat_handle(
@@ -268,6 +332,7 @@ def build_running_seat_handle(
     proc: subprocess.Popen[bytes] | None,
     pid: int,
     started_at: float | None = None,
+    seat_deadline_mono: float | None = None,
 ) -> RunningSeat:
     seat_id = seat_meta["seat_id"]
     fmt = seat_output_format(seat_cfg)
@@ -292,6 +357,7 @@ def build_running_seat_handle(
         pgid_file=stage_dir / f"{seat_id}.pgid",
         alive_lock_file=stage_dir / f"{seat_id}.alive.lock",
         egress_log=egress_dir / attempt_egress_name,
+        seat_deadline_mono=seat_deadline_mono,
     )
 
 
@@ -307,8 +373,14 @@ def spawn_seat(
     snapshot_wt: Path,
     global_rwp_script: str | None = None,
     stage_dir: Path | None = None,
+    attempt_mono: float | None = None,
+    seat_deadline_mono: float | None = None,
 ) -> RunningSeat:
-    """Spawn a seat in a disk-persisted staging directory outside <board> until seal."""
+    """Spawn a seat in a disk-persisted staging directory outside <board> until seal.
+
+    `attempt_mono`/`seat_deadline_mono` come from the same paired clock sample that was persisted into
+    `round.json` before spawning, so online kills and crash-adoption checks share one start point.
+    """
     egress_policy = str(seat_cfg.get("egress") or "run_with_proxy")
     if egress_policy not in ("run_with_proxy", "none"):
         raise ValueError(
@@ -329,12 +401,20 @@ def spawn_seat(
         stage_dir=stage_dir,
         proc=None,
         pid=0,
+        started_at=attempt_mono,
+        seat_deadline_mono=seat_deadline_mono,
     )
 
     (round_dir / "reviews").mkdir(parents=True, exist_ok=True)
     (round_dir / "logs").mkdir(parents=True, exist_ok=True)
 
     child_env = build_sanitized_seat_env(seat_cfg)
+    write_redaction_literals(
+        stage_dir,
+        seat_id,
+        collect_redaction_literals(seat_cfg, child_env),
+        collect_secret_literals(child_env),
+    )
     kind = str(seat_cfg.get("kind") or "command")
     dsh_patch_file: Path | None = None
     dsh_exe: str | None = None
@@ -432,17 +512,40 @@ def spawn_seat(
     seat_meta["pid"] = proc.pid
     handle.proc = proc
     handle.pid = proc.pid
-    handle.started_at = time.monotonic()
+    if attempt_mono is None:
+        handle.started_at = time.monotonic()
     return handle
 
 
-def _tail_text(path: Path, max_chars: int = 600) -> str:
+def _tail_text(path: Path, max_chars: int = 600, literals: list[str] | None = None) -> str:
     if not path.is_file():
         return ""
-    txt = path.read_text(encoding="utf-8", errors="replace").strip()
+    # Redact before truncating so a secret straddling the cut can never leak a partial literal.
+    txt = redact_text(path.read_text(encoding="utf-8", errors="replace").strip(), literals)
     if len(txt) <= max_chars:
-        return strip_ip_literals(txt)
-    return strip_ip_literals("..." + txt[-max_chars:])
+        return txt
+    return "..." + txt[-max_chars:]
+
+
+def exit_receipt_epoch(running: RunningSeat) -> float | None:
+    """Wall-clock time the wrapper recorded the child's exit code (`<seat_id>.exit.rc` mtime)."""
+    try:
+        return running.exit_rc_file.stat().st_mtime
+    except OSError:
+        return None
+
+
+def late_exit_reason(seat_meta: dict[str, Any], receipt_epoch: float | None) -> str | None:
+    """Classify a self-exited attempt whose exit receipt landed after its seat or window deadline."""
+    if receipt_epoch is None:
+        return None
+    exceeded: list[tuple[float, str]] = []
+    for field, reason in (("seat_deadline_epoch", "seat_timeout"), ("attempt_round_deadline_epoch", "deadline_timeout")):
+        dl = as_epoch(seat_meta.get(field))
+        if dl is not None and receipt_epoch > dl:
+            exceeded.append((dl, reason))
+    # The earliest exceeded deadline is the one that would have killed the attempt online.
+    return min(exceeded)[1] if exceeded else None
 
 
 def _fail_seat(
@@ -469,26 +572,74 @@ def finalize_finished_seat(
     expected_snapshot_id: str,
     round_num: int,
     timed_out: bool = False,
+    timeout_reason: str | None = None,
 ) -> dict[str, Any]:
-    """Idempotently validate and finalize seat output inside its disk-persisted stage_dir."""
-    elapsed = round(time.monotonic() - running.started_at, 2)
+    """Finalize a finished attempt and mask this attempt's secret literals in every persisted diagnostic."""
+    seat = _finalize_finished_seat_unredacted(
+        running,
+        rc=rc,
+        expected_snapshot_id=expected_snapshot_id,
+        round_num=round_num,
+        timed_out=timed_out,
+        timeout_reason=timeout_reason,
+    )
+    literals = load_redaction_literals(running.stage_dir, running.seat_id)
+    for field in ("failure_reason", "stderr_tail"):
+        if isinstance(seat.get(field), str):
+            seat[field] = redact_text(seat[field], literals)
+    return seat
+
+
+def _finalize_finished_seat_unredacted(
+    running: RunningSeat,
+    rc: int,
+    expected_snapshot_id: str,
+    round_num: int,
+    timed_out: bool = False,
+    timeout_reason: str | None = None,
+) -> dict[str, Any]:
+    """Idempotently validate and finalize seat output inside its disk-persisted stage_dir.
+
+    `timeout_reason` is `seat_timeout` (per-seat limit) or `deadline_timeout` (round window); the legacy
+    `timed_out=True` flag maps to `deadline_timeout`. A self-exited attempt whose `exit.rc` receipt landed
+    after its persisted deadline is classified the same way, so online and crash-adoption paths agree.
+    """
     seat = dict(running.seat_meta)
+    receipt_epoch = exit_receipt_epoch(running)
+    started_epoch = as_epoch(seat.get("started_epoch"))
+    if receipt_epoch is not None and started_epoch is not None and receipt_epoch >= started_epoch:
+        # Self-exited attempts: measure up to the exit receipt, excluding any time dispatch was offline.
+        elapsed = round(receipt_epoch - started_epoch, 2)
+    else:
+        elapsed = round(time.monotonic() - running.started_at, 2)
+    literals = load_redaction_literals(running.stage_dir, running.seat_id)
     seat["exit_code"] = rc
     seat["duration_sec"] = elapsed
     seat["finished_at"] = utc_now_iso()
-    seat["stderr_tail"] = _tail_text(running.staged_stderr)
+    seat["stderr_tail"] = _tail_text(running.staged_stderr, literals=literals)
+    if rc != 0 and not seat["stderr_tail"]:
+        # Some CLIs (e.g. `claude -p`) print failures to stdout, which lands in the fd3/codex part files.
+        for part in (running.codex_out_part, running.fd3_part):
+            tail = _tail_text(part, literals=literals)
+            if tail:
+                seat["stderr_tail"] = tail
+                break
 
     egress_policy = str(running.seat_cfg.get("egress") or "run_with_proxy")
     egress_txt = running.egress_log.read_text(encoding="utf-8", errors="replace") if running.egress_log.is_file() else ""
 
-    if timed_out:
-        return _fail_seat(seat, running, "timeout", "deadline_timeout")
+    reason = timeout_reason or ("deadline_timeout" if timed_out else None)
+    if reason is None:
+        reason = late_exit_reason(seat, receipt_epoch)
+    if reason is not None:
+        return _fail_seat(seat, running, "timeout", reason)
 
     if egress_policy == "run_with_proxy":
         passed_banner = "✓ 住宅代理出口校验通过" in egress_txt
         if not passed_banner:
             seat["egress_verified"] = False
-            reason = strip_ip_literals(egress_txt.strip()[-500:] or f"missing residential egress verification banner (rc={rc})")
+            # Redact the full log before truncating so a cut can never expose a partial secret literal.
+            reason = redact_text(egress_txt.strip(), literals)[-500:] or f"missing residential egress verification banner (rc={rc})"
             return _fail_seat(seat, running, "blocked:egress", reason)
         seat["egress_verified"] = True
     else:
@@ -510,7 +661,11 @@ def finalize_finished_seat(
                 verified = eff_m == expected_model
         seat["model_verified"] = verified
         seat["independence"] = (
-            compute_independence(str(seat.get("author_vendor") or "unknown"), str(seat.get("vendor") or "unknown"))
+            compute_independence(
+                str(seat.get("author_vendor") or "unknown"),
+                str(seat.get("vendor") or "unknown"),
+                bool(seat.get("same_cli")),
+            )
             if verified
             else "peer"
         )

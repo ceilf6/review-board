@@ -15,6 +15,7 @@ from typing import Any
 
 from .locks import atomic_write_json, atomic_write_text, seal_and_board_lock, utc_now_iso
 from .parser import TERMINAL_SEAT_STATUSES
+from .privacy import mask_literals, redact_text
 
 ALIVE_LOCK_MIN_FD = 199
 
@@ -68,6 +69,56 @@ def open_high_alive_lock_fd(alive_lock_file: Path) -> int:
     except Exception:
         os.close(high_fd)
         raise
+
+
+def redaction_file(stage_dir: Path, seat_id: str) -> Path:
+    return Path(stage_dir) / f"{seat_id}.redact.json"
+
+
+def write_redaction_literals(
+    stage_dir: Path,
+    seat_id: str,
+    literals: list[str],
+    secret_literals: list[str] | None = None,
+) -> None:
+    """Persist this attempt's mask lists (0600, outside the repo) so every later reader can apply them.
+
+    `literals` (broad: incl. every explicit seat env value) masks diagnostics; `secret_literals` (narrow:
+    credentials only) masks published review bodies.
+    """
+    payload = {"literals": sorted(set(literals)), "secret_literals": sorted(set(secret_literals or []))}
+    atomic_write_json(redaction_file(stage_dir, seat_id), payload, mode=0o600)
+
+
+def load_redaction_literals(stage_dir: Path | None, seat_id: str, key: str = "literals") -> list[str]:
+    if stage_dir is None:
+        return []
+    rfile = redaction_file(Path(stage_dir), seat_id)
+    if not rfile.is_file():
+        return []
+    try:
+        data = json.loads(rfile.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    lits = data.get(key) if isinstance(data, dict) else None
+    return [str(x) for x in lits] if isinstance(lits, list) else []
+
+
+def load_secret_literals_strict(stage_dir: Path, seat_id: str) -> list[str] | None:
+    """`None` = list exists but is unreadable; body must not be published. Missing file (interactive submit) = empty."""
+    rfile = redaction_file(stage_dir, seat_id)
+    if not rfile.is_file():
+        return []
+    try:
+        data = json.loads(rfile.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    lits = data.get("secret_literals") if isinstance(data, dict) else None
+    return [str(x) for x in lits] if isinstance(lits, list) else None
+
+
+def redact_stage_text(text: str, stage_dir: Path | None, seat_id: str) -> str:
+    return redact_text(text, load_redaction_literals(stage_dir, seat_id))
 
 
 def is_pid_alive(pid: int | None) -> bool:
@@ -255,8 +306,9 @@ def read_staged_seat_review_readonly(
     if sdir_resolved is None or is_seat_pid_alive(seat.get("pid"), sdir_resolved):
         return None
     st_rev = sdir_resolved / f"{sid}.md"
-    if st_rev.is_file():
-        return st_rev.read_text(encoding="utf-8", errors="replace")
+    secret_literals = load_secret_literals_strict(sdir_resolved, sid)
+    if st_rev.is_file() and secret_literals is not None:
+        return mask_literals(st_rev.read_text(encoding="utf-8", errors="replace"), secret_literals)
     return None
 
 
@@ -275,12 +327,13 @@ def archive_and_remove_stage_dir(
     logs_dir = round_dir / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
     att_name = sdir_resolved.name
+    literals = load_redaction_literals(sdir_resolved, seat_id)
     for suffix in ("stderr.log", "raw.json", "invalid.md"):
         src_f = sdir_resolved / f"{seat_id}.{suffix}"
         if src_f.is_file() and src_f.stat().st_size > 0:
             atomic_write_text(
                 logs_dir / f"{att_name}.{suffix}",
-                src_f.read_text(encoding="utf-8", errors="replace"),
+                redact_text(src_f.read_text(encoding="utf-8", errors="replace"), literals),
                 mode=0o600,
             )
     shutil.rmtree(sdir_resolved, ignore_errors=True)
@@ -318,25 +371,32 @@ def publish_persisted_staged_seats(round_dir: Path, seats: list[dict[str, Any]],
                         st_rev = sdir_resolved / f"{sid}.md"
 
                         att_name = sdir_resolved.name
+                        literals = load_redaction_literals(sdir_resolved, sid)
                         if st_err.is_file():
-                            err_txt = st_err.read_text(encoding="utf-8", errors="replace")
+                            err_txt = redact_text(st_err.read_text(encoding="utf-8", errors="replace"), literals)
                             if err_txt.strip():
                                 atomic_write_text(logs_dir / f"{att_name}.stderr.log", err_txt, mode=0o600)
                                 atomic_write_text(logs_dir / f"{sid}.stderr.log", err_txt, mode=0o600)
                             elif not (logs_dir / f"{sid}.stderr.log").exists():
                                 atomic_write_text(logs_dir / f"{sid}.stderr.log", err_txt, mode=0o600)
                         if st_raw.is_file():
-                            raw_txt = st_raw.read_text(encoding="utf-8", errors="replace")
+                            raw_txt = redact_text(st_raw.read_text(encoding="utf-8", errors="replace"), literals)
                             atomic_write_text(logs_dir / f"{att_name}.raw.json", raw_txt, mode=0o600)
                             atomic_write_text(logs_dir / f"{sid}.raw.json", raw_txt, mode=0o600)
                         if st_inv.is_file():
-                            inv_txt = st_inv.read_text(encoding="utf-8", errors="replace")
+                            inv_txt = redact_text(st_inv.read_text(encoding="utf-8", errors="replace"), literals)
                             atomic_write_text(logs_dir / f"{att_name}.invalid.md", inv_txt, mode=0o600)
                             atomic_write_text(logs_dir / f"{sid}.invalid.md", inv_txt, mode=0o600)
+                        secret_literals = load_secret_literals_strict(sdir_resolved, sid)
+                        if st_rev.is_file() and s.get("status") == "done" and secret_literals is None:
+                            s["status"] = "failed"
+                            s["parse_state"] = "incomplete"
+                            s["failure_reason"] = "redaction_list_unreadable"
+                            continue
                         if st_rev.is_file() and s.get("status") == "done":
                             atomic_write_text(
                                 reviews_dir / f"{sid}.md",
-                                st_rev.read_text(encoding="utf-8", errors="replace"),
+                                mask_literals(st_rev.read_text(encoding="utf-8", errors="replace"), secret_literals or []),
                                 mode=0o600,
                             )
 
@@ -380,6 +440,22 @@ def try_seal_round(
         joined_external = sum(1 for s in seats if s.get("origin") == "interactive_join")
 
         if force_deadline:
+            window_deadline = rdata.get("deadline_epoch")
+            grace_fit = join_grace <= float(rdata.get("timeout_sec") or 0)
+            # A forced seal still reports `all_seats_terminal` when the round was already sealable on time:
+            # every seat terminal, expected external seats joined, grace elapsed within the window, and no
+            # attempt of this window hit the round deadline.
+            sealable_on_time = (
+                bool(seats)
+                and all(is_terminal_seat_status(str(s.get("status", ""))) for s in seats)
+                and joined_external >= expected_external
+                and grace_fit
+                and not any(
+                    s.get("failure_reason") == "deadline_timeout"
+                    and (window_deadline is None or s.get("attempt_round_deadline_epoch") == window_deadline)
+                    for s in seats
+                )
+            )
             for s in seats:
                 if not is_terminal_seat_status(str(s.get("status", ""))):
                     s["status"] = "timeout"
@@ -389,7 +465,7 @@ def try_seal_round(
             publish_persisted_staged_seats(round_dir, seats, state_root)
             rdata["sealed"] = True
             rdata["sealed_at"] = utc_now_iso()
-            rdata["seal_reason"] = "deadline"
+            rdata["seal_reason"] = "all_seats_terminal" if sealable_on_time else "deadline"
             atomic_write_json(round_file, rdata)
             return True, rdata
 
@@ -403,7 +479,13 @@ def try_seal_round(
             publish_persisted_staged_seats(round_dir, seats, state_root)
             rdata["sealed"] = True
             rdata["sealed_at"] = utc_now_iso()
-            rdata["seal_reason"] = "all_seats_terminal"
+            window_deadline = rdata.get("deadline_epoch")
+            hit_window_deadline = window_deadline is not None and any(
+                s.get("failure_reason") == "deadline_timeout"
+                and s.get("attempt_round_deadline_epoch") == window_deadline
+                for s in seats
+            )
+            rdata["seal_reason"] = "deadline" if hit_window_deadline else "all_seats_terminal"
             atomic_write_json(round_file, rdata)
             return True, rdata
 

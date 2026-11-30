@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 from typing import Any
 
@@ -20,6 +21,45 @@ STRIPPED_SEAT_ENV_KEYS = frozenset({
     "ANTIGRAVITY_CONVERSATION_ID",
     "REVIEW_BOARD_AUTHOR_SESSION",
 })
+
+
+DEFAULT_CLAUDE_MAX_TURNS = 25
+# Whole `_`-delimited name tokens only: `AUTHOR`, `KEYBOARD`, `XAUTHORITY` must not count as credentials.
+SENSITIVE_ENV_KEY_RE = re.compile(r"(?:^|_)(?:API_?KEY|KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|AUTH)(?:_|$)")
+# Credential-adjacent names whose values are paths/sockets, not secrets.
+NON_SECRET_ENV_SUFFIX_RE = re.compile(r"_(?:FILE|PATH|DIR|SOCK)$")
+MIN_EXPLICIT_ENV_SECRET_LEN = 4
+
+
+def is_credential_env_name(name: str) -> bool:
+    upper = name.upper()
+    return bool(SENSITIVE_ENV_KEY_RE.search(upper)) and not NON_SECRET_ENV_SUFFIX_RE.search(upper)
+
+
+def collect_secret_literals(child_env: dict[str, str]) -> list[str]:
+    """Narrow set: values that are credentials by construction (dsh key, credential-named env vars).
+
+    Used for review bodies, where masking ordinary words or IPs would alter legitimate findings.
+    """
+    found: set[str] = set()
+    dsh_key = str(child_env.get("DEEPSEEK_API_KEY") or "").strip()
+    if dsh_key:
+        found.add(dsh_key)
+    for k, v in child_env.items():
+        sval = str(v).strip()
+        if len(sval) >= MIN_EXPLICIT_ENV_SECRET_LEN and is_credential_env_name(str(k)):
+            found.add(sval)
+    return sorted(found)
+
+
+def collect_redaction_literals(seat_cfg: dict[str, Any], child_env: dict[str, str]) -> list[str]:
+    """Broad set for diagnostics: every credential literal plus all explicit `seat_cfg.env` values."""
+    found = set(collect_secret_literals(child_env))
+    for ev in (seat_cfg.get("env") or {}).values():
+        sval = str(ev).strip()
+        if len(sval) >= MIN_EXPLICIT_ENV_SECRET_LEN:
+            found.add(sval)
+    return sorted(found)
 
 
 class EgressScriptMissingError(FileNotFoundError):
@@ -210,7 +250,7 @@ def build_true_cli_command(
         argv = [exe, "-p"]
         if model:
             argv.extend(["--model", model])
-        max_turns = str(seat_cfg.get("max_turns") or 8)
+        max_turns = str(seat_cfg.get("max_turns") or DEFAULT_CLAUDE_MAX_TURNS)
         argv.extend([
             "--permission-mode",
             "plan",

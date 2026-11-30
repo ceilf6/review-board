@@ -37,7 +37,7 @@ rb() {
   ```bash
   rb open site/sessions/plans/2026-11-28-theme-switching.md \
     --author-cli claude \
-    --author-model claude-opus-5-5-high \
+    --author-model claude-opus-5-5 \
     --out-of-scope "IE/旧版 Safari;离线态"
   ```
   - 若工作区有尚未 commit 但方案依赖核对的源码改动，追加 `--snapshot worktree`。
@@ -54,7 +54,7 @@ rb() {
   # 评审尚未 commit 的本地改动（仅对本地工作区背书，不为 PR 提交背书）
   rb open --code --snapshot worktree --base HEAD \
     --author-cli claude \
-    --author-model claude-opus-5-5-high
+    --author-model claude-opus-5-5
   ```
 
 `open` 会自动执行隐私扫描并输出 `board_id`、`request_md` 与 `snapshot_worktree`。若首次使用或需核对上下文，可先阅读 `request_md` 确认派发内容。
@@ -68,7 +68,10 @@ rb dispatch <board_id_or_alias>
 ```
 
 - 派发期间你可继续做其他不冲突的工作，或结束当前回合静待后台进程退出自动回调唤醒（等待期间 **0 Token 消耗**）。
-- 默认并行拉起 `codex`（OpenAI）与 `agy`（Google Gemini）；若任一主席位触发限流或异常退出，自动补位拉起替补席 `dsh`（DeepSeek）。
+- 未传 `--seats` 时按 `candidate_seats`（默认 `codex, claude, agy, dsh`）自动选出 2 个与作者**不同 CLI、不同厂商**的主席位：作者 `claude` → `codex + agy`；作者 `agy` → `codex + claude`；作者 `codex` → `claude + agy`；作者 `dsh` → `codex + claude`。替补默认 `dsh`（作者为 `dsh` 时改为 `agy`）。显式 `--seats` 保留同 CLI 席位时一律记为 `peer`，不计入 `code` 模式的跨厂商独立票。
+- **每个席位有自己的时限**（`seats.<key>.timeout_sec`，缺省 `default_seat_timeout_sec`=900s；`agy` 默认 1800s）。席位超时只终止该席位并记 `failure_reason: seat_timeout`；主席位超时、限流或异常退出后，只要整轮剩余时间够替补跑完，就自动补位一次，否则记 `fallback_skipped`。
+- 不传 `--timeout` 时整轮预算按「最慢主席位时限 + 首个替补时限 + 60s」自动推导（默认作者 `claude` 约 46 分钟上限；常态全部交稿即封轮）。显式 `--timeout` 是整轮硬上限，小于席位时限时会输出 `timeout_warnings`。
+- 宿主后台任务若有自身超时，请设得不低于整轮预算（`open` 输出的 `round_budget_sec`）。dispatch 中途退出后直接重跑 `dispatch` 会沿用原截止时间与各席位起点继续；`--retry-failed` 开启新窗口。
 
 ### 3. 唤醒后汇总与逐条裁决（`collect` → 编辑 `verdict.md`）
 

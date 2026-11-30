@@ -149,12 +149,20 @@ A 建讨论区 → 拍快照 → 后台派发 codex（GPT）、agy（Gemini）�
 | 命令 | 做什么 | 幂等性 |
 | --- | --- | --- |
 | `open` | 建讨论区（首次）+ **分配轮次号** + 拍快照 + 隐私扫描 + 组装 `request.md`；`--out-of-scope`、`--expect`、`--join-grace` | 轮次号只在此分配 |
-| `dispatch` | 逐席位启动（启动即校验住宅出口，见 §9）→ 轮询名册直到全终态或 deadline → 退出 | 重跑只补未完成席位 |
+| `dispatch` | 逐席位启动（启动即校验住宅出口，见 §9）→ 轮询名册；单席位到自身时限即终止并补位（§4.1）→ 全终态或整轮 deadline → 退出 | 重跑只补未完成席位，沿用持久化的窗口与席位起点 |
 | `join` | 占席位，返回**提交凭据** + 快照路径 + 契约 + deadline | 同凭据重入返回原席位 |
 | `submit` | 校验契约头 → `.part` → `os.replace` → 持锁改状态为 done | 已 done 需 `--replace` |
 | `collect` | 解析 → `inbox.md` + **按意见 ID 只补缺失的裁决项** | 不覆盖已填裁决 |
 | `check` | 校验阻塞项都有裁决；判定 clean / 可收敛 / 需人工 | 只读 |
 | `close` | 按 `board_id+round` **只结算一次** | 见下 |
+
+### 4.1 选席、席位时限与整轮预算（`scheduling_version: 2`）
+
+- **动态异构选席**：未传 `--seats` 时从 `candidate_seats` 过滤掉与作者同 CLI（席位键、`kind`、`cli` 或 `command` 席位 `argv[0]` 可执行文件名）或同厂商（按生效模型推导）的席位，取前 `default_seat_count` 个。覆盖配置只给 `default_seats` 时退回旧的静态名册。替补从 `fallback_seats` 过滤同源项，被滤空时再从 `candidate_seats` 剩余项递补。同 CLI 席位强制 `independence: peer`（并随 `launch.json` 冻结，接管时不受后续配置变更覆写）。
+- **席位时限**：每次尝试启动前成对采样墙钟与单调钟，`started_epoch`、`seat_deadline_epoch`、`attempt_round_deadline_epoch` 先落盘再 `Popen`。在线按单调钟到点终止（`seat_timeout`）；崩溃接管时按持久化墙钟还原起点与截止；自行退出的尝试用 `<seat_id>.exit.rc` 的 mtime 核验是否晚于截止。不做「无输出空闲超时」：agy 无头模式在结束前不产生任何输出。
+- **整轮预算**：auto 模式为 `max(主席位时限) + 首个替补时限 + 60s`（且不少于 `join_grace`）；显式 `--timeout` 为硬上限，从窗口起点计算；同窗口重入时传入更小的 `--timeout` 会回溯生效，已在原窗口内交稿但晚于新截止的无头尝试会被判为 `deadline_timeout`，交互式交稿则转存入 `late/` 保留。每轮最多补位一次，且只在剩余时间不少于替补时限时补位，否则记 `fallback_skipped`。无 `scheduling_version` 的旧轮次保持旧规则（每次 dispatch 新窗口、剩余 > 5s 即补位）。
+- **离线截止分流**：派发窗口已过 `deadline_epoch` 时，即使 dispatch 进程已退出、尚未写 `sealed`，迟到的 `join`/`submit` 也归入 `late/`。
+- **派发配置快照与脱敏**：生效的 reviewers 配置以 0600 冻结在 `<state_root>/configs/<board_id>/round-NN.dispatch-config.json`（`close` 时删除），重入不受用户配置变更影响。每次尝试从子进程实际环境收集需遮蔽的值（席位 `env`、dsh 密钥文件注入的 `DEEPSEEK_API_KEY`、名称像凭据的环境变量），以 0600 写入该尝试的仓外暂存目录 `<seat_id>.redact.json`；`stderr_tail`、`failure_reason` 与归档日志一律经 `privacy.redact_text`（字面量 + 强规则 + IP）遮蔽。发布的 `reviews/*.md` 正文只遮蔽凭据类字面量（dsh 密钥、名称像凭据的环境变量），不改动评审引用的 IP 或普通词。新尝试的席位时限一律按当前（冻结或显式传入的）配置计算，`--retry-failed --reviewers-config` 调大的时限对重拉生效。
 
 `submit` 是 v1 漏掉的一环：交互式 B 是另一个大模型会话，只告诉它「输出路径」它会直接用自己的 Write 写文件，既不走 `.part` 原子替换，也不改 `round.json` 状态位，A 永远等不到 done。
 
@@ -434,6 +442,6 @@ TRANSPARENT_SHELL_BODIES = frozenset({
 ## 16. 待站主定的四处
 
 1. **技能名** `review-board`。三份评审都认为贴切。定。
-2. **默认名册**：`codex,agy`。`dsh` 做**替补席**（codex/agy 非零退出或限流时补位）；它今天没有住宅出口校验（无 alias），必须按 §9 显式接入。
+2. **默认名册**：按作者自动异构选席（§4.1），作者为 `claude` 时即 `codex,agy`。`dsh` 做**替补席**（主席位超时、非零退出或限流时补位，作者为 `dsh` 时改由 `agy` 替补）；它今天没有住宅出口校验（无 alias），必须按 §9 显式接入。
 3. **收敛默认值**：`--require-clean 1` + `--max-rounds 4`。4 轮到顶是「停止派发转人工」而非「强制结束」。
 4. **`不触达` 留痕**：code 强制进 `cr-summary.md` 的「已知未处理」段，plan 只留 `deferred.md` 不污染方案正文。三份评审都赞同。
