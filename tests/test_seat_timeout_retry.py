@@ -31,6 +31,7 @@ from rb_lib.runners import (  # noqa: E402
     spawn_seat as real_spawn_seat,
 )
 from rb_lib.scheduling import (  # noqa: E402
+    resolve_dispatch_window,
     compute_next_poll_sleep,
     epoch_to_iso,
     compute_round_budget,
@@ -136,6 +137,30 @@ class SchedulingPureFunctionTests(unittest.TestCase):
             "GH_TOKEN": "fx" + "t" * 12,
         }
         self.assertEqual(collect_secret_literals(env), sorted([env["FIXTURE_API_KEY"], env["GH_TOKEN"]]))
+
+    def test_retry_window_budget_keeps_triggered_long_fallback(self) -> None:
+        round_meta = {
+            "scheduling_version": 2,
+            "timeout_mode": "auto",
+            "timeout_sec": 2760,
+            "dispatch_started_epoch": 1000.0,
+            "fallback_triggered": True,
+            "fallback_seats": ["agy"],
+            "seats": [
+                {"seat_key": "codex", "origin": "headless"},
+                {"seat_key": "claude", "origin": "headless"},
+                {"seat_key": "agy", "origin": "headless", "is_fallback": True},
+            ],
+        }
+        window = resolve_dispatch_window(round_meta, self.default_cfg, explicit_timeout=None, retry_failed=True, now_epoch=5000.0)
+        self.assertTrue(window.renewed)
+        self.assertEqual(window.timeout_sec, 1800 + 60)
+        self.assertEqual(window.deadline_epoch, 5000.0 + 1800 + 60)
+        round_meta["fallback_triggered"] = False
+        round_meta["seats"] = round_meta["seats"][:2]
+        round_meta["fallback_seats"] = ["gone", "agy", "dsh"]
+        window2 = resolve_dispatch_window(round_meta, self.default_cfg, explicit_timeout=None, retry_failed=True, now_epoch=5000.0)
+        self.assertEqual(window2.timeout_sec, 900 + 1800 + 60)
 
     def test_bounded_poll_sleep(self) -> None:
         self.assertEqual(compute_next_poll_sleep(30.0, 100.0, [None, 102.5, 160.0]), 2.5)

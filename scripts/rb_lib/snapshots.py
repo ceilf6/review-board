@@ -75,7 +75,7 @@ def state_root_tracked_worktree(state_root: Path) -> Path | None:
     worktree = Path(top.stdout.decode("utf-8", "replace").strip()).resolve()
     # Probe each secret-bearing subtree with a non-hidden file name, one call per path (a multi-path
     # `check-ignore` succeeds if any single path is ignored).
-    for sub in ("configs", "inflight"):
+    for sub in ("configs", "inflight", "egress"):
         probe_file = probe_dir / sub / "probe.json"
         ignored = _run_git(worktree, ["check-ignore", "-q", "--no-index", str(probe_file)])
         if ignored.returncode != 0:

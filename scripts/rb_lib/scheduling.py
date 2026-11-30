@@ -298,10 +298,25 @@ def resolve_dispatch_window(
     else:
         timeout_sec = int(round_meta.get("timeout_sec") or 600)
         if v2 and renewed and mode == "auto":
-            pending_fallbacks = [] if round_meta.get("fallback_triggered") else list(round_meta.get("fallback_seats") or [])
+            seats_cfg = cfg.get("seats") or {}
+            roster_keys = {str(s.get("seat_key")) for s in round_meta.get("seats", [])}
+            triggered_fallbacks = [
+                str(s.get("seat_key"))
+                for s in round_meta.get("seats", [])
+                if s.get("origin") == "headless" and s.get("is_fallback")
+            ]
+            # Only the round's single, not-yet-used fallback still needs budget on top of the primaries.
+            pending_fallbacks = (
+                []
+                if round_meta.get("fallback_triggered")
+                else [k for k in (round_meta.get("fallback_seats") or []) if k in seats_cfg and k not in roster_keys][:1]
+            )
             timeout_sec = compute_round_budget(
                 cfg, primaries, pending_fallbacks, join_grace_sec=float(round_meta.get("join_grace_sec") or 0)
             )
+            # An already-triggered fallback reruns in parallel with the primaries in the new window.
+            for fb_key in triggered_fallbacks:
+                timeout_sec = max(timeout_sec, int(math.ceil(seat_timeout(cfg, fb_key))) + BUDGET_SLACK_SEC)
             budget = timeout_sec
     if v2 and mode == "explicit" and (explicit_timeout is not None or renewed):
         warnings = explicit_timeout_warnings(cfg, primaries, timeout_sec)

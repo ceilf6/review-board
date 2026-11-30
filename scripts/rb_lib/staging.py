@@ -294,7 +294,10 @@ def read_staged_seat_review_readonly(
         return None
     st_rev = sdir_resolved / f"{sid}.md"
     if st_rev.is_file():
-        return st_rev.read_text(encoding="utf-8", errors="replace")
+        return mask_literals(
+            st_rev.read_text(encoding="utf-8", errors="replace"),
+            load_redaction_literals(sdir_resolved, sid, "secret_literals"),
+        )
     return None
 
 
