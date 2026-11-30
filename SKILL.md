@@ -37,7 +37,7 @@ rb() {
   ```bash
   rb open site/sessions/plans/2026-11-28-theme-switching.md \
     --author-cli claude \
-    --author-model claude-opus-5-5-high \
+    --author-model claude-opus-5-5 \
     --out-of-scope "IE/旧版 Safari;离线态"
   ```
   - 若工作区有尚未 commit 但方案依赖核对的源码改动，追加 `--snapshot worktree`。
@@ -54,7 +54,7 @@ rb() {
   # 评审尚未 commit 的本地改动（仅对本地工作区背书，不为 PR 提交背书）
   rb open --code --snapshot worktree --base HEAD \
     --author-cli claude \
-    --author-model claude-opus-5-5-high
+    --author-model claude-opus-5-5
   ```
 
 `open` 会自动执行隐私扫描并输出 `board_id`、`request_md` 与 `snapshot_worktree`。若首次使用或需核对上下文，可先阅读 `request_md` 确认派发内容。

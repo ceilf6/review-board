@@ -63,6 +63,7 @@ from .scheduling import (
     WINDOW_SAME,
     paired_now,
     parse_utc_iso,
+    pending_fallback_keys,
     resolve_dispatch_window,
     seat_timeout,
 )
@@ -96,13 +97,7 @@ def fallback_eligible(seat: dict[str, Any]) -> bool:
 
 
 def _first_valid_fallback(rdata: dict[str, Any], rev_cfg: dict[str, Any]) -> str | None:
-    existing_keys = {s.get("seat_key") for s in rdata.get("seats", [])}
-    for fb_key in rdata.get("fallback_seats") or []:
-        if fb_key in existing_keys:
-            continue
-        if (rev_cfg.get("seats") or {}).get(fb_key):
-            return fb_key
-    return None
+    return next(iter(pending_fallback_keys(rdata, rev_cfg)), None)
 
 
 def _maybe_spawn_fallback_unlocked(
@@ -541,7 +536,6 @@ def _run_dispatch_locked(
             window = resolve_dispatch_window(
                 round_meta, rev_cfg, explicit_timeout=args.timeout, retry_failed=bool(args.retry_failed), now_epoch=now_epoch
             )
-            window_renewed = window.renewed
             window_start_epoch = window.start_epoch
             window_deadline_epoch = window.deadline_epoch
             if window.timeout_mode is not None:
