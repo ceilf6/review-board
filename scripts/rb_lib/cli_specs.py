@@ -47,7 +47,7 @@ def collect_secret_literals(child_env: dict[str, str]) -> list[str]:
         found.add(dsh_key)
     for k, v in child_env.items():
         sval = str(v).strip()
-        if sval and is_credential_env_name(str(k)):
+        if len(sval) >= MIN_EXPLICIT_ENV_SECRET_LEN and is_credential_env_name(str(k)):
             found.add(sval)
     return sorted(found)
 

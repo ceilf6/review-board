@@ -907,4 +907,5 @@ class PublishFailClosedTests(unittest.TestCase):
 
     def test_short_named_credential_is_masked_in_secret_literals(self):
         self.assertIn("seven77", collect_secret_literals({"DB_PASSWORD": "seven77"}))
-        self.assertEqual(collect_secret_literals({"DB_PASSWORD": ""}), [])
+        self.assertIn("pw12", collect_secret_literals({"API_TOKEN": "pw12"}))
+        self.assertEqual(collect_secret_literals({"DB_PASSWORD": "x", "API_TOKEN": ""}), [])
