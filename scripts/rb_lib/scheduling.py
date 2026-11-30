@@ -256,17 +256,26 @@ def dispatch_window_expired(rdata: dict[str, Any], now_epoch: float | None = Non
     return started and dl_iso is not None and now >= dl_iso + LEGACY_ISO_TRUNCATION_TOLERANCE_SEC
 
 
+WINDOW_SAME = "same"  # crash re-entry of the persisted v2 window (possibly with a `--timeout` override)
+WINDOW_RETRY = "retry"  # `--retry-failed` opened a new window
+WINDOW_RENEWED = "renewed"  # first dispatch, or a legacy round (every dispatch opens a new window)
+
+
 @dataclass(frozen=True)
 class DispatchWindow:
     """Resolved window for one `dispatch` invocation (pure result of `resolve_dispatch_window`)."""
 
-    renewed: bool
+    mode: str
     timeout_sec: int
     timeout_mode: str | None
     start_epoch: float
     deadline_epoch: float
-    budget_sec: int | None
     warnings: list[str]
+    launch_allowed: bool  # False when re-entering a window that already expired offline
+
+    @property
+    def renewed(self) -> bool:
+        return self.mode != WINDOW_SAME
 
 
 def round_primary_keys(round_meta: dict[str, Any]) -> list[str]:
@@ -305,7 +314,6 @@ def resolve_dispatch_window(
     v2 = is_scheduling_v2(round_meta)
     renewed = retry_failed or not v2 or not round_meta.get("dispatch_started_epoch")
     mode = round_meta.get("timeout_mode") if v2 else None
-    budget: int | None = None
     warnings: list[str] = []
     primaries = round_primary_keys(round_meta)
     if explicit_timeout is not None:
@@ -327,16 +335,15 @@ def resolve_dispatch_window(
             # An already-triggered fallback reruns in parallel with the primaries in the new window.
             for fb_key in triggered_fallbacks:
                 timeout_sec = max(timeout_sec, int(math.ceil(seat_timeout(cfg, fb_key))) + BUDGET_SLACK_SEC)
-            budget = timeout_sec
     if v2 and mode == "explicit" and (explicit_timeout is not None or renewed):
         warnings = explicit_timeout_warnings(cfg, primaries, timeout_sec, pending_fallback_keys(round_meta, cfg))
     start = now_epoch if renewed else float(round_meta["dispatch_started_epoch"])
     return DispatchWindow(
-        renewed=renewed,
+        mode=WINDOW_RETRY if retry_failed else (WINDOW_RENEWED if renewed else WINDOW_SAME),
         timeout_sec=timeout_sec,
         timeout_mode=mode,
         start_epoch=start,
         deadline_epoch=start + timeout_sec,
-        budget_sec=budget,
         warnings=warnings,
+        launch_allowed=now_epoch < start + timeout_sec,
     )

@@ -58,6 +58,9 @@ from .scheduling import (
     epoch_to_iso,
     is_same_cli_seat,
     is_scheduling_v2,
+    WINDOW_RENEWED,
+    WINDOW_RETRY,
+    WINDOW_SAME,
     paired_now,
     parse_utc_iso,
     resolve_dispatch_window,
@@ -155,11 +158,6 @@ def _maybe_spawn_fallback_unlocked(
     launch_fn(fb_rec)
 
 
-WINDOW_SAME = "same"  # crash re-entry of the persisted v2 window (possibly with a `--timeout` override)
-WINDOW_RETRY = "retry"  # `--retry-failed` opened a new window
-WINDOW_RENEWED = "renewed"  # first dispatch, or a legacy round (every dispatch opens a new window)
-
-
 @dataclass(frozen=True)
 class WindowBinding:
     """How running attempts relate to the dispatch window computed for this invocation."""
@@ -217,9 +215,6 @@ def _recover_running_seat(
     if now_epoch is None or now_mono is None:
         now_epoch, now_mono = paired_now()
 
-    def _relaunch(target: dict[str, Any]) -> None:
-        launch_fn(target)  # a failed relaunch is picked up by the caller's roster-wide fallback scan
-
     retry_failed = binding.mode == WINDOW_RETRY
     launch_allowed = binding.launch_allowed
     binding.bind_before_classification(srec)
@@ -230,7 +225,7 @@ def _recover_running_seat(
         srec["staged_dir"] = None
         srec["pid"] = None
         if retry_failed and launch_allowed:
-            _relaunch(srec)
+            launch_fn(srec)
         else:
             srec["status"] = "failed"
             srec["parse_state"] = "incomplete"
@@ -286,7 +281,7 @@ def _recover_running_seat(
             )
             seats_list[idx] = finalized
             if retry_failed and launch_allowed:
-                _relaunch(finalized)
+                launch_fn(finalized)
             return
         invalid_md = adopted.stage_dir / f"{srec['seat_id']}.invalid.md"
         was_spawned = adopted.exit_rc_file.is_file() or adopted.alive_lock_file.exists() or any(
@@ -310,7 +305,7 @@ def _recover_running_seat(
             seats_list[idx] = finalized
             if finalized.get("status") != "done":
                 if retry_failed and launch_allowed:
-                    _relaunch(finalized)
+                    launch_fn(finalized)
             return
         shutil.rmtree(sdir_valid, ignore_errors=True)
         srec["staged_dir"] = None
@@ -319,7 +314,7 @@ def _recover_running_seat(
         # Interrupted before fork and the window already expired: leave it for the forced deadline seal.
         srec["status"] = "pending"
         return
-    _relaunch(srec)
+    launch_fn(srec)
 
 
 def _load_dispatch_reviewers_config(
@@ -564,10 +559,10 @@ def _run_dispatch_locked(
             round_meta["deadline_epoch"] = window_deadline_epoch
             round_meta["deadline"] = epoch_to_iso(window_deadline_epoch, millis=False)
             binding = WindowBinding(
-                mode=WINDOW_RETRY if args.retry_failed else (WINDOW_RENEWED if window_renewed else WINDOW_SAME),
+                mode=window.mode,
                 deadline_epoch=window_deadline_epoch,
                 legacy_prev_deadline_epoch=legacy_prev_deadline,
-                launch_allowed=now_epoch < window_deadline_epoch,
+                launch_allowed=window.launch_allowed,
             )
             # Re-entering a window that already expired offline must not spawn anything new.
             launch_allowed = binding.launch_allowed
