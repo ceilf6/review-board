@@ -201,6 +201,41 @@ class AutoRetryDispatchTests(unittest.TestCase):
         self.assertEqual(rdata["seats"][1]["status"], "done")
         self.assertEqual([s["seat_key"] for s in rdata["seats"]], ["bad", "fb"])
 
+    def test_skipped_fallback_keeps_single_slot_across_reentry_and_recovery(self) -> None:
+        cfg = self._cfg({
+            "default_max_retries": 0,
+            "default_seats": ["bad"],
+            "fallback_seats": ["fb_slow", "fb_quick"],
+            "seats": {
+                "bad": self._cmd(self.failer, "gpt-6.2-astra", 1),
+                "fb_slow": self._cmd(self.passer, "deepseek-flash", 60),
+                "fb_quick": self._cmd(self.passer, "gemini-4-carbon-high", 1),
+            },
+        })
+        op = self._open(cfg, "--timeout", "5")
+        self._dispatch(op["board_id"])
+        rdata = self._round(op)
+        fallbacks = [s for s in rdata["seats"] if s.get("is_fallback")]
+        self.assertEqual([s["seat_key"] for s in fallbacks], ["fb_slow"])
+        self.assertEqual(fallbacks[0]["status"], "skipped")
+
+        # Crash re-entry: the placeholder still owns the single fallback slot, so fb_quick is never promoted.
+        rfile = Path(op["board_dir"]) / "round-01/round.json"
+        rdata = json.loads(rfile.read_text(encoding="utf-8"))
+        rdata.update({"sealed": False, "sealed_at": None, "consumed_by": None})
+        rfile.write_text(json.dumps(rdata), encoding="utf-8")
+        self._dispatch(op["board_id"])
+        rdata = self._round(op)
+        self.assertEqual([s["seat_key"] for s in rdata["seats"]], ["bad", "fb_slow"])
+        self.assertFalse(rdata["fallback_triggered"])
+
+        # A wider window revives exactly the same slot and marks the round's single fallback as consumed.
+        self._dispatch(op["board_id"], "--retry-failed", "--timeout", "120")
+        rdata = self._round(op)
+        self.assertEqual([s["seat_key"] for s in rdata["seats"]], ["bad", "fb_slow"])
+        self.assertEqual(rdata["seats"][1]["status"], "done")
+        self.assertTrue(rdata["fallback_triggered"])
+
     def test_deadline_kill_still_archives_the_attempt(self) -> None:
         cfg = self._cfg({
             "default_max_retries": 0,

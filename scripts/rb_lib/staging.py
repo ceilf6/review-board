@@ -463,7 +463,9 @@ def try_seal_round(
                     s["parse_state"] = "incomplete"
                     s["failure_reason"] = "deadline_timeout"
                     s["finished_at"] = utc_now_iso()
-                    archive_attempt(s)
+                    archived_ids = {a.get("attempt_id") for a in s.get("attempts") or []}
+                    if s.get("attempt_id") not in archived_ids:
+                        archive_attempt(s)
             publish_persisted_staged_seats(round_dir, seats, state_root)
             rdata["sealed"] = True
             rdata["sealed_at"] = utc_now_iso()

@@ -102,7 +102,7 @@ def _remaining_window_sec(rdata: dict[str, Any], now_epoch: float) -> float:
 def fallback_eligible(seat: dict[str, Any]) -> bool:
     """A finished failure that may trigger the round's single fallback (never after a window-deadline kill)."""
     return (
-        seat.get("status") != RETRYING_STATUS
+        seat.get("status") not in (RETRYING_STATUS, "skipped")
         and should_trigger_fallback(seat)
         and seat.get("failure_reason") != "deadline_timeout"
     )
@@ -123,6 +123,9 @@ def _maybe_spawn_fallback_unlocked(
 ) -> None:
     """Launch at most one fallback seat per round, only if the remaining window can fit its timeout."""
     if rdata.get("sealed") or rdata.get("fallback_triggered"):
+        return
+    if any(s.get("is_fallback") for s in rdata.get("seats", [])):
+        # The round's single fallback slot is already consumed (running, done, or budget-skipped placeholder).
         return
     fb_key = _first_valid_fallback(rdata, rev_cfg)
     if fb_key is None:
@@ -392,11 +395,10 @@ def _recover_running_seat(
                 round_num=round_num,
             )
             seats_list[idx] = finalized
-            if finalized.get("status") != "done":
-                if settle_fn is not None:
-                    settle_fn(finalized, allow_retry=not retry_failed)
-                if retry_failed and launch_allowed:
-                    launch_fn(finalized)
+            if settle_fn is not None:
+                settle_fn(finalized, allow_retry=not retry_failed)
+            if finalized.get("status") != "done" and retry_failed and launch_allowed:
+                launch_fn(finalized)
             return
         shutil.rmtree(sdir_valid, ignore_errors=True)
         srec["staged_dir"] = None
@@ -720,11 +722,7 @@ def _run_dispatch_locked(
             now_epoch, now_mono = paired_now()
             if args.retry_failed:
                 for srec in round_meta.get("seats", []):
-                    if srec.get("status") == "skipped" and srec.get("failure_reason") == INSUFFICIENT_BUDGET:
-                        srec["status"] = "pending"
-                        srec["parse_state"] = None
-                        srec.pop("failure_reason", None)
-                    elif srec.get("origin") == "headless" and srec.get("status") in RETRYABLE_FAILURE_STATUSES | {RETRYING_STATUS}:
+                    if srec.get("origin") == "headless" and srec.get("status") in RETRYABLE_FAILURE_STATUSES | {RETRYING_STATUS}:
                         srec["auto_retries_used"] = 0
                         srec.pop("retry_skipped", None)
                 round_meta["sealed"] = False
@@ -745,6 +743,18 @@ def _run_dispatch_locked(
             if is_scheduling_v2(round_meta):
                 # Always mirror the effective window so hosts sizing their background timeout never read a stale value.
                 round_meta["round_budget_sec"] = window.timeout_sec
+            if args.retry_failed:
+                for srec in round_meta.get("seats", []):
+                    if srec.get("status") != "skipped" or srec.get("failure_reason") != INSUFFICIENT_BUDGET:
+                        continue
+                    if window_deadline_epoch - now_epoch < seat_timeout(rev_cfg, str(srec.get("seat_key") or "")):
+                        continue
+                    srec["status"] = "pending"
+                    srec["parse_state"] = None
+                    srec.pop("failure_reason", None)
+                    # Reviving consumes the round's single fallback slot; later primary failures must not add another.
+                    round_meta["fallback_triggered"] = True
+                    round_meta.pop("fallback_skipped", None)
             if window.timeout_mode == "explicit" and (args.timeout is not None or window.renewed):
                 round_meta["timeout_warnings"] = window.warnings
                 for warn in window.warnings:
