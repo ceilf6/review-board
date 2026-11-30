@@ -175,12 +175,8 @@ def _positive_number(raw: Any) -> float | None:
     return val
 
 
-def seat_timeout(cfg: dict[str, Any], seat_key: str, seat_rec: dict[str, Any] | None = None) -> float:
-    """Per-seat wall-clock limit: persisted record value, then seat config, then global default."""
-    if seat_rec is not None:
-        persisted = _positive_number(seat_rec.get("timeout_sec"))
-        if persisted is not None:
-            return persisted
+def seat_timeout(cfg: dict[str, Any], seat_key: str) -> float:
+    """Per-seat wall-clock limit from the given config: seat `timeout_sec`, then the global default."""
     seat_cfg = (cfg.get("seats") or {}).get(seat_key) or {}
     for raw in (seat_cfg.get("timeout_sec"), cfg.get("default_seat_timeout_sec")):
         val = _positive_number(raw)
@@ -204,12 +200,24 @@ def compute_round_budget(
     return int(math.ceil(max(primary_budget + fallback_budget, grace))) + BUDGET_SLACK_SEC
 
 
-def explicit_timeout_warnings(cfg: dict[str, Any], primaries: Iterable[str], timeout_sec: float) -> list[str]:
+def explicit_timeout_warnings(
+    cfg: dict[str, Any],
+    primaries: Iterable[str],
+    timeout_sec: float,
+    fallbacks: Iterable[str] = (),
+) -> list[str]:
     warnings = []
     for key in primaries:
         t = seat_timeout(cfg, key)
         if t > timeout_sec:
             warnings.append(f"显式 --timeout {int(timeout_sec)}s 小于席位 `{key}` 的时限 {int(t)}s，该席位可能在交稿前被整轮截止终止。")
+    fb_list = list(fallbacks)
+    if fb_list:
+        t = seat_timeout(cfg, fb_list[0])
+        if t > timeout_sec:
+            warnings.append(
+                f"显式 --timeout {int(timeout_sec)}s 小于替补席位 `{fb_list[0]}` 的时限 {int(t)}s，主席位失败时补位不会触发（记 fallback_skipped）。"
+            )
     return warnings
 
 
@@ -269,6 +277,15 @@ def round_primary_keys(round_meta: dict[str, Any]) -> list[str]:
     ]
 
 
+def pending_fallback_keys(round_meta: dict[str, Any], cfg: dict[str, Any]) -> list[str]:
+    """The round's single, not-yet-used fallback (first valid key not already on the roster), if any."""
+    if round_meta.get("fallback_triggered"):
+        return []
+    seats_cfg = cfg.get("seats") or {}
+    roster_keys = {str(s.get("seat_key")) for s in round_meta.get("seats", [])}
+    return [k for k in (round_meta.get("fallback_seats") or []) if k in seats_cfg and k not in roster_keys][:1]
+
+
 def resolve_dispatch_window(
     round_meta: dict[str, Any],
     cfg: dict[str, Any],
@@ -298,28 +315,21 @@ def resolve_dispatch_window(
     else:
         timeout_sec = int(round_meta.get("timeout_sec") or 600)
         if v2 and renewed and mode == "auto":
-            seats_cfg = cfg.get("seats") or {}
-            roster_keys = {str(s.get("seat_key")) for s in round_meta.get("seats", [])}
             triggered_fallbacks = [
                 str(s.get("seat_key"))
                 for s in round_meta.get("seats", [])
                 if s.get("origin") == "headless" and s.get("is_fallback")
             ]
             # Only the round's single, not-yet-used fallback still needs budget on top of the primaries.
-            pending_fallbacks = (
-                []
-                if round_meta.get("fallback_triggered")
-                else [k for k in (round_meta.get("fallback_seats") or []) if k in seats_cfg and k not in roster_keys][:1]
-            )
             timeout_sec = compute_round_budget(
-                cfg, primaries, pending_fallbacks, join_grace_sec=float(round_meta.get("join_grace_sec") or 0)
+                cfg, primaries, pending_fallback_keys(round_meta, cfg), join_grace_sec=float(round_meta.get("join_grace_sec") or 0)
             )
             # An already-triggered fallback reruns in parallel with the primaries in the new window.
             for fb_key in triggered_fallbacks:
                 timeout_sec = max(timeout_sec, int(math.ceil(seat_timeout(cfg, fb_key))) + BUDGET_SLACK_SEC)
             budget = timeout_sec
     if v2 and mode == "explicit" and (explicit_timeout is not None or renewed):
-        warnings = explicit_timeout_warnings(cfg, primaries, timeout_sec)
+        warnings = explicit_timeout_warnings(cfg, primaries, timeout_sec, pending_fallback_keys(round_meta, cfg))
     start = now_epoch if renewed else float(round_meta["dispatch_started_epoch"])
     return DispatchWindow(
         renewed=renewed,

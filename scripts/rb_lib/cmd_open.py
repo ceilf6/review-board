@@ -594,7 +594,7 @@ def cmd_open(args: argparse.Namespace) -> int:
             if args.timeout is not None:
                 timeout_mode = "explicit"
                 timeout_sec = int(args.timeout)
-                timeout_warnings = explicit_timeout_warnings(rev_cfg, seat_names, timeout_sec)
+                timeout_warnings = explicit_timeout_warnings(rev_cfg, seat_names, timeout_sec, fallback_names)
             else:
                 timeout_mode = "auto"
                 timeout_sec = compute_round_budget(rev_cfg, seat_names, fallback_names, join_grace_sec=join_grace)

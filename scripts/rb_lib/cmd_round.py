@@ -200,7 +200,6 @@ def _recover_running_seat(
     dispatch_start: float,
     binding: WindowBinding,
     active_procs: dict[str, RunningSeat],
-    recovered_failures: list[dict[str, Any]],
     launch_fn: Any,
     now_epoch: float | None = None,
     now_mono: float | None = None,
@@ -219,9 +218,7 @@ def _recover_running_seat(
         now_epoch, now_mono = paired_now()
 
     def _relaunch(target: dict[str, Any]) -> None:
-        launch_fn(target)
-        if target.get("status") in FAILURE_SEAT_STATUSES:
-            recovered_failures.append(target)
+        launch_fn(target)  # a failed relaunch is picked up by the caller's roster-wide fallback scan
 
     retry_failed = binding.mode == WINDOW_RETRY
     launch_allowed = binding.launch_allowed
@@ -239,7 +236,6 @@ def _recover_running_seat(
             srec["parse_state"] = "incomplete"
             srec["failure_reason"] = "invalid_staged_dir"
             srec["finished_at"] = utc_now_iso()
-            recovered_failures.append(srec)
         return
 
     if sdir_valid is not None:
@@ -291,8 +287,6 @@ def _recover_running_seat(
             seats_list[idx] = finalized
             if retry_failed and launch_allowed:
                 _relaunch(finalized)
-            else:
-                recovered_failures.append(finalized)
             return
         invalid_md = adopted.stage_dir / f"{srec['seat_id']}.invalid.md"
         was_spawned = adopted.exit_rc_file.is_file() or adopted.alive_lock_file.exists() or any(
@@ -317,8 +311,6 @@ def _recover_running_seat(
             if finalized.get("status") != "done":
                 if retry_failed and launch_allowed:
                     _relaunch(finalized)
-                else:
-                    recovered_failures.append(finalized)
             return
         shutil.rmtree(sdir_valid, ignore_errors=True)
         srec["staged_dir"] = None
@@ -559,8 +551,9 @@ def _run_dispatch_locked(
             window_deadline_epoch = window.deadline_epoch
             if window.timeout_mode is not None:
                 round_meta["timeout_mode"] = window.timeout_mode
-            if window.budget_sec is not None:
-                round_meta["round_budget_sec"] = window.budget_sec
+            if is_scheduling_v2(round_meta):
+                # Always mirror the effective window so hosts sizing their background timeout never read a stale value.
+                round_meta["round_budget_sec"] = window.timeout_sec
             if window.timeout_mode == "explicit" and (args.timeout is not None or window.renewed):
                 round_meta["timeout_warnings"] = window.warnings
                 for warn in window.warnings:
@@ -579,7 +572,6 @@ def _run_dispatch_locked(
             # Re-entering a window that already expired offline must not spawn anything new.
             launch_allowed = binding.launch_allowed
 
-            recovered_failures: list[dict[str, Any]] = []
             seats_list = round_meta.get("seats", [])
             for idx, srec in enumerate(seats_list):
                 if srec.get("origin") != "headless":
@@ -597,7 +589,6 @@ def _run_dispatch_locked(
                         dispatch_start=now_mono - (now_epoch - window_start_epoch),
                         binding=binding,
                         active_procs=active_procs,
-                        recovered_failures=recovered_failures,
                         launch_fn=lambda sr: _launch_seat_record(sr, round_meta),
                         now_epoch=now_epoch,
                         now_mono=now_mono,
@@ -611,8 +602,6 @@ def _run_dispatch_locked(
                     continue
                 if st == "pending" or (args.retry_failed and st in RETRYABLE_FAILURE_STATUSES):
                     _launch_seat_record(srec, round_meta)
-                    if srec.get("status") in FAILURE_SEAT_STATUSES:
-                        recovered_failures.append(srec)
 
             # Consider every failed headless seat on the roster, including failures persisted before a crash.
             if launch_allowed and any(s.get("origin") == "headless" and fallback_eligible(s) for s in seats_list):
