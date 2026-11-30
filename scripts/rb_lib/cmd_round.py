@@ -25,6 +25,7 @@ from .locks import (
     utc_now_iso,
 )
 from .privacy import redact_text
+from .staging import redact_stage_text
 from .runners import (
     RETRYABLE_FAILURE_STATUSES,
     EgressScriptMissingError,
@@ -226,6 +227,11 @@ def _retroactively_cap_done_seat_if_past_deadline(
                         "submitted_at": srec.get("finished_at") or utc_now_iso(),
                     })
                 rdata["late_submissions"] = late_subs
+            else:
+                logs_dir = round_dir / "logs"
+                logs_dir.mkdir(parents=True, exist_ok=True)
+                body = redact_stage_text(staged_md.read_text(encoding="utf-8", errors="replace"), sdir, sid)
+                atomic_write_text(logs_dir / f"{sid}.timed_out.md", body.rstrip() + "\n", mode=0o600)
             try:
                 staged_md.unlink()
             except OSError:

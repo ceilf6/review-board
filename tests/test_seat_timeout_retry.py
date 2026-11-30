@@ -802,6 +802,9 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
         self.assertEqual([s["failure_reason"] for s in rdata["seats"]], ["deadline_timeout", "deadline_timeout"])
         self.assertEqual(rdata["seal_reason"], "deadline")
         self.assertFalse((Path(op["board_dir"]) / "round-01/reviews/seat-01.md").exists())
+        archived = Path(op["board_dir"]) / "round-01/logs/seat-01.timed_out.md"
+        self.assertTrue(archived.is_file())
+        self.assertIn("## 结论", archived.read_text(encoding="utf-8"))
 
     def test_round2_cr_regressions_command_argv_pem_block_ignore_probe_and_frozen_spec(self) -> None:
         # 1. R1: command seat argv[0] matching author_cli is filtered in auto selection and marked peer when explicit
@@ -890,8 +893,6 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
         self.assertEqual(len(rdata["late_submissions"]), 1)
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class PublishFailClosedTests(unittest.TestCase):
@@ -909,3 +910,7 @@ class PublishFailClosedTests(unittest.TestCase):
         self.assertIn("seven77", collect_secret_literals({"DB_PASSWORD": "seven77"}))
         self.assertIn("pw12", collect_secret_literals({"API_TOKEN": "pw12"}))
         self.assertEqual(collect_secret_literals({"DB_PASSWORD": "x", "API_TOKEN": ""}), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
