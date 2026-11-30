@@ -25,6 +25,7 @@ from .locks import (
     utc_now_iso,
 )
 from .privacy import redact_text
+from .retry import INSUFFICIENT_BUDGET, RETRYING_STATUS, archive_attempt, decide_retry
 from .staging import redact_stage_text
 from .runners import (
     RETRYABLE_FAILURE_STATUSES,
@@ -76,6 +77,12 @@ __all__ = ["cmd_open", "cmd_dispatch", "cmd_join", "cmd_submit", "detect_author_
 
 
 STALE_ATTEMPT_FIELDS = (
+    "egress_transient",
+    "retry_not_before",
+    "retry_not_before_epoch",
+    "retry_skipped",
+    "last_failure",
+    "non_retryable",
     "exit_code",
     "failure_reason",
     "finished_at",
@@ -94,7 +101,11 @@ def _remaining_window_sec(rdata: dict[str, Any], now_epoch: float) -> float:
 
 def fallback_eligible(seat: dict[str, Any]) -> bool:
     """A finished failure that may trigger the round's single fallback (never after a window-deadline kill)."""
-    return should_trigger_fallback(seat) and seat.get("failure_reason") != "deadline_timeout"
+    return (
+        seat.get("status") not in (RETRYING_STATUS, "skipped")
+        and should_trigger_fallback(seat)
+        and seat.get("failure_reason") != "deadline_timeout"
+    )
 
 
 def _first_valid_fallback(rdata: dict[str, Any], rev_cfg: dict[str, Any]) -> str | None:
@@ -122,6 +133,24 @@ def _maybe_spawn_fallback_unlocked(
     if v2:
         required = seat_timeout(rev_cfg, fb_key)
         if remaining < required:
+            fb_cfg = rev_cfg["seats"][fb_key]
+            seats_list = rdata.get("seats", [])
+            seats_list.append(
+                build_seat_record(
+                    seat_id=f"seat-{len(seats_list) + 1:02d}",
+                    seat_key=fb_key,
+                    display_name=f"{fb_key}(fallback)",
+                    origin="headless",
+                    model=fb_cfg.get("model"),
+                    author_vendor=author_vendor,
+                    egress=str(fb_cfg.get("egress") or "run_with_proxy"),
+                    delivered=rdata.get("delivered_default") or "full",
+                    is_fallback=True,
+                    same_cli=is_same_cli_seat(fb_key, fb_cfg, author_cli),
+                    extra={"timeout_sec": required, "status": "skipped", "parse_state": "incomplete", "failure_reason": "insufficient_budget"},
+                )
+            )
+            rdata["seats"] = seats_list
             rdata["fallback_skipped"] = {
                 "seat_key": fb_key,
                 "reason": "insufficient_budget",
@@ -259,6 +288,7 @@ def _recover_running_seat(
     now_epoch: float | None = None,
     now_mono: float | None = None,
     same_cli_fn: Any = None,
+    settle_fn: Any = None,
 ) -> None:
     """Adopt a live orphan seat, finalize a terminated orphan seat, or relaunch if interrupted before fork.
 
@@ -337,11 +367,13 @@ def _recover_running_seat(
                 timeout_reason=min(exceeded)[1],  # the earliest exceeded deadline is the one that applied
             )
             seats_list[idx] = finalized
+            if settle_fn is not None:
+                settle_fn(finalized, allow_retry=not retry_failed)
             if retry_failed and launch_allowed:
                 launch_fn(finalized)
             return
         invalid_md = adopted.stage_dir / f"{srec['seat_id']}.invalid.md"
-        was_spawned = adopted.exit_rc_file.is_file() or adopted.alive_lock_file.exists() or any(
+        was_spawned = adopted.exit_rc_file.is_file() or adopted.pgid_file.is_file() or any(
             p.is_file() and p.stat().st_size > 0
             for p in (
                 adopted.staged_review,
@@ -360,9 +392,10 @@ def _recover_running_seat(
                 round_num=round_num,
             )
             seats_list[idx] = finalized
-            if finalized.get("status") != "done":
-                if retry_failed and launch_allowed:
-                    launch_fn(finalized)
+            if settle_fn is not None:
+                settle_fn(finalized, allow_retry=not retry_failed)
+            if finalized.get("status") != "done" and retry_failed and launch_allowed:
+                launch_fn(finalized)
             return
         shutil.rmtree(sdir_valid, ignore_errors=True)
         srec["staged_dir"] = None
@@ -496,7 +529,12 @@ def _run_dispatch_locked(
 
     active_procs: dict[str, RunningSeat] = {}
 
-    def _launch_seat_record(srec: dict[str, Any], persist_rdata: dict[str, Any] | None = None) -> None:
+    def _admit_and_launch_seat_unlocked(srec: dict[str, Any], persist_rdata: dict[str, Any] | None = None) -> None:
+        """Single admission point for every launch: first dispatch, retry relaunch, fallback, and crash re-entry.
+
+        The hard round-deadline gate lives here; call-site gates (`_launch_due_retries` retry budget,
+        `_maybe_spawn_fallback_unlocked` fallback budget) decide whether a seat is even offered to it.
+        """
         # Re-check hard round deadline right before allocating a stage dir so slow prior recovery never over-spawns.
         attempt_epoch, attempt_mono = paired_now()
         dl_cap = as_epoch((persist_rdata or {}).get("deadline_epoch"))
@@ -508,9 +546,15 @@ def _run_dispatch_locked(
         skey = srec.get("seat_key") or srec["display_name"]
         scfg = rev_cfg.get("seats", {}).get(skey)
         if not scfg:
+            for stale in STALE_ATTEMPT_FIELDS:
+                srec.pop(stale, None)
             srec["status"] = "failed"
             srec["parse_state"] = "incomplete"
+            srec["non_retryable"] = True
             srec["failure_reason"] = f"missing seat config: {skey}"
+            srec["finished_at"] = utc_now_iso()
+            srec["attempt_id"] = f"cfgerr-{len(srec.get('attempts') or []) + 1}"
+            archive_attempt(srec)
             if persist_rdata is not None:
                 atomic_write_json(round_file, persist_rdata)
             return
@@ -566,15 +610,80 @@ def _run_dispatch_locked(
             srec["staged_dir"] = None
             srec["status"] = "blocked:egress"
             srec["parse_state"] = "incomplete"
+            srec["non_retryable"] = True
             srec["failure_reason"] = redact_text(str(exc))
+            archive_attempt(srec)
         except Exception as exc:
             shutil.rmtree(stage_dir, ignore_errors=True)
             srec["staged_dir"] = None
             srec["status"] = "failed"
             srec["parse_state"] = "incomplete"
+            # Startup failures never retry: the launcher already handed over to the fallback slot.
+            srec["non_retryable"] = True
             srec["failure_reason"] = redact_text(str(exc))
+            archive_attempt(srec)
+        srec.pop("retry_not_before", None)
+        srec.pop("retry_not_before_epoch", None)
         if persist_rdata is not None:
             atomic_write_json(round_file, persist_rdata)
+
+    def _settle_finalized(srec: dict[str, Any], *, allow_retry: bool) -> None:
+        """Archive the finished attempt and either park the seat in backoff or leave it for fallback."""
+        archive_attempt(srec)
+        if not allow_retry:
+            return
+        now_epoch = time.time()
+        decision = decide_retry(srec, rev_cfg, scheduling_v2=v2, now_epoch=now_epoch, deadline_epoch=window_deadline_epoch)
+        if decision.retry:
+            not_before = now_epoch + decision.backoff_sec
+            srec["auto_retries_used"] = int(srec.get("auto_retries_used") or 0) + 1
+            srec["last_failure"] = {"status": srec.get("status"), "failure_reason": srec.get("failure_reason")}
+            srec["status"] = RETRYING_STATUS
+            srec["retry_not_before_epoch"] = not_before
+            srec["retry_not_before"] = epoch_to_iso(not_before)
+        elif decision.reason == INSUFFICIENT_BUDGET:
+            srec["retry_skipped"] = INSUFFICIENT_BUDGET
+
+    def _release_retry_plan(srec: dict[str, Any], reason: str, failure_reason: Any) -> None:
+        """A planned retry that will not run: restore the previous failure without faking a used retry."""
+        last = srec.get("last_failure") or {}
+        srec["status"] = last.get("status") or "failed"
+        srec["failure_reason"] = last.get("failure_reason") or failure_reason
+        srec["retry_skipped"] = reason
+        srec.pop("retry_not_before", None)
+        srec.pop("retry_not_before_epoch", None)
+        srec["auto_retries_used"] = max(0, int(srec.get("auto_retries_used") or 0) - 1)
+
+    def _launch_due_retries() -> float | None:
+        """Relaunch backoff seats that are due; return the earliest still-pending `retry_not_before` epoch."""
+        now_epoch = time.time()
+        next_epoch: float | None = None
+        with board_lock(board_dir):
+            rdata = read_json(round_file)
+            due = []
+            for s in rdata.get("seats", []):
+                if s.get("status") != RETRYING_STATUS:
+                    continue
+                nb = as_epoch(s.get("retry_not_before_epoch"))
+                if nb is None or nb <= now_epoch:
+                    due.append(s)
+                elif next_epoch is None or nb < next_epoch:
+                    next_epoch = nb
+            if not due:
+                return next_epoch
+            for srec in due:
+                skey = srec.get("seat_key")
+                if skey not in (rev_cfg.get("seats") or {}):
+                    _release_retry_plan(srec, "seat_config_missing", srec.get("failure_reason") or "missing seat config")
+                elif window_deadline_epoch - now_epoch < seat_timeout(rev_cfg, skey):
+                    _release_retry_plan(srec, INSUFFICIENT_BUDGET, srec.get("failure_reason"))
+                else:
+                    _admit_and_launch_seat_unlocked(srec, rdata)
+            if any(fallback_eligible(s) for s in rdata.get("seats", [])):
+                _maybe_spawn_fallback_unlocked(
+                    rdata, rev_cfg, author_vendor, lambda sr: _admit_and_launch_seat_unlocked(sr, rdata), author_cli=author_cli
+                )
+            atomic_write_json(round_file, rdata)
 
     was_already_sealed = False
     now_epoch, now_mono = paired_now()
@@ -609,6 +718,10 @@ def _run_dispatch_locked(
             global_rwp = rev_cfg.get("rwp_script")
             now_epoch, now_mono = paired_now()
             if args.retry_failed:
+                for srec in round_meta.get("seats", []):
+                    if srec.get("origin") == "headless" and srec.get("status") in RETRYABLE_FAILURE_STATUSES | {RETRYING_STATUS}:
+                        srec["auto_retries_used"] = 0
+                        srec.pop("retry_skipped", None)
                 round_meta["sealed"] = False
                 round_meta["sealed_at"] = None
                 round_meta["consumed_by"] = None
@@ -627,6 +740,18 @@ def _run_dispatch_locked(
             if is_scheduling_v2(round_meta):
                 # Always mirror the effective window so hosts sizing their background timeout never read a stale value.
                 round_meta["round_budget_sec"] = window.timeout_sec
+            if args.retry_failed:
+                for srec in round_meta.get("seats", []):
+                    if srec.get("status") != "skipped" or srec.get("failure_reason") != INSUFFICIENT_BUDGET:
+                        continue
+                    if window_deadline_epoch - now_epoch < seat_timeout(rev_cfg, str(srec.get("seat_key") or "")):
+                        continue
+                    srec["status"] = "pending"
+                    srec["parse_state"] = None
+                    srec.pop("failure_reason", None)
+                    # Reviving consumes the round's single fallback slot; later primary failures must not add another.
+                    round_meta["fallback_triggered"] = True
+                    round_meta.pop("fallback_skipped", None)
             if window.timeout_mode == "explicit" and (args.timeout is not None or window.renewed):
                 round_meta["timeout_warnings"] = window.warnings
                 for warn in window.warnings:
@@ -673,19 +798,20 @@ def _run_dispatch_locked(
                         dispatch_start=now_mono - (now_epoch - window_start_epoch),
                         binding=binding,
                         active_procs=active_procs,
-                        launch_fn=lambda sr: _launch_seat_record(sr, round_meta),
+                        launch_fn=lambda sr: _admit_and_launch_seat_unlocked(sr, round_meta),
                         now_epoch=now_epoch,
                         now_mono=now_mono,
                         same_cli_fn=lambda sr: is_same_cli_seat(
                             str(sr.get("seat_key") or ""), (rev_cfg.get("seats") or {}).get(sr.get("seat_key")) or {}, author_cli
                         ),
+                        settle_fn=_settle_finalized,
                     )
                     continue
 
                 if not launch_allowed:
                     continue
-                if st == "pending" or (args.retry_failed and st in RETRYABLE_FAILURE_STATUSES):
-                    _launch_seat_record(srec, round_meta)
+                if st == "pending" or (args.retry_failed and st in RETRYABLE_FAILURE_STATUSES | {RETRYING_STATUS}):
+                    _admit_and_launch_seat_unlocked(srec, round_meta)
 
             # Consider every failed headless seat on the roster, including failures persisted before a crash.
             if launch_allowed and any(s.get("origin") == "headless" and fallback_eligible(s) for s in seats_list):
@@ -693,7 +819,7 @@ def _run_dispatch_locked(
                     round_meta,
                     rev_cfg,
                     author_vendor,
-                    lambda sr: _launch_seat_record(sr, round_meta),
+                    lambda sr: _admit_and_launch_seat_unlocked(sr, round_meta),
                     author_cli=author_cli,
                 )
 
@@ -741,13 +867,14 @@ def _run_dispatch_locked(
             for idx, s in enumerate(seats_list):
                 if s["seat_id"] in finished_updates:
                     seats_list[idx] = finished_updates[s["seat_id"]]
+                    _settle_finalized(seats_list[idx], allow_retry=not at_deadline)
 
             if not at_deadline and any(fallback_eligible(u) for u in finished_updates.values()):
                 _maybe_spawn_fallback_unlocked(
                     rdata,
                     rev_cfg,
                     author_vendor,
-                    lambda sr: _launch_seat_record(sr, rdata),
+                    lambda sr: _admit_and_launch_seat_unlocked(sr, rdata),
                     author_cli=author_cli,
                 )
 
@@ -755,6 +882,7 @@ def _run_dispatch_locked(
 
     while True:
         _reap_finished(at_deadline=False)
+        next_retry_epoch = _launch_due_retries()
         # Check the window first: re-entering after an offline expiry must seal as `deadline` (the forced path
         # still reports `all_seats_terminal` when the round was genuinely sealable within the window).
         if time.monotonic() < deadline_mono:
@@ -783,7 +911,9 @@ def _run_dispatch_locked(
             compute_next_poll_sleep(
                 poll_interval,
                 time.monotonic(),
-                [r.seat_deadline_mono for r in active_procs.values()] + [deadline_mono],
+                [r.seat_deadline_mono for r in active_procs.values()]
+                + [deadline_mono]
+                + ([time.monotonic() + max(0.0, next_retry_epoch - time.time())] if next_retry_epoch else []),
             )
         )
 

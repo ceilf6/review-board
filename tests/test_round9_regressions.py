@@ -66,6 +66,7 @@ class Round9RegressionTests(unittest.TestCase):
         cfg = self.base / "cfg_fb_int.json"
         cfg.write_text(json.dumps({
             "default_seats": ["codex"],
+            "default_max_retries": 0,
             "fallback_seats": ["dsh"],
             "seats": {
                 "codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(fail_primary)]},
@@ -128,6 +129,7 @@ class Round9RegressionTests(unittest.TestCase):
         cfg = self.base / "cfg_pgid.json"
         cfg.write_text(json.dumps({
             "default_seats": ["codex"],
+            "default_max_retries": 0,
             "fallback_seats": [],
             "seats": {
                 "codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(stubborn)]},
@@ -227,6 +229,7 @@ class Round9RegressionTests(unittest.TestCase):
         cfg = self.base / "cfg_wake_dedupe.json"
         cfg.write_text(json.dumps({
             "default_seats": ["codex_s"],
+            "default_max_retries": 0,
             "fallback_seats": [],
             "seats": {
                 "codex_s": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(passer)]},

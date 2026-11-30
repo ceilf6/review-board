@@ -25,6 +25,7 @@ from .cli_specs import (
     resolve_cli_binary,
 )
 from .locks import atomic_write_json, atomic_write_text, utc_now_iso
+from .retry import is_transient_egress_failure
 from .parser import (
     FAILURE_SEAT_STATUSES,
     RETRYABLE_FAILURE_STATUSES,
@@ -181,6 +182,8 @@ MERGEABLE_TOP_LEVEL_KEYS = (
     "fallback_seats",
     "rwp_script",
     "default_seat_timeout_sec",
+    "default_max_retries",
+    "retry_backoff_sec",
 )
 
 
@@ -440,6 +443,7 @@ def spawn_seat(
         codex_out_part=handle.codex_out_part,
         seat_id=seat_id,
         dsh_patch_file=dsh_patch_file,
+        search_path=child_env.get("PATH"),
     )
 
     dsh_dump_file = stage_dir / f"{seat_id}.dsh-dump.yml"
@@ -638,6 +642,7 @@ def _finalize_finished_seat_unredacted(
         passed_banner = "✓ 住宅代理出口校验通过" in egress_txt
         if not passed_banner:
             seat["egress_verified"] = False
+            seat["egress_transient"] = is_transient_egress_failure(egress_txt)
             # Redact the full log before truncating so a cut can never expose a partial secret literal.
             reason = redact_text(egress_txt.strip(), literals)[-500:] or f"missing residential egress verification banner (rc={rc})"
             return _fail_seat(seat, running, "blocked:egress", reason)

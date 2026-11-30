@@ -14,6 +14,7 @@ import time
 from typing import Any
 
 from .locks import atomic_write_json, atomic_write_text, seal_and_board_lock, utc_now_iso
+from .retry import archive_attempt
 from .parser import TERMINAL_SEAT_STATUSES
 from .privacy import mask_literals, redact_text
 
@@ -462,6 +463,9 @@ def try_seal_round(
                     s["parse_state"] = "incomplete"
                     s["failure_reason"] = "deadline_timeout"
                     s["finished_at"] = utc_now_iso()
+                    archived_ids = {a.get("attempt_id") for a in s.get("attempts") or []}
+                    if s.get("attempt_id") not in archived_ids:
+                        archive_attempt(s)
             publish_persisted_staged_seats(round_dir, seats, state_root)
             rdata["sealed"] = True
             rdata["sealed_at"] = utc_now_iso()

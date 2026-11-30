@@ -100,8 +100,8 @@ class SchedulingPureFunctionTests(unittest.TestCase):
 
     def test_auto_round_budget_default_config(self) -> None:
         prim, fb, _ = select_round_seats(self.default_cfg, explicit_seats=None, no_fallback=False, author_cli="claude", author_vendor="anthropic")
-        # agy 1800s is the slowest primary, plus one dsh fallback (900s) and 60s slack.
-        self.assertEqual(compute_round_budget(self.default_cfg, prim, fb), 1800 + 900 + 60)
+        # agy 1800s is the slowest primary (one automatic retry + 15s backoff), plus one dsh fallback and 60s slack.
+        self.assertEqual(compute_round_budget(self.default_cfg, prim, fb), 1800 * 2 + 15 + 900 + 60)
         self.assertEqual(compute_round_budget(self.default_cfg, prim, [], join_grace_sec=4000.2), 4001 + 60)
 
     def test_parse_utc_iso_z_suffix_and_subsecond(self) -> None:
@@ -154,13 +154,14 @@ class SchedulingPureFunctionTests(unittest.TestCase):
         }
         window = resolve_dispatch_window(round_meta, self.default_cfg, explicit_timeout=None, retry_failed=True, now_epoch=5000.0)
         self.assertTrue(window.renewed)
-        self.assertEqual(window.timeout_sec, 1800 + 60)
-        self.assertEqual(window.deadline_epoch, 5000.0 + 1800 + 60)
+        # codex/claude 各 900s，S2 各留一次自动重试与 15s 退避；已触发的 agy 替补并行跑不额外叠加。
+        self.assertEqual(window.timeout_sec, 900 * 2 + 15 + 60)
+        self.assertEqual(window.deadline_epoch, 5000.0 + 900 * 2 + 15 + 60)
         round_meta["fallback_triggered"] = False
         round_meta["seats"] = round_meta["seats"][:2]
         round_meta["fallback_seats"] = ["gone", "agy", "dsh"]
         window2 = resolve_dispatch_window(round_meta, self.default_cfg, explicit_timeout=None, retry_failed=True, now_epoch=5000.0)
-        self.assertEqual(window2.timeout_sec, 900 + 1800 + 60)
+        self.assertEqual(window2.timeout_sec, 900 * 2 + 15 + 1800 + 60)
 
     def test_bounded_poll_sleep(self) -> None:
         self.assertEqual(compute_next_poll_sleep(30.0, 100.0, [None, 102.5, 160.0]), 2.5)
@@ -190,7 +191,8 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
 
     def _cfg(self, name: str, payload: dict) -> Path:
         path = self.base / name
-        path.write_text(json.dumps(payload), encoding="utf-8")
+        # S1 fixtures describe single-failure semantics; S2 auto-retry is covered by tests/test_auto_retry.py.
+        path.write_text(json.dumps({"default_max_retries": 0, **payload}), encoding="utf-8")
         return path
 
     def _cmd(self, script: Path, model: str, timeout: float, **extra) -> dict:
@@ -280,7 +282,9 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
         res = run_board(["dispatch", op["board_id"], "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
         self.assertEqual(res.returncode, 0, res.stderr)
         rdata = self._round(op)
-        self.assertEqual([s["seat_key"] for s in rdata["seats"]], ["slow", "fast"])
+        self.assertEqual([s["seat_key"] for s in rdata["seats"]], ["slow", "fast", "fb"])
+        self.assertEqual(rdata["seats"][-1]["status"], "skipped")
+        self.assertEqual(rdata["seats"][-1]["failure_reason"], "insufficient_budget")
         self.assertFalse(rdata["fallback_triggered"])
         self.assertEqual(rdata["fallback_skipped"]["reason"], "insufficient_budget")
         self.assertEqual(rdata["fallback_skipped"]["seat_key"], "fb")
@@ -650,7 +654,8 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
         op = self._open(cfg, "--timeout", "5")
         run_board(["dispatch", op["board_id"], "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
         rdata = self._round(op)
-        self.assertEqual([s["seat_key"] for s in rdata["seats"]], ["bad"])
+        self.assertEqual([s["seat_key"] for s in rdata["seats"]], ["bad", "fb_slow"])
+        self.assertEqual(rdata["seats"][-1]["status"], "skipped")
         self.assertEqual(rdata["fallback_skipped"]["seat_key"], "fb_slow")
 
 

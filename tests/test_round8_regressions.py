@@ -65,6 +65,7 @@ class Round8RegressionTests(unittest.TestCase):
         cfg = self.base / "cfg_batch.json"
         cfg.write_text(json.dumps({
             "default_seats": ["s1", "s2"],
+            "default_max_retries": 0,
             "fallback_seats": [],
             "rwp_script": str(rwp),
             "seats": {
@@ -121,6 +122,7 @@ class Round8RegressionTests(unittest.TestCase):
         cfg_retry = self.base / "cfg_retry.json"
         cfg_retry.write_text(json.dumps({
             "default_seats": ["s1"],
+            "default_max_retries": 0,
             "fallback_seats": [],
             "rwp_script": str(rwp),
             "seats": {
@@ -166,6 +168,7 @@ class Round8RegressionTests(unittest.TestCase):
         cfg_rej = self.base / "cfg_dsh_rej.json"
         cfg_rej.write_text(json.dumps({
             "default_seats": ["dsh"],
+            "default_max_retries": 0,
             "fallback_seats": [],
             "rwp_script": str(reject_rwp),
             "seats": {
@@ -210,6 +213,7 @@ class Round8RegressionTests(unittest.TestCase):
         cfg_ok = self.base / "cfg_dsh_ok.json"
         cfg_ok.write_text(json.dumps({
             "default_seats": ["dsh"],
+            "default_max_retries": 0,
             "fallback_seats": [],
             "rwp_script": str(pass_rwp),
             "seats": {

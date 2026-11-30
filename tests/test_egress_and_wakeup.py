@@ -75,6 +75,7 @@ subprocess.run([{sys.executable!r}, {str(BOARD_PY)!r}, 'collect', bid], env=env,
         cfg = self.base / "cfg6.json"
         cfg.write_text(json.dumps({
             "default_seats": ["agy_sim"],
+            "default_max_retries": 0,
             "fallback_seats": [],
             "seats": {"agy_sim": {"kind": "command", "model": "gemini-4-carbon-high", "egress": "none", "argv": [sys.executable, str(passer)]}},
         }), encoding="utf-8")
@@ -136,6 +137,7 @@ subprocess.run([{sys.executable!r}, {str(BOARD_PY)!r}, 'collect', bid], env=env,
         cfg = self.base / "cfg9.json"
         cfg.write_text(json.dumps({
             "default_seats": ["codex"],
+            "default_max_retries": 0,
             "fallback_seats": [],
             "seats": {
                 "codex": {
@@ -187,6 +189,7 @@ subprocess.run([{sys.executable!r}, {str(BOARD_PY)!r}, 'collect', bid], env=env,
         cfg = self.base / "cfg9b.json"
         cfg.write_text(json.dumps({
             "default_seats": ["codex"],
+            "default_max_retries": 0,
             "fallback_seats": [],
             "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "run_with_proxy", "argv": [sys.executable, str(never_cli)]}},
         }), encoding="utf-8")
@@ -281,6 +284,7 @@ open(out_file, 'w', encoding='utf-8').write(f'## 结论: 通过\\n## 快照: {{s
         cfg = self.base / "cfg14.json"
         cfg.write_text(json.dumps({
             "default_seats": ["codex"],
+            "default_max_retries": 0,
             "fallback_seats": [],
             "seats": {"codex": {"kind": "codex", "cli": str(fake_codex), "model": "gpt-6.2-astra", "egress": "run_with_proxy"}},
         }), encoding="utf-8")
@@ -379,6 +383,7 @@ print(json.dumps({{'status': 'SUCCESS', 'structured_output': {{'verdict': '通�
         cfg = self.base / "cfg15.json"
         cfg.write_text(json.dumps({
             "default_seats": ["codex_s", "agy_s"],
+            "default_max_retries": 0,
             "fallback_seats": [],
             "seats": {
                 "codex_s": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(codex_first)]},
@@ -442,6 +447,7 @@ print(f'## 结论: 通过\\n## 快照: {snap}')
         cfg_fb = self.base / "cfg_fb.json"
         cfg_fb.write_text(json.dumps({
             "default_seats": ["codex_429"],
+            "default_max_retries": 0,
             "fallback_seats": ["dsh"],
             "seats": {
                 "codex_429": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(rate_limited)]},

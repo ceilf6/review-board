@@ -91,6 +91,7 @@ class Round11RegressionTests(unittest.TestCase):
         cfg = self.base / "cfg_done_guard.json"
         cfg.write_text(json.dumps({
             "default_seats": ["s1"],
+            "default_max_retries": 0,
             "fallback_seats": [],
             "seats": {"s1": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(passer)]}},
         }), encoding="utf-8")
@@ -145,6 +146,7 @@ class Round11RegressionTests(unittest.TestCase):
         cfg = self.base / "cfg_ml.json"
         cfg.write_text(json.dumps({
             "default_seats": ["s1"],
+            "default_max_retries": 0,
             "fallback_seats": [],
             "seats": {"s1": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(two_issues)]}},
         }), encoding="utf-8")
@@ -223,6 +225,7 @@ class Round11RegressionTests(unittest.TestCase):
         cfg = self.base / "cfg_retry_clean.json"
         cfg.write_text(json.dumps({
             "default_seats": ["s1"],
+            "default_max_retries": 0,
             "fallback_seats": [],
             "seats": {"s1": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(retry_seat)]}},
         }), encoding="utf-8")

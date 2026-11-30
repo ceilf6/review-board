@@ -53,7 +53,7 @@ review-board check my-plan
 review-board close my-plan
 ```
 
-不传 `--seats` 时会自动避开与作者同 CLI、同厂商的席位；每个席位有独立时限（agy 默认 1800s，其他 900s），超时只终止该席位并在预算允许时补位替补；不传 `--timeout` 时整轮预算自动推导，`open` 输出的 `round_budget_sec` 可作为宿主后台任务的超时参考（若家目录本身受 Git 管理，请将 `.review-board/` 加入忽略规则或设置环境变量 `REVIEW_BOARD_HOME` 指向工作树外路径）。
+不传 `--seats` 时会自动避开与作者同 CLI、同厂商的席位；每个席位有独立时限（agy 默认 1800s，其他 900s），超时只终止该席位，先自动重试一次、再在预算允许时补位替补；不传 `--timeout` 时整轮预算自动推导，`open` 输出的 `round_budget_sec` 可作为宿主后台任务的超时参考（若家目录本身受 Git 管理，请将 `.review-board/` 加入忽略规则或设置环境变量 `REVIEW_BOARD_HOME` 指向工作树外路径）。
 
 代码独立 CR 模式（对齐 Harness Loop）：
 

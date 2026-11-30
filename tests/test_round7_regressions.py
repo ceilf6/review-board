@@ -55,6 +55,7 @@ class Round7RegressionTests(unittest.TestCase):
         cfg = self.base / "cfg_kill_norc.json"
         cfg.write_text(json.dumps({
             "default_seats": ["codex"],
+            "default_max_retries": 0,
             "fallback_seats": [],
             "seats": {"codex": seat_cfg},
         }), encoding="utf-8")
@@ -138,6 +139,7 @@ class Round7RegressionTests(unittest.TestCase):
         orig_cfg = self.base / "cfg_orig.json"
         orig_cfg.write_text(json.dumps({
             "default_seats": ["codex"],
+            "default_max_retries": 0,
             "fallback_seats": [],
             "rwp_script": str(unverified_rwp),
             "seats": {
@@ -174,6 +176,7 @@ class Round7RegressionTests(unittest.TestCase):
         tampered_cfg = self.base / "cfg_tampered.json"
         tampered_cfg.write_text(json.dumps({
             "default_seats": ["codex"],
+            "default_max_retries": 0,
             "fallback_seats": [],
             "seats": {
                 "codex": {
@@ -214,6 +217,7 @@ class Round7RegressionTests(unittest.TestCase):
         cfg_unv = self.base / "cfg_dsh_unv.json"
         cfg_unv.write_text(json.dumps({
             "default_seats": ["dsh"],
+            "default_max_retries": 0,
             "fallback_seats": [],
             "seats": {
                 "dsh": {"kind": "dsh", "cli": str(unverified_dsh), "model": "deepseek-flash", "egress": "none"},
@@ -258,6 +262,7 @@ class Round7RegressionTests(unittest.TestCase):
         cfg_ver = self.base / "cfg_dsh_ver.json"
         cfg_ver.write_text(json.dumps({
             "default_seats": ["dsh"],
+            "default_max_retries": 0,
             "fallback_seats": [],
             "seats": {
                 "dsh": {"kind": "dsh", "cli": str(verified_dsh), "model": "deepseek-reasoner", "egress": "none"},
