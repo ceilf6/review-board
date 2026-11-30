@@ -23,7 +23,6 @@ from .locks import (
     try_file_lock,
     utc_now_iso,
 )
-from .parser import FAILURE_SEAT_STATUSES
 from .privacy import redact_text
 from .runners import (
     RETRYABLE_FAILURE_STATUSES,
@@ -179,6 +178,45 @@ class WindowBinding:
         if self.mode == WINDOW_RENEWED:
             return None
         return as_epoch(srec.get("attempt_round_deadline_epoch"))
+
+
+def _retroactively_cap_done_seat_if_past_deadline(
+    srec: dict[str, Any],
+    *,
+    state_root: Path,
+    board_id: str,
+    round_num: int,
+    window_deadline_epoch: float,
+) -> None:
+    """Re-verify an already-reaped `done` seat when `WINDOW_SAME` re-entry tightens `--timeout`."""
+    sid = str(srec.get("seat_id") or "")
+    sdir = validate_seat_stage_dir(state_root, board_id, round_num, sid, srec.get("staged_dir"))
+    completed_epoch: float | None = None
+    if sdir is not None:
+        for cand in (sdir / f"{sid}.exit.rc", sdir / f"{sid}.md"):
+            if cand.is_file():
+                completed_epoch = cand.stat().st_mtime
+                break
+    if completed_epoch is None:
+        started = as_epoch(srec.get("started_epoch"))
+        dur = as_epoch(srec.get("duration_sec"))
+        if started is not None and dur is not None:
+            completed_epoch = started + dur
+        else:
+            completed_epoch = parse_utc_iso(srec.get("finished_at"))
+    if srec.get("origin") == "headless":
+        srec["attempt_round_deadline_epoch"] = window_deadline_epoch
+    if completed_epoch is not None and completed_epoch > window_deadline_epoch:
+        if sdir is not None and (sdir / f"{sid}.md").exists():
+            try:
+                (sdir / f"{sid}.md").unlink()
+            except OSError:
+                pass
+        srec["status"] = "timeout"
+        srec["parse_state"] = "incomplete"
+        srec["verdict"] = None
+        srec["failure_reason"] = "deadline_timeout"
+        srec["attempt_round_deadline_epoch"] = window_deadline_epoch
 
 
 def _recover_running_seat(
@@ -563,9 +601,18 @@ def _run_dispatch_locked(
 
             seats_list = round_meta.get("seats", [])
             for idx, srec in enumerate(seats_list):
+                st = str(srec.get("status") or "pending")
+                if binding.mode == WINDOW_SAME and args.timeout is not None and st == "done":
+                    _retroactively_cap_done_seat_if_past_deadline(
+                        srec,
+                        state_root=state_root,
+                        board_id=board_id,
+                        round_num=round_num,
+                        window_deadline_epoch=window_deadline_epoch,
+                    )
+                    continue
                 if srec.get("origin") != "headless":
                     continue
-                st = str(srec.get("status") or "pending")
                 if st == "running":
                     _recover_running_seat(
                         srec=srec,

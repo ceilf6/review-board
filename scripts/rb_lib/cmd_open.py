@@ -235,7 +235,12 @@ def cmd_open(args: argparse.Namespace) -> int:
     if args.timeout is not None and int(args.timeout) <= 0:
         print("错误: --timeout 必须为正整数秒（省略则按席位时限自动推导整轮预算）", file=sys.stderr)
         return 2
-    explicit_seats = [s.strip() for s in args.seats.split(",") if s.strip()] if args.seats else None
+    explicit_seats: list[str] | None = None
+    if args.seats is not None:
+        explicit_seats = [s.strip() for s in args.seats.split(",") if s.strip()]
+        if not explicit_seats:
+            print("错误: 至少需要配置一个有效的评审席位", file=sys.stderr)
+            return 2
     for sname in explicit_seats or []:
         if sname not in (rev_cfg.get("seats") or {}):
             print(f"错误: 未在 reviewers 配置中找到席位 `{sname}`", file=sys.stderr)

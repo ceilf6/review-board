@@ -9,8 +9,7 @@
       "cli": "codex",
       "model": "gpt-6.2-astra",
       "egress": "run_with_proxy",
-      "format": "markdown",
-      "timeout_sec": 900
+      "format": "markdown"
     },
     "claude": {
       "kind": "claude",
@@ -18,8 +17,7 @@
       "model": "claude-opus-5-5",
       "max_turns": 25,
       "egress": "run_with_proxy",
-      "format": "markdown",
-      "timeout_sec": 900
+      "format": "markdown"
     },
     "agy": {
       "kind": "agy",
@@ -35,8 +33,7 @@
       "cli": "dsh",
       "model": "deepseek-flash",
       "egress": "run_with_proxy",
-      "format": "markdown",
-      "timeout_sec": 900
+      "format": "markdown"
     }
   }
 }

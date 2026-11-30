@@ -19,7 +19,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from board import build_parser  # noqa: E402
 from rb_lib.cmd_open import SKILL_ROOT  # noqa: E402
-from rb_lib.cmd_round import cmd_dispatch  # noqa: E402
+from rb_lib.cmd_round import cmd_dispatch, try_seal_round as real_try_seal_round  # noqa: E402
 from rb_lib.cli_specs import collect_secret_literals  # noqa: E402
 from rb_lib.privacy import redact_text  # noqa: E402
 from rb_lib.runners import (  # noqa: E402
@@ -744,6 +744,64 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
         self.assertEqual(seat["status"], "failed")
         self.assertNotIn(token_like, seat["failure_reason"])
         self.assertIn("<REDACTED:github_token>", seat["failure_reason"])
+
+    def test_default_seat_timeout_override_applies_to_builtin_seats_and_empty_seats_arg_fails(self) -> None:
+        cfg = self._cfg("ovr.json", {"default_seat_timeout_sec": 420})
+        op = self._open(cfg)
+        rdata = self._round(op)
+        by_key = {s["seat_key"]: s for s in rdata["seats"]}
+        self.assertEqual(by_key["codex"]["timeout_sec"], 420)
+        self.assertEqual(by_key["agy"]["timeout_sec"], 1800)
+        bad = run_board(
+            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--author-model", "claude-opus-5-5", "--seats", " , "],
+            state_home=self.state_home,
+            cwd=self.repo,
+        )
+        self.assertEqual(bad.returncode, 2)
+
+    def test_reentry_with_smaller_timeout_retroactively_caps_already_reaped_done_seat(self) -> None:
+        fast = write_fake_reviewer_script(self.base / "fast_done.py", "time.sleep(1.4)\n" + PASS_BODY)
+        slow = write_fake_reviewer_script(self.base / "slow_hang.py", "time.sleep(10)\n" + PASS_BODY)
+        cfg = self._cfg("cfg.json", {
+            "default_seats": ["fast", "slow"],
+            "fallback_seats": [],
+            "seats": {
+                "fast": self._cmd(fast, "gpt-6.2-astra", 30),
+                "slow": self._cmd(slow, "gemini-4-carbon-high", 30),
+            },
+        })
+        op = self._open(cfg)
+        seen_done = False
+
+        def crash_once_fast_reaped(**kwargs):  # type: ignore[no-untyped-def]
+            nonlocal seen_done
+            rdata_now = json.loads(Path(kwargs["round_file"]).read_text(encoding="utf-8"))
+            if any(s.get("status") == "done" for s in rdata_now.get("seats", [])):
+                seen_done = True
+                raise KeyboardInterrupt("crash after fast seat reaped as done")
+            return real_try_seal_round(**kwargs)
+
+        disp_args = build_parser().parse_args(["dispatch", op["board_id"], "--poll-interval", "0.1"])
+        prev_cwd = Path.cwd()
+        try:
+            os.chdir(self.repo)
+            with patch.dict(os.environ, {"REVIEW_BOARD_HOME": str(self.state_home)}), patch(
+                "rb_lib.cmd_round.try_seal_round", side_effect=crash_once_fast_reaped
+            ):
+                with self.assertRaises(KeyboardInterrupt):
+                    cmd_dispatch(disp_args)
+        finally:
+            os.chdir(prev_cwd)
+        self.assertTrue(seen_done)
+        self.assertEqual(self._round(op)["seats"][0]["status"], "done")
+
+        res = run_board(["dispatch", op["board_id"], "--timeout", "1", "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        rdata = self._round(op)
+        self.assertEqual([s["status"] for s in rdata["seats"]], ["timeout", "timeout"])
+        self.assertEqual([s["failure_reason"] for s in rdata["seats"]], ["deadline_timeout", "deadline_timeout"])
+        self.assertEqual(rdata["seal_reason"], "deadline")
+        self.assertFalse((Path(op["board_dir"]) / "round-01/reviews/seat-01.md").exists())
 
 
 if __name__ == "__main__":

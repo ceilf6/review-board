@@ -145,7 +145,7 @@ def select_round_seats(
     """
     seats = cfg.get("seats") or {}
     warnings: list[str] = []
-    if explicit_seats:
+    if explicit_seats is not None:
         primaries = list(explicit_seats)
     elif cfg.get("candidate_seats"):
         count = max(1, int(cfg.get("default_seat_count") or DEFAULT_SEAT_COUNT))
@@ -214,9 +214,10 @@ def explicit_timeout_warnings(
     fb_list = list(fallbacks)
     if fb_list:
         t = seat_timeout(cfg, fb_list[0])
-        if t > timeout_sec:
+        if t >= timeout_sec:
+            cmp_word = "小于" if t > timeout_sec else "等于"
             warnings.append(
-                f"显式 --timeout {int(timeout_sec)}s 小于替补席位 `{fb_list[0]}` 的时限 {int(t)}s，主席位失败时补位不会触发（记 fallback_skipped）。"
+                f"显式 --timeout {int(timeout_sec)}s {cmp_word}替补席位 `{fb_list[0]}` 的时限 {int(t)}s，主席位失败时补位不会触发（记 fallback_skipped）。"
             )
     return warnings
 
