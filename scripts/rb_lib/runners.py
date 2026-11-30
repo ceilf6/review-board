@@ -443,6 +443,7 @@ def spawn_seat(
         codex_out_part=handle.codex_out_part,
         seat_id=seat_id,
         dsh_patch_file=dsh_patch_file,
+        search_path=child_env.get("PATH"),
     )
 
     dsh_dump_file = stage_dir / f"{seat_id}.dsh-dump.yml"

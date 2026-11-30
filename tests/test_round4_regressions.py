@@ -348,7 +348,7 @@ class Round4RegressionTests(unittest.TestCase):
             cfg.write_text(json.dumps({
                 "default_seats": ["codex"],
                 "default_max_retries": 0,
-            "fallback_seats": [],
+                "fallback_seats": [],
                 "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(passer)]}},
             }), encoding="utf-8")
 

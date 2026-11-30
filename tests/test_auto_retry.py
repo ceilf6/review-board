@@ -179,6 +179,91 @@ class AutoRetryDispatchTests(unittest.TestCase):
         self.assertEqual(seat["retry_skipped"], "insufficient_budget")
         self.assertEqual(len(seat["attempts"]), 1)
         self.assertEqual(rdata["fallback_skipped"]["reason"], "insufficient_budget")
+        skipped_fb = rdata["seats"][1]
+        self.assertTrue(skipped_fb["is_fallback"])
+        self.assertEqual(skipped_fb["status"], "skipped")
+        self.assertEqual(skipped_fb["failure_reason"], "insufficient_budget")
+
+    def test_skipped_fallback_is_recovered_by_retry_failed(self) -> None:
+        cfg = self._cfg({
+            "default_max_retries": 0,
+            "default_seats": ["bad"],
+            "fallback_seats": ["fb"],
+            "seats": {"bad": self._cmd(self.failer, "gpt-6.2-astra", 1), "fb": self._cmd(self.passer, "deepseek-flash", 5)},
+        })
+        op = self._open(cfg, "--timeout", "3")
+        self._dispatch(op["board_id"])
+        rdata = self._round(op)
+        self.assertEqual(rdata["seats"][1]["status"], "skipped")
+        # A wider window revives the skipped fallback instead of leaving the round without a second opinion.
+        self._dispatch(op["board_id"], "--retry-failed", "--timeout", "30")
+        rdata = self._round(op)
+        self.assertEqual(rdata["seats"][1]["status"], "done")
+        self.assertEqual([s["seat_key"] for s in rdata["seats"]], ["bad", "fb"])
+
+    def test_deadline_kill_still_archives_the_attempt(self) -> None:
+        cfg = self._cfg({
+            "default_max_retries": 0,
+            "default_seats": ["slow"],
+            "fallback_seats": [],
+            "seats": {"slow": self._cmd(self.sleeper, "gpt-6.2-astra", 30)},
+        })
+        op = self._open(cfg, "--timeout", "1")
+        self._dispatch(op["board_id"])
+        seat = self._round(op)["seats"][0]
+        self.assertEqual(seat["status"], "timeout")
+        self.assertEqual(seat["failure_reason"], "deadline_timeout")
+        self.assertEqual([a["failure_reason"] for a in seat["attempts"]], ["deadline_timeout"])
+
+    def test_command_binary_from_seat_env_path_resolves(self) -> None:
+        bindir = self.base / "bin"
+        bindir.mkdir()
+        shim = bindir / "rb-fake-reviewer"
+        shim.write_text(f"#!/bin/sh\nexec {sys.executable} {self.passer}\n", encoding="utf-8")
+        shim.chmod(0o755)
+        cfg = self._cfg({
+            "default_max_retries": 0,
+            "default_seats": ["s"],
+            "fallback_seats": [],
+            "seats": {
+                "s": {
+                    "kind": "command",
+                    "model": "gpt-6.2-astra",
+                    "egress": "none",
+                    "argv": ["rb-fake-reviewer"],
+                    "env": {"PATH": f"{bindir}:{os.environ.get('PATH', '')}"},
+                    "timeout_sec": 5,
+                }
+            },
+        })
+        op = self._open(cfg)
+        self._dispatch(op["board_id"])
+        seat = self._round(op)["seats"][0]
+        self.assertEqual(seat["status"], "done")
+        self.assertNotIn("non_retryable", seat)
+
+    def test_retry_failed_clears_stale_non_retryable(self) -> None:
+        ghost = {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [str(self.base / "no-such-binary")], "timeout_sec": 5}
+        cfg = self._cfg({"default_max_retries": 1, "default_seats": ["s"], "fallback_seats": [], "seats": {"s": ghost}})
+        op = self._open(cfg)
+        self._dispatch(op["board_id"])
+        self.assertTrue(self._round(op)["seats"][0]["non_retryable"])
+
+        marker = self.base / "recovered_once"
+        once_slow = write_fake_reviewer_script(
+            self.base / "recovered_once.py",
+            f"m = {str(marker)!r}\nif not os.path.exists(m):\n    open(m, 'w').write('1'); time.sleep(30)\n" + PASS_BODY,
+        )
+        cfg_b = self._cfg({
+            "default_max_retries": 1,
+            "default_seats": ["s"],
+            "fallback_seats": [],
+            "seats": {"s": self._cmd(once_slow, "gpt-6.2-astra", 1)},
+        }, name="recovered.json")
+        self._dispatch(op["board_id"], "--retry-failed", "--reviewers-config", str(cfg_b))
+        seat = self._round(op)["seats"][0]
+        self.assertEqual(seat["status"], "done")
+        self.assertEqual(seat["auto_retries_used"], 1)
 
     def test_deterministic_launch_errors_go_straight_to_fallback(self) -> None:
         cfg = self._cfg({

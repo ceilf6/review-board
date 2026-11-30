@@ -146,6 +146,7 @@ def build_true_cli_command(
     codex_out_part: Path,
     seat_id: str,
     dsh_patch_file: Path | None = None,
+    search_path: str | None = None,
 ) -> tuple[list[str], bool]:
     kind = seat_cfg.get("kind", "command")
     model = str(seat_cfg.get("model") or "").strip()
@@ -288,8 +289,18 @@ def build_true_cli_command(
             for k, v in mapping.items():
                 t = t.replace(k, v)
             expanded.append(t)
-        if shutil.which(expanded[0]) is None:
-            raise FileNotFoundError(f"command 席位 {seat_id} 的可执行文件不存在: {expanded[0]}")
+        exe = expanded[0]
+        if os.sep in exe or (os.altsep and os.altsep in exe):
+            # Relative paths resolve against the seat's working directory (the snapshot worktree).
+            candidate = Path(exe) if Path(exe).is_absolute() else snapshot_wt / exe
+            if not (candidate.is_file() and os.access(candidate, os.X_OK)):
+                raise FileNotFoundError(f"command 席位 {seat_id} 的可执行文件不存在: {exe}")
+            expanded[0] = str(candidate)
+        else:
+            resolved = shutil.which(exe, path=search_path if search_path is not None else os.environ.get("PATH"))
+            if resolved is None:
+                raise FileNotFoundError(f"command 席位 {seat_id} 的可执行文件不存在: {exe}")
+            expanded[0] = resolved
         uses_stdin = bool(seat_cfg.get("stdin_request", True))
         return expanded, uses_stdin
 

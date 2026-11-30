@@ -282,7 +282,9 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
         res = run_board(["dispatch", op["board_id"], "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
         self.assertEqual(res.returncode, 0, res.stderr)
         rdata = self._round(op)
-        self.assertEqual([s["seat_key"] for s in rdata["seats"]], ["slow", "fast"])
+        self.assertEqual([s["seat_key"] for s in rdata["seats"]], ["slow", "fast", "fb"])
+        self.assertEqual(rdata["seats"][-1]["status"], "skipped")
+        self.assertEqual(rdata["seats"][-1]["failure_reason"], "insufficient_budget")
         self.assertFalse(rdata["fallback_triggered"])
         self.assertEqual(rdata["fallback_skipped"]["reason"], "insufficient_budget")
         self.assertEqual(rdata["fallback_skipped"]["seat_key"], "fb")
@@ -652,7 +654,8 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
         op = self._open(cfg, "--timeout", "5")
         run_board(["dispatch", op["board_id"], "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
         rdata = self._round(op)
-        self.assertEqual([s["seat_key"] for s in rdata["seats"]], ["bad"])
+        self.assertEqual([s["seat_key"] for s in rdata["seats"]], ["bad", "fb_slow"])
+        self.assertEqual(rdata["seats"][-1]["status"], "skipped")
         self.assertEqual(rdata["fallback_skipped"]["seat_key"], "fb_slow")
 
 
