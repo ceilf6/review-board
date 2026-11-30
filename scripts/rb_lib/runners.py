@@ -21,6 +21,7 @@ from .cli_specs import (
     build_seat_wrapper_argv,
     build_true_cli_command,
     collect_redaction_literals,
+    collect_secret_literals,
     resolve_cli_binary,
 )
 from .locks import atomic_write_json, atomic_write_text, utc_now_iso
@@ -400,7 +401,12 @@ def spawn_seat(
     (round_dir / "logs").mkdir(parents=True, exist_ok=True)
 
     child_env = build_sanitized_seat_env(seat_cfg)
-    write_redaction_literals(stage_dir, seat_id, collect_redaction_literals(seat_cfg, child_env))
+    write_redaction_literals(
+        stage_dir,
+        seat_id,
+        collect_redaction_literals(seat_cfg, child_env),
+        collect_secret_literals(child_env),
+    )
     kind = str(seat_cfg.get("kind") or "command")
     dsh_patch_file: Path | None = None
     dsh_exe: str | None = None

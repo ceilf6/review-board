@@ -241,18 +241,19 @@ def strip_ip_literals(text: str) -> str:
 MIN_REDACT_LITERAL_LEN = 4
 
 
+def mask_literals(text: str, literals: list[str] | tuple[str, ...] | set[str] | None) -> str:
+    """Replace only the given secret literals (longest first); leaves IPs and other content untouched."""
+    cleaned = text
+    for lit in sorted({str(x) for x in (literals or []) if x and len(str(x)) >= MIN_REDACT_LITERAL_LEN}, key=len, reverse=True):
+        cleaned = cleaned.replace(lit, "<REDACTED>")
+    return cleaned
+
+
 def redact_text(text: str, extra_literals: list[str] | tuple[str, ...] | set[str] | None = None) -> str:
     """Mask known secret literals, strong secret patterns, and non-exempt IP literals in diagnostic text."""
     if not text:
         return text
-    cleaned = text
-    literals = sorted(
-        {str(lit) for lit in (extra_literals or []) if lit and len(str(lit)) >= MIN_REDACT_LITERAL_LEN},
-        key=len,
-        reverse=True,
-    )
-    for lit in literals:
-        cleaned = cleaned.replace(lit, "<REDACTED>")
+    cleaned = mask_literals(text, extra_literals)
     for rule_name, pattern in STRONG_RULES:
         cleaned = pattern.sub(f"<REDACTED:{rule_name}>", cleaned)
     return strip_ip_literals(cleaned)

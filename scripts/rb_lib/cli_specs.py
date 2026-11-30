@@ -29,6 +29,22 @@ MIN_EXPLICIT_ENV_SECRET_LEN = 4
 MIN_SENSITIVE_ENV_SECRET_LEN = 8
 
 
+def collect_secret_literals(child_env: dict[str, str]) -> list[str]:
+    """Narrow set: values that are credentials by construction (dsh key, credential-named env vars).
+
+    Used for review bodies, where masking ordinary words or IPs would alter legitimate findings.
+    """
+    found: set[str] = set()
+    dsh_key = str(child_env.get("DEEPSEEK_API_KEY") or "").strip()
+    if dsh_key:
+        found.add(dsh_key)
+    for k, v in child_env.items():
+        sval = str(v).strip()
+        if len(sval) >= MIN_SENSITIVE_ENV_SECRET_LEN and SENSITIVE_ENV_KEY_RE.search(str(k).upper()):
+            found.add(sval)
+    return sorted(found)
+
+
 def collect_redaction_literals(seat_cfg: dict[str, Any], child_env: dict[str, str]) -> list[str]:
     """Values a seat child process can echo that must never reach round.json or repo logs.
 

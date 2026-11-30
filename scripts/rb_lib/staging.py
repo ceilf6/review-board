@@ -15,7 +15,7 @@ from typing import Any
 
 from .locks import atomic_write_json, atomic_write_text, seal_and_board_lock, utc_now_iso
 from .parser import TERMINAL_SEAT_STATUSES
-from .privacy import redact_text
+from .privacy import mask_literals, redact_text
 
 ALIVE_LOCK_MIN_FD = 199
 
@@ -75,12 +75,22 @@ def redaction_file(stage_dir: Path, seat_id: str) -> Path:
     return Path(stage_dir) / f"{seat_id}.redact.json"
 
 
-def write_redaction_literals(stage_dir: Path, seat_id: str, literals: list[str]) -> None:
-    """Persist this attempt's secret literals (0600, outside the repo) so every later reader can mask them."""
-    atomic_write_json(redaction_file(stage_dir, seat_id), {"literals": sorted(set(literals))}, mode=0o600)
+def write_redaction_literals(
+    stage_dir: Path,
+    seat_id: str,
+    literals: list[str],
+    secret_literals: list[str] | None = None,
+) -> None:
+    """Persist this attempt's mask lists (0600, outside the repo) so every later reader can apply them.
+
+    `literals` (broad: incl. every explicit seat env value) masks diagnostics; `secret_literals` (narrow:
+    credentials only) masks published review bodies.
+    """
+    payload = {"literals": sorted(set(literals)), "secret_literals": sorted(set(secret_literals or []))}
+    atomic_write_json(redaction_file(stage_dir, seat_id), payload, mode=0o600)
 
 
-def load_redaction_literals(stage_dir: Path | None, seat_id: str) -> list[str]:
+def load_redaction_literals(stage_dir: Path | None, seat_id: str, key: str = "literals") -> list[str]:
     if stage_dir is None:
         return []
     rfile = redaction_file(Path(stage_dir), seat_id)
@@ -90,7 +100,7 @@ def load_redaction_literals(stage_dir: Path | None, seat_id: str) -> list[str]:
         data = json.loads(rfile.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return []
-    lits = data.get("literals") if isinstance(data, dict) else None
+    lits = data.get(key) if isinstance(data, dict) else None
     return [str(x) for x in lits] if isinstance(lits, list) else []
 
 
@@ -366,7 +376,10 @@ def publish_persisted_staged_seats(round_dir: Path, seats: list[dict[str, Any]],
                         if st_rev.is_file() and s.get("status") == "done":
                             atomic_write_text(
                                 reviews_dir / f"{sid}.md",
-                                redact_text(st_rev.read_text(encoding="utf-8", errors="replace"), literals),
+                                mask_literals(
+                                    st_rev.read_text(encoding="utf-8", errors="replace"),
+                                    load_redaction_literals(sdir_resolved, sid, "secret_literals"),
+                                ),
                                 mode=0o600,
                             )
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import json
 from pathlib import Path
 import shutil
@@ -153,6 +154,42 @@ def _maybe_spawn_fallback_unlocked(
     launch_fn(fb_rec)
 
 
+WINDOW_SAME = "same"  # crash re-entry of the persisted v2 window (possibly with a `--timeout` override)
+WINDOW_RETRY = "retry"  # `--retry-failed` opened a new window
+WINDOW_RENEWED = "renewed"  # first dispatch, or a legacy round (every dispatch opens a new window)
+
+
+@dataclass(frozen=True)
+class WindowBinding:
+    """How running attempts relate to the dispatch window computed for this invocation."""
+
+    mode: str
+    deadline_epoch: float
+    legacy_prev_deadline_epoch: float | None = None
+
+    @property
+    def launch_allowed(self) -> bool:
+        return time.time() < self.deadline_epoch
+
+    def bind_before_classification(self, srec: dict[str, Any]) -> None:
+        if self.mode == WINDOW_SAME:
+            # Same window: every running attempt belongs to the current (possibly re-timed) deadline.
+            srec["attempt_round_deadline_epoch"] = self.deadline_epoch
+        elif self.mode == WINDOW_RENEWED and self.legacy_prev_deadline_epoch is not None:
+            if as_epoch(srec.get("attempt_round_deadline_epoch")) is None:
+                srec["attempt_round_deadline_epoch"] = self.legacy_prev_deadline_epoch + LEGACY_ISO_TRUNCATION_TOLERANCE_SEC
+            if as_epoch(srec.get("started_epoch")) is None:
+                legacy_start = parse_utc_iso(srec.get("started_at"))
+                if legacy_start is not None:
+                    srec["started_epoch"] = legacy_start
+
+    def live_window_deadline(self, srec: dict[str, Any]) -> float | None:
+        """Window deadline a live orphan must already respect (renewed windows simply adopt it)."""
+        if self.mode == WINDOW_RENEWED:
+            return None
+        return as_epoch(srec.get("attempt_round_deadline_epoch"))
+
+
 def _recover_running_seat(
     *,
     srec: dict[str, Any],
@@ -163,27 +200,22 @@ def _recover_running_seat(
     round_num: int,
     expected_snapshot_id: str,
     dispatch_start: float,
-    retry_failed: bool,
+    binding: WindowBinding,
     active_procs: dict[str, RunningSeat],
     recovered_failures: list[dict[str, Any]],
     launch_fn: Any,
     now_epoch: float | None = None,
     now_mono: float | None = None,
-    window_renewed: bool = False,
-    new_window_deadline_epoch: float | None = None,
-    legacy_prev_deadline_epoch: float | None = None,
-    launch_allowed: bool = True,
     same_cli_fn: Any = None,
 ) -> None:
     """Adopt a live orphan seat, finalize a terminated orphan seat, or relaunch if interrupted before fork.
 
-    Window binding:
-    - Crash re-entry of the same window (`window_renewed=False`): every running attempt is bound to the
-      current window deadline (which reflects any `dispatch --timeout` override) before classification.
-    - `--retry-failed`: exited orphans are judged against the window they ran in; a live orphan already past
-      its seat or old-window deadline is killed and relaunched, otherwise it is rebound to the new window.
-    - Legacy rounds (window renewed on every dispatch): missing float deadlines are backfilled from the
-      previous ISO deadline (+1s truncation tolerance) and live orphans are rebound to the new window.
+    Window binding (`binding.mode`):
+    - `same`: every running attempt is bound to the current window deadline before classification.
+    - `retry`: exited orphans are judged against the window they ran in; a live orphan already past its seat
+      or old-window deadline is killed and relaunched, otherwise it is rebound to the new window.
+    - `renewed` (first dispatch / legacy rounds): missing float deadlines are backfilled from the previous
+      ISO deadline (+1s truncation tolerance) and live orphans are adopted into the new window.
     """
     if now_epoch is None or now_mono is None:
         now_epoch, now_mono = paired_now()
@@ -193,15 +225,9 @@ def _recover_running_seat(
         if target.get("status") in FAILURE_SEAT_STATUSES:
             recovered_failures.append(target)
 
-    if not window_renewed and new_window_deadline_epoch is not None:
-        srec["attempt_round_deadline_epoch"] = new_window_deadline_epoch
-    elif legacy_prev_deadline_epoch is not None:
-        if as_epoch(srec.get("attempt_round_deadline_epoch")) is None:
-            srec["attempt_round_deadline_epoch"] = legacy_prev_deadline_epoch + LEGACY_ISO_TRUNCATION_TOLERANCE_SEC
-        if as_epoch(srec.get("started_epoch")) is None:
-            legacy_start = parse_utc_iso(srec.get("started_at"))
-            if legacy_start is not None:
-                srec["started_epoch"] = legacy_start
+    retry_failed = binding.mode == WINDOW_RETRY
+    launch_allowed = binding.launch_allowed
+    binding.bind_before_classification(srec)
 
     sdir_raw = srec.get("staged_dir")
     sdir_valid = validate_seat_stage_dir(state_root, board_id, round_num, srec["seat_id"], sdir_raw)
@@ -245,15 +271,14 @@ def _recover_running_seat(
         )
         rc = poll_running_seat(adopted)
         if rc is None:
-            window_dl = as_epoch(srec.get("attempt_round_deadline_epoch"))
+            window_dl = binding.live_window_deadline(srec)
             exceeded: list[tuple[float, str]] = []
             if seat_dl_epoch is not None and now_epoch >= seat_dl_epoch:
                 exceeded.append((seat_dl_epoch, "seat_timeout"))
-            if window_dl is not None and now_epoch >= window_dl and (retry_failed or not window_renewed):
+            if window_dl is not None and now_epoch >= window_dl:
                 exceeded.append((window_dl, "deadline_timeout"))
             if not exceeded:
-                if new_window_deadline_epoch is not None:
-                    srec["attempt_round_deadline_epoch"] = new_window_deadline_epoch
+                srec["attempt_round_deadline_epoch"] = binding.deadline_epoch
                 active_procs[srec["seat_id"]] = adopted
                 return
             kill_running_seat(adopted)
@@ -451,7 +476,8 @@ def _run_dispatch_locked(
         srec["attempt_history"] = hist
         # One paired clock sample is both persisted (epochs) and handed to the in-memory handle (monotonic).
         attempt_epoch, attempt_mono = paired_now()
-        seat_limit = seat_timeout(rev_cfg, skey, srec) if v2 else None
+        # Every new attempt takes its limit from the current (frozen or explicitly passed) config.
+        seat_limit = seat_timeout(rev_cfg, skey) if v2 else None
         for stale in STALE_ATTEMPT_FIELDS:
             srec.pop(stale, None)
         srec["parse_state"] = None
@@ -548,6 +574,11 @@ def _run_dispatch_locked(
             round_meta["dispatch_started_at"] = epoch_to_iso(window_start_epoch)
             round_meta["deadline_epoch"] = window_deadline_epoch
             round_meta["deadline"] = epoch_to_iso(window_deadline_epoch, millis=False)
+            binding = WindowBinding(
+                mode=WINDOW_RETRY if args.retry_failed else (WINDOW_RENEWED if window_renewed else WINDOW_SAME),
+                deadline_epoch=window_deadline_epoch,
+                legacy_prev_deadline_epoch=legacy_prev_deadline,
+            )
             # Re-entering a window that already expired offline must not spawn anything new.
             launch_allowed = now_epoch < window_deadline_epoch
 
@@ -567,16 +598,12 @@ def _run_dispatch_locked(
                         round_num=round_num,
                         expected_snapshot_id=expected_snapshot_id,
                         dispatch_start=now_mono - (now_epoch - window_start_epoch),
-                        retry_failed=bool(args.retry_failed),
+                        binding=binding,
                         active_procs=active_procs,
                         recovered_failures=recovered_failures,
                         launch_fn=lambda sr: _launch_seat_record(sr, round_meta),
                         now_epoch=now_epoch,
                         now_mono=now_mono,
-                        window_renewed=window_renewed,
-                        new_window_deadline_epoch=window_deadline_epoch,
-                        legacy_prev_deadline_epoch=legacy_prev_deadline,
-                        launch_allowed=launch_allowed,
                         same_cli_fn=lambda sr: is_same_cli_seat(
                             str(sr.get("seat_key") or ""), (rev_cfg.get("seats") or {}).get(sr.get("seat_key")) or {}, author_cli
                         ),

@@ -33,7 +33,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_open.add_argument("--reviewers-config", help="自定义 reviewers.json 配置文件路径")
     p_open.add_argument("--expect", type=int, default=0, help="预留外部交互式 join 席位数量")
     p_open.add_argument("--join-grace", type=float, default=None, help="派发后至少等待秒数才允许封轮（默认 0）")
-    p_open.add_argument("--timeout", type=int, default=None, help="整轮硬上限秒数（默认按席位时限、重试与替补自动推导）")
+    p_open.add_argument("--timeout", type=int, default=None, help="整轮硬上限秒数（默认按最慢主席位时限 + 首个替补时限 + 60s 自动推导）")
     p_open.add_argument("--require-clean", type=int, default=None, help="收敛所需连续 clean 轮数（默认 1）")
     p_open.add_argument("--max-rounds", type=int, default=None, help="最大自动轮次上限（默认 4）")
     p_open.add_argument("--force-extra-round", action="store_true", help="达轮次上限后经人工确认继续开启新一轮")

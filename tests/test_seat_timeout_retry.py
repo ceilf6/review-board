@@ -487,14 +487,14 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
         secret = "sv" + secrets.token_hex(12)
         bad_snapshot = write_fake_reviewer_script(
             self.base / "bad_snap.py",
-            "sys.stdin.read(); print('## 结论: 通过\\n## 快照: ' + os.environ['SEAT_FIXTURE_VALUE'])\n",
+            "sys.stdin.read(); print('## 结论: 通过\\n## 快照: ' + os.environ['SEAT_FIXTURE_TOKEN'])\n",
         )
         good_echo = write_fake_reviewer_script(
             self.base / "good_echo.py",
             "snap = re.search(r'snapshot_id:\\s*(\\S+)', sys.stdin.read()).group(1)\n"
-            "print(f'## 结论: 通过\\n## 快照: {snap}\\n\\nnote ' + os.environ['SEAT_FIXTURE_VALUE'])\n",
+            "print(f'## 结论: 通过\\n## 快照: {snap}\\n\\nnote ' + os.environ['SEAT_FIXTURE_TOKEN'])\n",
         )
-        env = {"SEAT_FIXTURE_VALUE": secret}
+        env = {"SEAT_FIXTURE_TOKEN": secret}
         cfg = self._cfg("cfg.json", {
             "default_seats": ["bad", "good"],
             "fallback_seats": [],
@@ -558,6 +558,60 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
         seat = self._round(op)["seats"][0]
         self.assertEqual(seat["failure_reason"], "deadline_timeout")
         self.assertLess(seat["duration_sec"], 3.0)
+
+
+    def test_published_review_keeps_public_ips_and_plain_env_words(self) -> None:
+        public_ip = ".".join(["8"] * 4)
+        quoting = write_fake_reviewer_script(
+            self.base / "quoting.py",
+            "snap = re.search(r'snapshot_id:\\s*(\\S+)', sys.stdin.read()).group(1)\n"
+            f"print(f'## 结论: 通过\\n## 快照: {{snap}}\\n\\nresolver {public_ip} effort ' + os.environ['RB_EFFORT_LEVEL'])\n",
+        )
+        cfg = self._cfg("cfg.json", {
+            "default_seats": ["q"],
+            "fallback_seats": [],
+            "seats": {"q": self._cmd(quoting, "gpt-6.2-astra", 5, env={"RB_EFFORT_LEVEL": "highest"})},
+        })
+        op = self._open(cfg)
+        run_board(["dispatch", op["board_id"], "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
+        review = (Path(op["board_dir"]) / "round-01/reviews/seat-01.md").read_text(encoding="utf-8")
+        self.assertIn(public_ip, review)
+        self.assertIn("effort highest", review)
+
+    def test_retry_failed_with_larger_timeout_config_applies_new_seat_limit(self) -> None:
+        two_sec = write_fake_reviewer_script(self.base / "two_sec.py", "time.sleep(2)\n" + PASS_BODY)
+        cfg_short = self._cfg("short.json", {"default_seats": ["s"], "fallback_seats": [], "seats": {"s": self._cmd(two_sec, "gpt-6.2-astra", 1)}})
+        cfg_long = self._cfg("long.json", {"default_seats": ["s"], "fallback_seats": [], "seats": {"s": self._cmd(two_sec, "gpt-6.2-astra", 6)}})
+        op = self._open(cfg_short, "--timeout", "20")
+        run_board(["dispatch", op["board_id"], "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
+        self.assertEqual(self._round(op)["seats"][0]["failure_reason"], "seat_timeout")
+        res = run_board(
+            ["dispatch", op["board_id"], "--retry-failed", "--reviewers-config", str(cfg_long), "--poll-interval", "0.05"],
+            state_home=self.state_home,
+            cwd=self.repo,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        seat = self._round(op)["seats"][0]
+        self.assertEqual(seat["status"], "done")
+        self.assertEqual(seat["timeout_sec"], 6)
+        self.assertAlmostEqual(seat["seat_deadline_epoch"] - seat["started_epoch"], 6, places=3)
+
+    def test_first_fallback_too_long_is_skipped_without_trying_later_fallbacks(self) -> None:
+        failer = write_fake_reviewer_script(self.base / "fail_fast.py", "sys.exit(1)\n")
+        cfg = self._cfg("cfg.json", {
+            "default_seats": ["bad"],
+            "fallback_seats": ["fb_slow", "fb_quick"],
+            "seats": {
+                "bad": self._cmd(failer, "gpt-6.2-astra", 2),
+                "fb_slow": self._cmd(self.passer, "deepseek-flash", 60),
+                "fb_quick": self._cmd(self.passer, "gemini-4-carbon-high", 1),
+            },
+        })
+        op = self._open(cfg, "--timeout", "5")
+        run_board(["dispatch", op["board_id"], "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
+        rdata = self._round(op)
+        self.assertEqual([s["seat_key"] for s in rdata["seats"]], ["bad"])
+        self.assertEqual(rdata["fallback_skipped"]["seat_key"], "fb_slow")
 
 
 if __name__ == "__main__":
