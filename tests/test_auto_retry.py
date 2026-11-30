@@ -178,6 +178,8 @@ class AutoRetryDispatchTests(unittest.TestCase):
         self.assertEqual(seat["failure_reason"], "seat_timeout")
         self.assertEqual(seat["retry_skipped"], "insufficient_budget")
         self.assertEqual(len(seat["attempts"]), 1)
+        self.assertEqual(int(seat.get("auto_retries_used") or 0), 0)
+        self.assertNotIn("retry_not_before", seat)
         self.assertEqual(rdata["fallback_skipped"]["reason"], "insufficient_budget")
         skipped_fb = rdata["seats"][1]
         self.assertTrue(skipped_fb["is_fallback"])

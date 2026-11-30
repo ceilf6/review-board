@@ -644,42 +644,39 @@ def _run_dispatch_locked(
         elif decision.reason == INSUFFICIENT_BUDGET:
             srec["retry_skipped"] = INSUFFICIENT_BUDGET
 
-    def _pending_retry_epochs() -> list[float]:
-        with board_lock(board_dir):
-            rdata = read_json(round_file)
-        epochs = []
-        for s in rdata.get("seats", []):
-            if s.get("status") == RETRYING_STATUS:
-                nb = as_epoch(s.get("retry_not_before_epoch"))
-                if nb is not None:
-                    epochs.append(nb)
-        return epochs
+    def _release_retry_plan(srec: dict[str, Any], reason: str, failure_reason: Any) -> None:
+        """A planned retry that will not run: restore the previous failure without faking a used retry."""
+        last = srec.get("last_failure") or {}
+        srec["status"] = last.get("status") or "failed"
+        srec["failure_reason"] = last.get("failure_reason") or failure_reason
+        srec["retry_skipped"] = reason
+        srec.pop("retry_not_before", None)
+        srec.pop("retry_not_before_epoch", None)
+        srec["auto_retries_used"] = max(0, int(srec.get("auto_retries_used") or 0) - 1)
 
-    def _launch_due_retries() -> None:
-        """Relaunch backoff seats whose `retry_not_before` has arrived; budget re-checked at wake time."""
+    def _launch_due_retries() -> float | None:
+        """Relaunch backoff seats that are due; return the earliest still-pending `retry_not_before` epoch."""
         now_epoch = time.time()
+        next_epoch: float | None = None
         with board_lock(board_dir):
             rdata = read_json(round_file)
-            due = [
-                s
-                for s in rdata.get("seats", [])
-                if s.get("status") == RETRYING_STATUS
-                and (as_epoch(s.get("retry_not_before_epoch")) or now_epoch) <= now_epoch
-            ]
+            due = []
+            for s in rdata.get("seats", []):
+                if s.get("status") != RETRYING_STATUS:
+                    continue
+                nb = as_epoch(s.get("retry_not_before_epoch"))
+                if nb is None or nb <= now_epoch:
+                    due.append(s)
+                elif next_epoch is None or nb < next_epoch:
+                    next_epoch = nb
             if not due:
-                return
+                return next_epoch
             for srec in due:
                 skey = srec.get("seat_key")
                 if skey not in (rev_cfg.get("seats") or {}):
-                    last = srec.get("last_failure") or {}
-                    srec["status"] = last.get("status") or "failed"
-                    srec["failure_reason"] = last.get("failure_reason") or "missing seat config"
-                    srec["retry_skipped"] = "seat_config_missing"
+                    _release_retry_plan(srec, "seat_config_missing", srec.get("failure_reason") or "missing seat config")
                 elif window_deadline_epoch - now_epoch < seat_timeout(rev_cfg, skey):
-                    last = srec.get("last_failure") or {}
-                    srec["status"] = last.get("status") or "failed"
-                    srec["failure_reason"] = last.get("failure_reason")
-                    srec["retry_skipped"] = INSUFFICIENT_BUDGET
+                    _release_retry_plan(srec, INSUFFICIENT_BUDGET, srec.get("failure_reason"))
                 else:
                     _admit_and_launch_seat_unlocked(srec, rdata)
             if any(fallback_eligible(s) for s in rdata.get("seats", [])):
@@ -885,7 +882,7 @@ def _run_dispatch_locked(
 
     while True:
         _reap_finished(at_deadline=False)
-        _launch_due_retries()
+        next_retry_epoch = _launch_due_retries()
         # Check the window first: re-entering after an offline expiry must seal as `deadline` (the forced path
         # still reports `all_seats_terminal` when the round was genuinely sealable within the window).
         if time.monotonic() < deadline_mono:
@@ -916,7 +913,7 @@ def _run_dispatch_locked(
                 time.monotonic(),
                 [r.seat_deadline_mono for r in active_procs.values()]
                 + [deadline_mono]
-                + [time.monotonic() + max(0.0, nb - time.time()) for nb in _pending_retry_epochs()],
+                + ([time.monotonic() + max(0.0, next_retry_epoch - time.time())] if next_retry_epoch else []),
             )
         )
 
