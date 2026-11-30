@@ -288,6 +288,8 @@ def build_true_cli_command(
             for k, v in mapping.items():
                 t = t.replace(k, v)
             expanded.append(t)
+        if shutil.which(expanded[0]) is None:
+            raise FileNotFoundError(f"command 席位 {seat_id} 的可执行文件不存在: {expanded[0]}")
         uses_stdin = bool(seat_cfg.get("stdin_request", True))
         return expanded, uses_stdin
 

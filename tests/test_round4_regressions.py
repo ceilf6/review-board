@@ -46,6 +46,7 @@ class Round4RegressionTests(unittest.TestCase):
         cfg = self.base / "cfg.json"
         cfg.write_text(json.dumps({
             "default_seats": ["codex"],
+            "default_max_retries": 0,
             "fallback_seats": [],
             "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(passer)]}},
         }), encoding="utf-8")
@@ -140,6 +141,7 @@ class Round4RegressionTests(unittest.TestCase):
         cfg = self.base / "cfg_c.json"
         cfg.write_text(json.dumps({
             "default_seats": ["codex"],
+            "default_max_retries": 0,
             "fallback_seats": [],
             "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(passer)]}},
         }), encoding="utf-8")
@@ -199,6 +201,7 @@ class Round4RegressionTests(unittest.TestCase):
         cfg_r1 = self.base / "cfg_j1.json"
         cfg_r1.write_text(json.dumps({
             "default_seats": ["codex"],
+            "default_max_retries": 0,
             "fallback_seats": [],
             "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(blocker)]}},
         }), encoding="utf-8")
@@ -220,6 +223,7 @@ class Round4RegressionTests(unittest.TestCase):
         cfg_r2 = self.base / "cfg_j2.json"
         cfg_r2.write_text(json.dumps({
             "default_seats": ["codex"],
+            "default_max_retries": 0,
             "fallback_seats": [],
             "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(judger)]}},
         }), encoding="utf-8")
@@ -246,6 +250,7 @@ class Round4RegressionTests(unittest.TestCase):
         cfg = self.base / "cfg_crash.json"
         cfg.write_text(json.dumps({
             "default_seats": ["agy"],
+            "default_max_retries": 0,
             "fallback_seats": [],
             "seats": {"agy": {"kind": "command", "model": "gemini-4-carbon-high", "egress": "none", "argv": [sys.executable, str(slow_passer)]}},
         }), encoding="utf-8")
@@ -342,7 +347,8 @@ class Round4RegressionTests(unittest.TestCase):
             cfg = self.base / "cfg_pid.json"
             cfg.write_text(json.dumps({
                 "default_seats": ["codex"],
-                "fallback_seats": [],
+                "default_max_retries": 0,
+            "fallback_seats": [],
                 "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(passer)]}},
             }), encoding="utf-8")
 
@@ -401,6 +407,7 @@ class Round4RegressionTests(unittest.TestCase):
         cfg_stub = self.base / "cfg_stub.json"
         cfg_stub.write_text(json.dumps({
             "default_seats": ["codex"],
+            "default_max_retries": 0,
             "fallback_seats": [],
             "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(stubborn)]}},
         }), encoding="utf-8")
@@ -443,6 +450,7 @@ class Round4RegressionTests(unittest.TestCase):
         cfg_done = self.base / "cfg_done_noisy.json"
         cfg_done.write_text(json.dumps({
             "default_seats": ["codex"],
+            "default_max_retries": 0,
             "fallback_seats": ["dsh"],
             "seats": {
                 "codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(noisy_passer)]},
@@ -458,6 +466,7 @@ class Round4RegressionTests(unittest.TestCase):
         cfg_missing = self.base / "cfg_missing_cli.json"
         cfg_missing.write_text(json.dumps({
             "default_seats": ["agy"],
+            "default_max_retries": 0,
             "fallback_seats": ["dsh"],
             "seats": {
                 "agy": {"kind": "agy", "cli": "/nonexistent/bin/agy-missing", "model": "gemini-4-carbon-high", "egress": "none"},

@@ -16,6 +16,8 @@ from typing import Any, Iterable
 
 SCHEDULING_VERSION = 2
 DEFAULT_SEAT_TIMEOUT_SEC = 900
+DEFAULT_MAX_RETRIES = 1
+DEFAULT_RETRY_BACKOFF_SEC = 15.0
 BUDGET_SLACK_SEC = 60
 LEGACY_FALLBACK_MIN_REMAINING_SEC = 5.0
 LEGACY_ISO_TRUNCATION_TOLERANCE_SEC = 1.0
@@ -168,6 +170,14 @@ def select_round_seats(
     return primaries, fallbacks, warnings
 
 
+def _positive_or_zero(raw: Any, fallback: float) -> float:
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return fallback
+    return val if math.isfinite(val) and val >= 0 else fallback
+
+
 def _positive_number(raw: Any) -> float | None:
     try:
         val = float(raw)
@@ -188,6 +198,26 @@ def seat_timeout(cfg: dict[str, Any], seat_key: str) -> float:
     return float(DEFAULT_SEAT_TIMEOUT_SEC)
 
 
+def seat_max_retries(cfg: dict[str, Any], seat_key: str, *, is_fallback: bool = False) -> int:
+    """Automatic retries for a primary seat (`max_retries` per seat, then `default_max_retries`, then 1)."""
+    if is_fallback:
+        return 0
+    seat_cfg = (cfg.get("seats") or {}).get(seat_key) or {}
+    for raw in (seat_cfg.get("max_retries"), cfg.get("default_max_retries")):
+        if raw is None:
+            continue
+        try:
+            return max(0, int(raw))
+        except (TypeError, ValueError):
+            continue
+    return int(DEFAULT_MAX_RETRIES)
+
+
+def retry_backoff(cfg: dict[str, Any]) -> float:
+    """Backoff seconds between automatic retry attempts."""
+    return _positive_or_zero(cfg.get("retry_backoff_sec"), float(DEFAULT_RETRY_BACKOFF_SEC))
+
+
 def compute_round_budget(
     cfg: dict[str, Any],
     primaries: Iterable[str],
@@ -195,8 +225,12 @@ def compute_round_budget(
     *,
     join_grace_sec: float = 0.0,
 ) -> int:
-    """Auto round budget = slowest primary timeout + first fallback timeout + slack (never below join grace)."""
-    primary_budget = max((seat_timeout(cfg, key) for key in primaries), default=0.0)
+    """Auto round budget = slowest primary (timeouts × attempts + backoffs) + first fallback + slack."""
+    backoff = retry_backoff(cfg)
+    primary_budget = 0.0
+    for key in primaries:
+        retries = seat_max_retries(cfg, key)
+        primary_budget = max(primary_budget, seat_timeout(cfg, key) * (1 + retries) + backoff * retries)
     fb_list = list(fallbacks)
     fallback_budget = seat_timeout(cfg, fb_list[0]) if fb_list else 0.0
     grace = math.ceil(max(0.0, float(join_grace_sec or 0.0)))

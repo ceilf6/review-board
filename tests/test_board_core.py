@@ -91,6 +91,7 @@ class ReviewBoardCoreAcceptanceTests(unittest.TestCase):
         cfg_file = self.base / "rev.json"
         cfg_file.write_text(json.dumps({
             "default_seats": ["s1", "s2"],
+            "default_max_retries": 0,
             "fallback_seats": [],
             "seats": {
                 "s1": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(sleeper)]},
@@ -145,6 +146,7 @@ print(f"## 结论: 通过\\n## 快照: {snap}\\n")
         cfg_file = self.base / "rev_race.json"
         cfg_file.write_text(json.dumps({
             "default_seats": ["s1"],
+            "default_max_retries": 0,
             "fallback_seats": [],
             "seats": {
                 "s1": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(fast_pass)]},
@@ -246,6 +248,7 @@ print(f"## 结论: 通过\\n## 快照: {snap}\\n")
         cfg = self.base / "cfg4.json"
         cfg.write_text(json.dumps({
             "default_seats": ["codex"],
+            "default_max_retries": 0,
             "fallback_seats": [],
             "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(passer)]}},
         }), encoding="utf-8")
@@ -278,6 +281,7 @@ print(f"## 结论: 请求修改\\n## 快照: {snap}\\n\\n### [R1] 缺少边界�
         cfg = self.base / "cfg5.json"
         cfg.write_text(json.dumps({
             "default_seats": ["codex"],
+            "default_max_retries": 0,
             "fallback_seats": [],
             "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(passer)]}},
         }), encoding="utf-8")
@@ -332,6 +336,7 @@ print(f"## 结论: 请求修改\\n## 快照: {snap}\\n\\n### [R1] 极端旧浏�
         cfg = self.base / "cfg7.json"
         cfg.write_text(json.dumps({
             "default_seats": ["codex"],
+            "default_max_retries": 0,
             "fallback_seats": [],
             "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(reviewer)]}},
         }), encoding="utf-8")
@@ -419,6 +424,7 @@ print(f"## 结论: 请求修改\\n## 快照: {snap}\\n\\n### [R1] 极端旧浏�
         cfg = self.base / "cfg10.json"
         cfg.write_text(json.dumps({
             "default_seats": ["killed", "empty", "clean"],
+            "default_max_retries": 0,
             "fallback_seats": [],
             "seats": {
                 "killed": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(crash_seat)]},
@@ -481,6 +487,7 @@ print(json.dumps(env, ensure_ascii=False))
         cfg = self.base / "cfg11.json"
         cfg.write_text(json.dumps({
             "default_seats": ["agy_ok", "agy_bad"],
+            "default_max_retries": 0,
             "fallback_seats": [],
             "seats": {
                 "agy_ok": {"kind": "agy", "cli": str(good_agy), "model": "gemini-4-carbon-high", "egress": "none", "format": "agy-json"},
@@ -527,6 +534,7 @@ print(json.dumps(env, ensure_ascii=False))
         cfg = self.base / "cfg12.json"
         cfg.write_text(json.dumps({
             "default_seats": ["codex"],
+            "default_max_retries": 0,
             "fallback_seats": [],
             "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(passer)]}},
         }), encoding="utf-8")
@@ -586,6 +594,7 @@ print(json.dumps(env, ensure_ascii=False))
         cfg = self.base / "cfg16.json"
         cfg.write_text(json.dumps({
             "default_seats": ["claude_seat", "judgment_seat"],
+            "default_max_retries": 0,
             "fallback_seats": [],
             "seats": {
                 "claude_seat": {"kind": "command", "model": "claude-sonnet-4-6", "egress": "none", "argv": [sys.executable, str(passer)]},
@@ -648,12 +657,14 @@ print("\\n".join(lines))
         cfg1 = self.base / "cfg17_1.json"
         cfg1.write_text(json.dumps({
             "default_seats": ["codex"],
+            "default_max_retries": 0,
             "fallback_seats": [],
             "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(r1_script)]}},
         }), encoding="utf-8")
         cfg2 = self.base / "cfg17_2.json"
         cfg2.write_text(json.dumps({
             "default_seats": ["codex"],
+            "default_max_retries": 0,
             "fallback_seats": [],
             "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(r2_script)]}},
         }), encoding="utf-8")

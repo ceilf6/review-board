@@ -89,6 +89,7 @@ class Round6RegressionTests(unittest.TestCase):
         }
         cfg.write_text(json.dumps({
             "default_seats": ["codex"],
+            "default_max_retries": 0,
             "fallback_seats": [],
             "rwp_script": str(rwp),
             "seats": {"codex": seat_cfg},
@@ -157,6 +158,7 @@ class Round6RegressionTests(unittest.TestCase):
         cfg = self.base / "cfg_idem.json"
         cfg.write_text(json.dumps({
             "default_seats": ["codex", "dsh"],
+            "default_max_retries": 0,
             "fallback_seats": [],
             "rwp_script": str(rwp),
             "seats": {"codex": seat_cfg_ok, "dsh": seat_cfg_bad},
