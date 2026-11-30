@@ -156,6 +156,7 @@ def build_launch_spec(seat_meta: dict[str, Any], seat_cfg: dict[str, Any]) -> di
         "author_vendor": seat_meta.get("author_vendor"),
         "independence": seat_meta.get("independence"),
         "model_verified": seat_meta.get("model_verified"),
+        "same_cli": bool(seat_meta.get("same_cli")),
     }
     seat_meta["launch_spec"] = dict(spec)
     return spec
@@ -220,13 +221,15 @@ def write_dispatch_config_snapshot(state_root: Path, board_id: str, round_num: i
 
 def read_dispatch_config_snapshot(state_root: Path, board_id: str, round_num: int) -> dict[str, Any] | None:
     snap = dispatch_config_snapshot_path(state_root, board_id, round_num)
-    if not snap.is_file():
+    if not snap.exists() and not snap.is_symlink():
         return None
     try:
         data = json.loads(snap.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    return data if isinstance(data, dict) else None
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"第 {int(round_num):02d} 轮冻结配置快照读取失败或已损坏 ({snap}): {exc}（可通过 --reviewers-config 显式覆盖恢复）") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"第 {int(round_num):02d} 轮冻结配置快照顶层不是 JSON 对象 ({snap})（可通过 --reviewers-config 显式覆盖恢复）")
+    return data
 
 
 def remove_dispatch_config_snapshot(state_root: Path, board_id: str, round_num: int) -> None:
@@ -288,6 +291,11 @@ def load_persisted_launch_spec(stage_dir: Path, seat_meta: dict[str, Any]) -> di
     for key in ("model", "vendor", "author_vendor", "independence", "egress", "model_verified"):
         if key in spec:
             seat_meta[key] = spec[key]
+    if "same_cli" in spec:
+        if spec["same_cli"]:
+            seat_meta["same_cli"] = True
+        else:
+            seat_meta.pop("same_cli", None)
     seat_meta["launch_spec"] = dict(spec)
     return spec
 

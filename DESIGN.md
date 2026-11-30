@@ -158,9 +158,9 @@ A 建讨论区 → 拍快照 → 后台派发 codex（GPT）、agy（Gemini）�
 
 ### 4.1 选席、席位时限与整轮预算（`scheduling_version: 2`）
 
-- **动态异构选席**：未传 `--seats` 时从 `candidate_seats` 过滤掉与作者同 CLI（席位键、`kind` 或 `cli` 可执行文件名）或同厂商（按生效模型推导）的席位，取前 `default_seat_count` 个。覆盖配置只给 `default_seats` 时退回旧的静态名册。替补从 `fallback_seats` 过滤同源项，被滤空时再从 `candidate_seats` 剩余项递补。同 CLI 席位强制 `independence: peer`。
+- **动态异构选席**：未传 `--seats` 时从 `candidate_seats` 过滤掉与作者同 CLI（席位键、`kind`、`cli` 或 `command` 席位 `argv[0]` 可执行文件名）或同厂商（按生效模型推导）的席位，取前 `default_seat_count` 个。覆盖配置只给 `default_seats` 时退回旧的静态名册。替补从 `fallback_seats` 过滤同源项，被滤空时再从 `candidate_seats` 剩余项递补。同 CLI 席位强制 `independence: peer`（并随 `launch.json` 冻结，接管时不受后续配置变更覆写）。
 - **席位时限**：每次尝试启动前成对采样墙钟与单调钟，`started_epoch`、`seat_deadline_epoch`、`attempt_round_deadline_epoch` 先落盘再 `Popen`。在线按单调钟到点终止（`seat_timeout`）；崩溃接管时按持久化墙钟还原起点与截止；自行退出的尝试用 `<seat_id>.exit.rc` 的 mtime 核验是否晚于截止。不做「无输出空闲超时」：agy 无头模式在结束前不产生任何输出。
-- **整轮预算**：auto 模式为 `max(主席位时限) + 首个替补时限 + 60s`（且不少于 `join_grace`）；显式 `--timeout` 为硬上限，从窗口起点计算；同窗口重入时传入更小的 `--timeout` 会回溯生效，已在原窗口内交稿但晚于新截止的尝试会被判为 `deadline_timeout`。每轮最多补位一次，且只在剩余时间不少于替补时限时补位，否则记 `fallback_skipped`。无 `scheduling_version` 的旧轮次保持旧规则（每次 dispatch 新窗口、剩余 > 5s 即补位）。
+- **整轮预算**：auto 模式为 `max(主席位时限) + 首个替补时限 + 60s`（且不少于 `join_grace`）；显式 `--timeout` 为硬上限，从窗口起点计算；同窗口重入时传入更小的 `--timeout` 会回溯生效，已在原窗口内交稿但晚于新截止的无头尝试会被判为 `deadline_timeout`，交互式交稿则转存入 `late/` 保留。每轮最多补位一次，且只在剩余时间不少于替补时限时补位，否则记 `fallback_skipped`。无 `scheduling_version` 的旧轮次保持旧规则（每次 dispatch 新窗口、剩余 > 5s 即补位）。
 - **离线截止分流**：派发窗口已过 `deadline_epoch` 时，即使 dispatch 进程已退出、尚未写 `sealed`，迟到的 `join`/`submit` 也归入 `late/`。
 - **派发配置快照与脱敏**：生效的 reviewers 配置以 0600 冻结在 `<state_root>/configs/<board_id>/round-NN.dispatch-config.json`（`close` 时删除），重入不受用户配置变更影响。每次尝试从子进程实际环境收集需遮蔽的值（席位 `env`、dsh 密钥文件注入的 `DEEPSEEK_API_KEY`、名称像凭据的环境变量），以 0600 写入该尝试的仓外暂存目录 `<seat_id>.redact.json`；`stderr_tail`、`failure_reason` 与归档日志一律经 `privacy.redact_text`（字面量 + 强规则 + IP）遮蔽。发布的 `reviews/*.md` 正文只遮蔽凭据类字面量（dsh 密钥、名称像凭据的环境变量），不改动评审引用的 IP 或普通词。新尝试的席位时限一律按当前（冻结或显式传入的）配置计算，`--retry-failed --reviewers-config` 调大的时限对重拉生效。
 

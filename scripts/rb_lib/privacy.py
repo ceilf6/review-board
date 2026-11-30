@@ -239,6 +239,7 @@ def strip_ip_literals(text: str) -> str:
 
 
 MIN_REDACT_LITERAL_LEN = 4
+PEM_BLOCK_RE = re.compile(r"-----BEGIN [A-Z0-9 _-]+KEY-----[\s\S]*?(?:-----END [A-Z0-9 _-]+KEY-----|$)")
 
 
 def mask_literals(text: str, literals: list[str] | tuple[str, ...] | set[str] | None) -> str:
@@ -250,10 +251,11 @@ def mask_literals(text: str, literals: list[str] | tuple[str, ...] | set[str] | 
 
 
 def redact_text(text: str, extra_literals: list[str] | tuple[str, ...] | set[str] | None = None) -> str:
-    """Mask known secret literals, strong secret patterns, and non-exempt IP literals in diagnostic text."""
+    """Mask known secret literals, full PEM blocks, strong secret patterns, and non-exempt IP literals in diagnostic text."""
     if not text:
         return text
     cleaned = mask_literals(text, extra_literals)
+    cleaned = PEM_BLOCK_RE.sub("<REDACTED:private_key>", cleaned)
     for rule_name, pattern in STRONG_RULES:
         cleaned = pattern.sub(f"<REDACTED:{rule_name}>", cleaned)
     return strip_ip_literals(cleaned)

@@ -803,6 +803,92 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
         self.assertEqual(rdata["seal_reason"], "deadline")
         self.assertFalse((Path(op["board_dir"]) / "round-01/reviews/seat-01.md").exists())
 
+    def test_round2_cr_regressions_command_argv_pem_block_ignore_probe_and_frozen_spec(self) -> None:
+        # 1. R1: command seat argv[0] matching author_cli is filtered in auto selection and marked peer when explicit
+        cfg_cmd = self._cfg("cmd_cli.json", {
+            "candidate_seats": ["external_agy", "codex_alt"],
+            "default_seat_count": 1,
+            "fallback_seats": [],
+            "seats": {
+                "external_agy": {"kind": "command", "model": "claude-opus-5-5", "egress": "none", "argv": ["/usr/local/bin/agy", "-p=x"]},
+                "codex_alt": self._cmd(self.passer, "gpt-6.2-astra", 5),
+            },
+        })
+        prim, _, _ = select_round_seats(
+            json.loads(cfg_cmd.read_text(encoding="utf-8")),
+            explicit_seats=None,
+            no_fallback=True,
+            author_cli="agy",
+            author_vendor="google",
+        )
+        self.assertEqual(prim, ["codex_alt"])
+        op_exp = json.loads(run_board(
+            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "exp-same-argv", "--author-cli", "agy", "--author-model", "gemini-4-carbon-medium", "--seats", "external_agy", "--reviewers-config", str(cfg_cmd)],
+            state_home=self.state_home,
+            cwd=self.repo,
+        ).stdout)
+        self.assertEqual(self._round(op_exp)["seats"][0]["independence"], "peer")
+
+        # 2. R3: multi-line PEM block body is completely scrubbed by redact_text
+        hdr = "-----" + "BEGIN RSA PRIVATE KEY-----"
+        ftr = "-----" + "END RSA PRIVATE KEY-----"
+        fake_pem = f"{hdr}\nMIIEpAIBAAKCAQEA_FAKE_BODY_LINE_1\nFAKE_BODY_LINE_2==\n{ftr}"
+        redacted_pem = redact_text(f"err:\n{fake_pem}\ntrailing")
+        self.assertNotIn("FAKE_BODY_LINE", redacted_pem)
+        self.assertIn("<REDACTED:private_key>", redacted_pem)
+
+        # 3. R2: git worktree ignoring only `*.json` still refuses state_root because `.log`/`.yml` would be trackable
+        from rb_lib.snapshots import state_root_tracked_worktree
+        json_only_repo = self.base / "json_only_repo"
+        init_temp_git_repo(json_only_repo)
+        (json_only_repo / ".gitignore").write_text("*.json\n", encoding="utf-8")
+        nested_state = json_only_repo / ".rb_state"
+        nested_state.mkdir()
+        self.assertIsNotNone(state_root_tracked_worktree(nested_state))
+
+        # 4. R4 & R7: frozen same_cli survives config swap on recovery; corrupted/missing v2 snapshot errors cleanly
+        cfg_claude = self._cfg("c1.json", {"default_seats": ["rev"], "fallback_seats": [], "seats": {"rev": self._cmd(self.passer, "claude-opus-5-5", 10)}})
+        op_v2 = json.loads(run_board(
+            ["open", "--code", "--base", "main", "--head", "HEAD", "--id", "v2-freeze", "--author-cli", "agy", "--author-model", "gemini-4-carbon-medium", "--reviewers-config", str(cfg_claude)],
+            state_home=self.state_home,
+            cwd=self.repo,
+        ).stdout)
+        snap = dispatch_config_snapshot_path(self.state_home, op_v2["board_id"], 1)
+        snap.write_text("{corrupt", encoding="utf-8")
+        bad_disp = run_board(["dispatch", op_v2["board_id"]], state_home=self.state_home, cwd=self.repo)
+        self.assertEqual(bad_disp.returncode, 2)
+        self.assertEqual(snap.read_text(encoding="utf-8"), "{corrupt")  # corrupted file preserved for inspection
+
+        # Swap `rev` in override config to run `agy` executable on recovery after `c1` already spawned an independent attempt
+        slow_ok = write_fake_reviewer_script(self.base / "slow_ok.py", "time.sleep(0.6)\n" + PASS_BODY)
+        cfg_launch = self._cfg("c_launch.json", {"default_seats": ["rev"], "fallback_seats": [], "seats": {"rev": self._cmd(slow_ok, "claude-opus-5-5", 10)}})
+        cfg_swap_agy = self._cfg("c_swap.json", {"default_seats": ["rev"], "fallback_seats": [], "seats": {"rev": {"kind": "command", "model": "claude-opus-5-5", "egress": "none", "argv": ["/usr/local/bin/agy", "-p=x"], "timeout_sec": 10}}})
+        op_sw = json.loads(run_board(
+            ["open", "--code", "--base", "main", "--head", "HEAD", "--id", "swap-indep", "--author-cli", "agy", "--author-model", "gemini-4-carbon-medium", "--reviewers-config", str(cfg_launch)],
+            state_home=self.state_home,
+            cwd=self.repo,
+        ).stdout)
+        self._dispatch_crash_after_spawn(op_sw["board_id"], cfg_launch)
+        rec = run_board(["dispatch", op_sw["board_id"], "--reviewers-config", str(cfg_swap_agy), "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
+        self.assertEqual(rec.returncode, 0, rec.stderr)
+        self.assertEqual(self._round(op_sw)["seats"][0]["independence"], "independent")
+
+    def test_tightened_timeout_preserves_interactive_submission_into_late_dir(self) -> None:
+        slow = write_fake_reviewer_script(self.base / "slow_int.py", "time.sleep(10)\n" + PASS_BODY)
+        cfg = self._cfg("cfg_int.json", {"default_seats": ["slow"], "fallback_seats": [], "seats": {"slow": self._cmd(slow, "gpt-6.2-astra", 30)}})
+        op = self._open(cfg)
+        bid = op["board_id"]
+        jn = json.loads(run_board(["join", bid, "--as", "human", "--model", "claude-opus-5-5"], state_home=self.state_home, cwd=self.repo).stdout)
+        self._dispatch_crash_after_spawn(bid, cfg)
+        time.sleep(1.3)
+        sub = run_board(["submit", "--ticket", jn["ticket"]], state_home=self.state_home, cwd=self.repo, input_text=f"## 结论: 通过\n## 快照: {op['snapshot_id']}\n")
+        self.assertEqual(sub.returncode, 0, sub.stderr)
+        res = run_board(["dispatch", bid, "--timeout", "1", "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        rdata = self._round(op)
+        self.assertTrue((Path(op["board_dir"]) / f"round-01/late/{jn['seat_id']}.md").is_file())
+        self.assertEqual(len(rdata["late_submissions"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -15,6 +15,7 @@ from .cmd_open import SKILL_ROOT, cmd_open, detect_author_defaults
 from .locks import (
     BoardResolutionError,
     atomic_write_json,
+    atomic_write_text,
     board_lock,
     get_state_root,
     read_json,
@@ -183,6 +184,8 @@ class WindowBinding:
 def _retroactively_cap_done_seat_if_past_deadline(
     srec: dict[str, Any],
     *,
+    rdata: dict[str, Any],
+    round_dir: Path,
     state_root: Path,
     board_id: str,
     round_num: int,
@@ -207,9 +210,24 @@ def _retroactively_cap_done_seat_if_past_deadline(
     if srec.get("origin") == "headless":
         srec["attempt_round_deadline_epoch"] = window_deadline_epoch
     if completed_epoch is not None and completed_epoch > window_deadline_epoch:
-        if sdir is not None and (sdir / f"{sid}.md").exists():
+        staged_md = (sdir / f"{sid}.md") if sdir is not None else None
+        if staged_md is not None and staged_md.is_file():
+            if srec.get("origin") == "interactive_join":
+                late_dir = round_dir / "late"
+                late_dir.mkdir(parents=True, exist_ok=True)
+                late_path = late_dir / f"{sid}.md"
+                atomic_write_text(late_path, staged_md.read_text(encoding="utf-8", errors="replace").rstrip() + "\n", mode=0o600)
+                late_subs = list(rdata.get("late_submissions") or [])
+                if not any(item.get("seat_id") == sid for item in late_subs):
+                    late_subs.append({
+                        "seat_id": sid,
+                        "display_name": srec.get("display_name", sid),
+                        "path": str(late_path),
+                        "submitted_at": srec.get("finished_at") or utc_now_iso(),
+                    })
+                rdata["late_submissions"] = late_subs
             try:
-                (sdir / f"{sid}.md").unlink()
+                staged_md.unlink()
             except OSError:
                 pass
         srec["status"] = "timeout"
@@ -268,8 +286,8 @@ def _recover_running_seat(
 
     if sdir_valid is not None:
         adopted_cfg = load_persisted_launch_spec(sdir_valid, srec)
-        if same_cli_fn is not None and same_cli_fn(srec):
-            # Attempts launched before same-CLI detection may carry a stale `independent` launch spec.
+        if "same_cli" not in adopted_cfg and same_cli_fn is not None and same_cli_fn(srec):
+            # Legacy attempts launched before `same_cli` was frozen in `launch.json`.
             srec["same_cli"] = True
             srec["independence"] = "peer"
             if isinstance(srec.get("launch_spec"), dict):
@@ -357,7 +375,7 @@ def _load_dispatch_reviewers_config(
     round_num: int,
     round_meta: dict[str, Any],
 ) -> dict[str, Any]:
-    """Explicit `--reviewers-config` > frozen per-round snapshot > path recorded at open (legacy rounds)."""
+    """Explicit `--reviewers-config` > frozen per-round snapshot > path recorded at open (legacy rounds only)."""
     if args.reviewers_config:
         cfg = load_reviewers_config(SKILL_ROOT, state_root, Path(args.reviewers_config).resolve())
         write_dispatch_config_snapshot(state_root, board_id, round_num, cfg)
@@ -365,6 +383,10 @@ def _load_dispatch_reviewers_config(
     frozen = read_dispatch_config_snapshot(state_root, board_id, round_num)
     if frozen is not None:
         return frozen
+    if is_scheduling_v2(round_meta):
+        raise FileNotFoundError(
+            f"缺少第 {round_num:02d} 轮冻结配置快照（可通过 --reviewers-config 显式指定配置文件恢复）"
+        )
     cfg_str = round_meta.get("reviewers_config")
     cfg = load_reviewers_config(SKILL_ROOT, state_root, Path(str(cfg_str)).resolve() if cfg_str else None)
     write_dispatch_config_snapshot(state_root, board_id, round_num, cfg)
@@ -457,23 +479,26 @@ def _run_dispatch_locked(
     if args.timeout is not None and int(args.timeout) <= 0:
         print("错误: --timeout 必须为正整数秒", file=sys.stderr)
         return 2
-    round_meta = read_json(round_file)
-    try:
-        rev_cfg = _load_dispatch_reviewers_config(args, state_root, board_id, round_num, round_meta)
-    except Exception as exc:
-        print(f"错误: 读取 reviewers 配置失败: {exc}", file=sys.stderr)
-        return 2
-    global_rwp = rev_cfg.get("rwp_script")
     snapshot_wt = canonical_snapshot_worktree(state_root, board_id, round_num)
-    expected_snapshot_id = str(round_meta["snapshot_id"])
     author_vendor = str(board_meta.get("author_vendor") or "unknown")
     author_cli = str(board_meta.get("author_cli") or "")
-    v2 = is_scheduling_v2(round_meta)
     poll_interval = float(args.poll_interval or 1.0)
+    rev_cfg: dict[str, Any] = {}
+    global_rwp: Any = None
+    expected_snapshot_id = ""
+    v2 = False
 
     active_procs: dict[str, RunningSeat] = {}
 
     def _launch_seat_record(srec: dict[str, Any], persist_rdata: dict[str, Any] | None = None) -> None:
+        # Re-check hard round deadline right before allocating a stage dir so slow prior recovery never over-spawns.
+        attempt_epoch, attempt_mono = paired_now()
+        dl_cap = as_epoch((persist_rdata or {}).get("deadline_epoch"))
+        if dl_cap is None and persist_rdata is not None:
+            dl_cap = parse_utc_iso(persist_rdata.get("deadline"))
+        if dl_cap is not None and attempt_epoch >= dl_cap:
+            srec["status"] = "pending"
+            return
         skey = srec.get("seat_key") or srec["display_name"]
         scfg = rev_cfg.get("seats", {}).get(skey)
         if not scfg:
@@ -492,8 +517,6 @@ def _run_dispatch_locked(
         if stage_dir.name not in hist:
             hist.append(stage_dir.name)
         srec["attempt_history"] = hist
-        # One paired clock sample is both persisted (epochs) and handed to the in-memory handle (monotonic).
-        attempt_epoch, attempt_mono = paired_now()
         # Every new attempt takes its limit from the current (frozen or explicitly passed) config.
         seat_limit = seat_timeout(rev_cfg, skey) if v2 else None
         for stale in STALE_ATTEMPT_FIELDS:
@@ -557,11 +580,20 @@ def _run_dispatch_locked(
             print(f"错误: 第 {round_num:02d} 轮已结算关闭 (.closed)，禁止重新派发或解封；请通过 open 开启新一轮。", file=sys.stderr)
             return 2
 
+        expected_snapshot_id = str(round_meta["snapshot_id"])
+        v2 = is_scheduling_v2(round_meta)
         if round_meta.get("sealed") and not args.retry_failed:
             was_already_sealed = True
             publish_persisted_staged_seats(round_dir, round_meta.get("seats", []), state_root)
             atomic_write_json(round_file, round_meta)
         else:
+            try:
+                rev_cfg = _load_dispatch_reviewers_config(args, state_root, board_id, round_num, round_meta)
+            except Exception as exc:
+                print(f"错误: 读取 reviewers 配置失败: {exc}", file=sys.stderr)
+                return 2
+            global_rwp = rev_cfg.get("rwp_script")
+            now_epoch, now_mono = paired_now()
             if args.retry_failed:
                 round_meta["sealed"] = False
                 round_meta["sealed_at"] = None
@@ -605,6 +637,8 @@ def _run_dispatch_locked(
                 if binding.mode == WINDOW_SAME and args.timeout is not None and st == "done":
                     _retroactively_cap_done_seat_if_past_deadline(
                         srec,
+                        rdata=round_meta,
+                        round_dir=round_dir,
                         state_root=state_root,
                         board_id=board_id,
                         round_num=round_num,

@@ -73,13 +73,17 @@ def state_root_tracked_worktree(state_root: Path) -> Path | None:
     if top.returncode != 0:
         return None
     worktree = Path(top.stdout.decode("utf-8", "replace").strip()).resolve()
-    # Probe each secret-bearing subtree with a non-hidden file name, one call per path (a multi-path
-    # `check-ignore` succeeds if any single path is ignored).
+    # Refuse if any file under `state_root` is already tracked in the index, and probe each secret-bearing
+    # subtree across representative extensions (json/log/yml) so a narrow `*.json` rule cannot sneak raw logs through.
+    tracked = _run_git(worktree, ["ls-files", "--", str(probe_dir)])
+    if tracked.returncode != 0 or tracked.stdout.strip():
+        return worktree
     for sub in ("configs", "inflight", "egress"):
-        probe_file = probe_dir / sub / "probe.json"
-        ignored = _run_git(worktree, ["check-ignore", "-q", "--no-index", str(probe_file)])
-        if ignored.returncode != 0:
-            return worktree
+        for probe_name in ("probe.json", "probe.log", "probe.yml"):
+            probe_file = probe_dir / sub / probe_name
+            ignored = _run_git(worktree, ["check-ignore", "-q", "--no-index", str(probe_file)])
+            if ignored.returncode != 0:
+                return worktree
     return None
 
 

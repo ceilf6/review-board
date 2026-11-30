@@ -82,6 +82,9 @@ def _seat_cli_names(seat_key: str, seat_cfg: dict[str, Any]) -> set[str]:
     cli_raw = str(seat_cfg.get("cli") or "").strip()
     if cli_raw:
         names.add(Path(cli_raw).name.lower())
+    argv_raw = seat_cfg.get("argv")
+    if isinstance(argv_raw, list) and argv_raw and str(argv_raw[0]).strip():
+        names.add(Path(str(argv_raw[0]).strip()).name.lower())
     names.discard("")
     names.discard("command")
     return names
