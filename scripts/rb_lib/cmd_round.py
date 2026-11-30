@@ -53,6 +53,7 @@ from .scheduling import (
     LEGACY_FALLBACK_MIN_REMAINING_SEC,
     LEGACY_ISO_TRUNCATION_TOLERANCE_SEC,
     as_epoch,
+    compute_round_budget,
     compute_next_poll_sleep,
     epoch_to_iso,
     explicit_timeout_warnings,
@@ -567,6 +568,24 @@ def _run_dispatch_locked(
                         print(f"警告: {warn}", file=sys.stderr)
             else:
                 timeout_sec = int(round_meta.get("timeout_sec") or 600)
+                if v2 and window_renewed and round_meta.get("timeout_mode") == "auto":
+                    # A new window recomputes the auto budget from the current config, so seat limits raised via
+                    # `--reviewers-config` are not cut short by a budget derived from the old limits.
+                    primaries = [
+                        str(s.get("seat_key"))
+                        for s in round_meta.get("seats", [])
+                        if s.get("origin") == "headless" and not s.get("is_fallback")
+                    ]
+                    pending_fallbacks = [] if round_meta.get("fallback_triggered") else list(round_meta.get("fallback_seats") or [])
+                    timeout_sec = compute_round_budget(
+                        rev_cfg, primaries, pending_fallbacks, join_grace_sec=float(round_meta.get("join_grace_sec") or 0)
+                    )
+                    round_meta["round_budget_sec"] = timeout_sec
+                elif v2 and window_renewed and round_meta.get("timeout_mode") == "explicit":
+                    headless_keys = [str(s.get("seat_key")) for s in round_meta.get("seats", []) if s.get("origin") == "headless"]
+                    round_meta["timeout_warnings"] = explicit_timeout_warnings(rev_cfg, headless_keys, timeout_sec)
+                    for warn in round_meta["timeout_warnings"]:
+                        print(f"警告: {warn}", file=sys.stderr)
             window_start_epoch = now_epoch if window_renewed else float(round_meta["dispatch_started_epoch"])
             window_deadline_epoch = window_start_epoch + timeout_sec
             round_meta["timeout_sec"] = timeout_sec
@@ -617,7 +636,8 @@ def _run_dispatch_locked(
                     if srec.get("status") in FAILURE_SEAT_STATUSES:
                         recovered_failures.append(srec)
 
-            if launch_allowed and any(fallback_eligible(u) for u in recovered_failures):
+            # Consider every failed headless seat on the roster, including failures persisted before a crash.
+            if launch_allowed and any(s.get("origin") == "headless" and fallback_eligible(s) for s in seats_list):
                 _maybe_spawn_fallback_unlocked(
                     round_meta,
                     rev_cfg,

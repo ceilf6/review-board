@@ -24,9 +24,17 @@ STRIPPED_SEAT_ENV_KEYS = frozenset({
 
 
 DEFAULT_CLAUDE_MAX_TURNS = 25
-SENSITIVE_ENV_KEY_RE = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH")
+# Whole `_`-delimited name tokens only: `AUTHOR`, `KEYBOARD`, `XAUTHORITY` must not count as credentials.
+SENSITIVE_ENV_KEY_RE = re.compile(r"(?:^|_)(?:API_?KEY|KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|AUTH)(?:_|$)")
+# Credential-adjacent names whose values are paths/sockets, not secrets.
+NON_SECRET_ENV_SUFFIX_RE = re.compile(r"_(?:FILE|PATH|DIR|SOCK)$")
 MIN_EXPLICIT_ENV_SECRET_LEN = 4
 MIN_SENSITIVE_ENV_SECRET_LEN = 8
+
+
+def is_credential_env_name(name: str) -> bool:
+    upper = name.upper()
+    return bool(SENSITIVE_ENV_KEY_RE.search(upper)) and not NON_SECRET_ENV_SUFFIX_RE.search(upper)
 
 
 def collect_secret_literals(child_env: dict[str, str]) -> list[str]:
@@ -40,7 +48,7 @@ def collect_secret_literals(child_env: dict[str, str]) -> list[str]:
         found.add(dsh_key)
     for k, v in child_env.items():
         sval = str(v).strip()
-        if len(sval) >= MIN_SENSITIVE_ENV_SECRET_LEN and SENSITIVE_ENV_KEY_RE.search(str(k).upper()):
+        if len(sval) >= MIN_SENSITIVE_ENV_SECRET_LEN and is_credential_env_name(str(k)):
             found.add(sval)
     return sorted(found)
 
@@ -61,7 +69,7 @@ def collect_redaction_literals(seat_cfg: dict[str, Any], child_env: dict[str, st
         found.add(dsh_key)
     for k, v in child_env.items():
         sval = str(v).strip()
-        if len(sval) >= MIN_SENSITIVE_ENV_SECRET_LEN and SENSITIVE_ENV_KEY_RE.search(str(k).upper()):
+        if len(sval) >= MIN_SENSITIVE_ENV_SECRET_LEN and is_credential_env_name(str(k)):
             found.add(sval)
     return sorted(found)
 
