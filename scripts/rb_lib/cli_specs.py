@@ -54,22 +54,11 @@ def collect_secret_literals(child_env: dict[str, str]) -> list[str]:
 
 
 def collect_redaction_literals(seat_cfg: dict[str, Any], child_env: dict[str, str]) -> list[str]:
-    """Values a seat child process can echo that must never reach round.json or repo logs.
-
-    Covers explicit `seat_cfg.env` values, the dsh key-file injected `DEEPSEEK_API_KEY`, and any
-    child env var whose name looks credential-like.
-    """
-    found: set[str] = set()
+    """Broad set for diagnostics: every credential literal plus all explicit `seat_cfg.env` values."""
+    found = set(collect_secret_literals(child_env))
     for ev in (seat_cfg.get("env") or {}).values():
         sval = str(ev).strip()
         if len(sval) >= MIN_EXPLICIT_ENV_SECRET_LEN:
-            found.add(sval)
-    dsh_key = str(child_env.get("DEEPSEEK_API_KEY") or "").strip()
-    if dsh_key:
-        found.add(dsh_key)
-    for k, v in child_env.items():
-        sval = str(v).strip()
-        if len(sval) >= MIN_SENSITIVE_ENV_SECRET_LEN and is_credential_env_name(str(k)):
             found.add(sval)
     return sorted(found)
 

@@ -345,7 +345,7 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
         cfg = self._cfg("cfg.json", {"default_seats": ["slow"], "fallback_seats": [], "seats": {"slow": self._cmd(self.sleeper, "gpt-6.2-astra", 1)}})
         op = self._open(cfg)
         self._dispatch_crash_after_spawn(op["board_id"], cfg)
-        time.sleep(1.5)
+        time.sleep(2.0)
         t0 = time.monotonic()
         res = run_board(["dispatch", op["board_id"], "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
         self.assertEqual(res.returncode, 0, res.stderr)
@@ -364,9 +364,9 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
             + PASS_BODY,
         )
         cfg = self._cfg("cfg.json", {"default_seats": ["s"], "fallback_seats": [], "seats": {"s": self._cmd(once_slow, "gpt-6.2-astra", 30)}})
-        op = self._open(cfg, "--timeout", "2")
+        op = self._open(cfg, "--timeout", "4")
         self._dispatch_crash_after_spawn(op["board_id"], cfg)
-        time.sleep(2.3)
+        time.sleep(4.3)
         res = run_board(["dispatch", op["board_id"], "--retry-failed", "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
         self.assertEqual(res.returncode, 0, res.stderr)
         seat = self._round(op)["seats"][0]
@@ -457,9 +457,9 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
                 "fb": self._cmd(self.passer, "deepseek-flash", 1),
             },
         })
-        op = self._open(cfg, "--timeout", "1")
+        op = self._open(cfg, "--timeout", "2")
         self._dispatch_crash_after_spawn(op["board_id"], cfg)
-        time.sleep(1.3)
+        time.sleep(2.5)
         res = run_board(["dispatch", op["board_id"], "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
         self.assertEqual(res.returncode, 0, res.stderr)
         rdata = self._round(op)
@@ -690,6 +690,33 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
         rdata = self._round(op)
         self.assertTrue(rdata["fallback_triggered"])
         self.assertEqual([s["status"] for s in rdata["seats"]], ["failed", "done", "done"])
+
+
+    def test_reentry_with_smaller_timeout_retroactively_caps_finished_orphan(self) -> None:
+        quick = write_fake_reviewer_script(self.base / "quick.py", "time.sleep(1.5)\n" + PASS_BODY)
+        cfg = self._cfg("cfg.json", {"default_seats": ["s"], "fallback_seats": [], "seats": {"s": self._cmd(quick, "gpt-6.2-astra", 30)}})
+        op = self._open(cfg)
+        self._dispatch_crash_after_spawn(op["board_id"], cfg)
+        time.sleep(2.5)
+        res = run_board(["dispatch", op["board_id"], "--timeout", "1", "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        rdata = self._round(op)
+        self.assertEqual(rdata["seats"][0]["failure_reason"], "deadline_timeout")
+        self.assertEqual(rdata["seal_reason"], "deadline")
+
+    def test_launch_failure_reason_is_redacted(self) -> None:
+        token_like = "ghp_" + "Q" * 24
+        cfg = self._cfg("cfg.json", {
+            "default_seats": ["odd"],
+            "fallback_seats": [],
+            "seats": {"odd": {"kind": "command", "model": "gpt-6.2-astra", "egress": token_like, "argv": [sys.executable, str(self.passer)], "timeout_sec": 5}},
+        })
+        op = self._open(cfg)
+        run_board(["dispatch", op["board_id"], "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
+        seat = self._round(op)["seats"][0]
+        self.assertEqual(seat["status"], "failed")
+        self.assertNotIn(token_like, seat["failure_reason"])
+        self.assertIn("<REDACTED:github_token>", seat["failure_reason"])
 
 
 if __name__ == "__main__":

@@ -24,6 +24,7 @@ from .locks import (
     utc_now_iso,
 )
 from .parser import FAILURE_SEAT_STATUSES
+from .privacy import redact_text
 from .runners import (
     RETRYABLE_FAILURE_STATUSES,
     EgressScriptMissingError,
@@ -53,14 +54,13 @@ from .scheduling import (
     LEGACY_FALLBACK_MIN_REMAINING_SEC,
     LEGACY_ISO_TRUNCATION_TOLERANCE_SEC,
     as_epoch,
-    compute_round_budget,
     compute_next_poll_sleep,
     epoch_to_iso,
-    explicit_timeout_warnings,
     is_same_cli_seat,
     is_scheduling_v2,
     paired_now,
     parse_utc_iso,
+    resolve_dispatch_window,
     seat_timeout,
 )
 from .snapshots import SnapshotError, canonical_snapshot_worktree, find_repo_roots, state_root_tracked_worktree
@@ -167,10 +167,7 @@ class WindowBinding:
     mode: str
     deadline_epoch: float
     legacy_prev_deadline_epoch: float | None = None
-
-    @property
-    def launch_allowed(self) -> bool:
-        return time.time() < self.deadline_epoch
+    launch_allowed: bool = True  # fixed at resolution time: False when re-entering an already expired window
 
     def bind_before_classification(self, srec: dict[str, Any]) -> None:
         if self.mode == WINDOW_SAME:
@@ -520,13 +517,13 @@ def _run_dispatch_locked(
             srec["staged_dir"] = None
             srec["status"] = "blocked:egress"
             srec["parse_state"] = "incomplete"
-            srec["failure_reason"] = str(exc)
+            srec["failure_reason"] = redact_text(str(exc))
         except Exception as exc:
             shutil.rmtree(stage_dir, ignore_errors=True)
             srec["staged_dir"] = None
             srec["status"] = "failed"
             srec["parse_state"] = "incomplete"
-            srec["failure_reason"] = str(exc)
+            srec["failure_reason"] = redact_text(str(exc))
         if persist_rdata is not None:
             atomic_write_json(round_file, persist_rdata)
 
@@ -553,42 +550,22 @@ def _run_dispatch_locked(
                 round_meta.pop("wakeup", None)
                 round_meta.pop("fallback_skipped", None)
 
-            # v2 crash re-entry continues the persisted window; --retry-failed and legacy rounds open a new one.
-            window_renewed = bool(args.retry_failed) or not v2 or not round_meta.get("dispatch_started_epoch")
             legacy_prev_deadline = None if v2 else parse_utc_iso(round_meta.get("deadline"))
-            if args.timeout is not None:
-                timeout_sec = int(args.timeout)
-                if v2:
-                    round_meta["timeout_mode"] = "explicit"
-                    headless_keys = [
-                        str(s.get("seat_key")) for s in round_meta.get("seats", []) if s.get("origin") == "headless"
-                    ]
-                    round_meta["timeout_warnings"] = explicit_timeout_warnings(rev_cfg, headless_keys, timeout_sec)
-                    for warn in round_meta["timeout_warnings"]:
-                        print(f"警告: {warn}", file=sys.stderr)
-            else:
-                timeout_sec = int(round_meta.get("timeout_sec") or 600)
-                if v2 and window_renewed and round_meta.get("timeout_mode") == "auto":
-                    # A new window recomputes the auto budget from the current config, so seat limits raised via
-                    # `--reviewers-config` are not cut short by a budget derived from the old limits.
-                    primaries = [
-                        str(s.get("seat_key"))
-                        for s in round_meta.get("seats", [])
-                        if s.get("origin") == "headless" and not s.get("is_fallback")
-                    ]
-                    pending_fallbacks = [] if round_meta.get("fallback_triggered") else list(round_meta.get("fallback_seats") or [])
-                    timeout_sec = compute_round_budget(
-                        rev_cfg, primaries, pending_fallbacks, join_grace_sec=float(round_meta.get("join_grace_sec") or 0)
-                    )
-                    round_meta["round_budget_sec"] = timeout_sec
-                elif v2 and window_renewed and round_meta.get("timeout_mode") == "explicit":
-                    headless_keys = [str(s.get("seat_key")) for s in round_meta.get("seats", []) if s.get("origin") == "headless"]
-                    round_meta["timeout_warnings"] = explicit_timeout_warnings(rev_cfg, headless_keys, timeout_sec)
-                    for warn in round_meta["timeout_warnings"]:
-                        print(f"警告: {warn}", file=sys.stderr)
-            window_start_epoch = now_epoch if window_renewed else float(round_meta["dispatch_started_epoch"])
-            window_deadline_epoch = window_start_epoch + timeout_sec
-            round_meta["timeout_sec"] = timeout_sec
+            window = resolve_dispatch_window(
+                round_meta, rev_cfg, explicit_timeout=args.timeout, retry_failed=bool(args.retry_failed), now_epoch=now_epoch
+            )
+            window_renewed = window.renewed
+            window_start_epoch = window.start_epoch
+            window_deadline_epoch = window.deadline_epoch
+            if window.timeout_mode is not None:
+                round_meta["timeout_mode"] = window.timeout_mode
+            if window.budget_sec is not None:
+                round_meta["round_budget_sec"] = window.budget_sec
+            if window.timeout_mode == "explicit" and (args.timeout is not None or window.renewed):
+                round_meta["timeout_warnings"] = window.warnings
+                for warn in window.warnings:
+                    print(f"警告: {warn}", file=sys.stderr)
+            round_meta["timeout_sec"] = window.timeout_sec
             round_meta["dispatch_started_epoch"] = window_start_epoch
             round_meta["dispatch_started_at"] = epoch_to_iso(window_start_epoch)
             round_meta["deadline_epoch"] = window_deadline_epoch
@@ -597,9 +574,10 @@ def _run_dispatch_locked(
                 mode=WINDOW_RETRY if args.retry_failed else (WINDOW_RENEWED if window_renewed else WINDOW_SAME),
                 deadline_epoch=window_deadline_epoch,
                 legacy_prev_deadline_epoch=legacy_prev_deadline,
+                launch_allowed=now_epoch < window_deadline_epoch,
             )
             # Re-entering a window that already expired offline must not spawn anything new.
-            launch_allowed = now_epoch < window_deadline_epoch
+            launch_allowed = binding.launch_allowed
 
             recovered_failures: list[dict[str, Any]] = []
             seats_list = round_meta.get("seats", [])

@@ -6,6 +6,7 @@ dispatch/open decisions can be unit-tested without spawning seats.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import math
 from pathlib import Path
@@ -245,3 +246,72 @@ def dispatch_window_expired(rdata: dict[str, Any], now_epoch: float | None = Non
     dl_iso = parse_utc_iso(rdata.get("deadline"))
     # Legacy ISO deadlines were truncated to whole seconds.
     return started and dl_iso is not None and now >= dl_iso + LEGACY_ISO_TRUNCATION_TOLERANCE_SEC
+
+
+@dataclass(frozen=True)
+class DispatchWindow:
+    """Resolved window for one `dispatch` invocation (pure result of `resolve_dispatch_window`)."""
+
+    renewed: bool
+    timeout_sec: int
+    timeout_mode: str | None
+    start_epoch: float
+    deadline_epoch: float
+    budget_sec: int | None
+    warnings: list[str]
+
+
+def round_primary_keys(round_meta: dict[str, Any]) -> list[str]:
+    return [
+        str(s.get("seat_key"))
+        for s in round_meta.get("seats", [])
+        if s.get("origin") == "headless" and not s.get("is_fallback")
+    ]
+
+
+def resolve_dispatch_window(
+    round_meta: dict[str, Any],
+    cfg: dict[str, Any],
+    *,
+    explicit_timeout: int | None,
+    retry_failed: bool,
+    now_epoch: float,
+) -> DispatchWindow:
+    """Decide window renewal, round timeout, and warnings for a dispatch invocation.
+
+    - v2 crash re-entry continues the persisted window; `--retry-failed`, the first dispatch, and legacy
+      rounds open a new one.
+    - An explicit `--timeout` is a hard cap measured from the window start (re-entry may shorten or extend it).
+    - A new auto-mode window recomputes the budget from the current config.
+    - Warnings always use the primary seats (same basis as `open`).
+    """
+    v2 = is_scheduling_v2(round_meta)
+    renewed = retry_failed or not v2 or not round_meta.get("dispatch_started_epoch")
+    mode = round_meta.get("timeout_mode") if v2 else None
+    budget: int | None = None
+    warnings: list[str] = []
+    primaries = round_primary_keys(round_meta)
+    if explicit_timeout is not None:
+        timeout_sec = int(explicit_timeout)
+        if v2:
+            mode = "explicit"
+    else:
+        timeout_sec = int(round_meta.get("timeout_sec") or 600)
+        if v2 and renewed and mode == "auto":
+            pending_fallbacks = [] if round_meta.get("fallback_triggered") else list(round_meta.get("fallback_seats") or [])
+            timeout_sec = compute_round_budget(
+                cfg, primaries, pending_fallbacks, join_grace_sec=float(round_meta.get("join_grace_sec") or 0)
+            )
+            budget = timeout_sec
+    if v2 and mode == "explicit" and (explicit_timeout is not None or renewed):
+        warnings = explicit_timeout_warnings(cfg, primaries, timeout_sec)
+    start = now_epoch if renewed else float(round_meta["dispatch_started_epoch"])
+    return DispatchWindow(
+        renewed=renewed,
+        timeout_sec=timeout_sec,
+        timeout_mode=mode,
+        start_epoch=start,
+        deadline_epoch=start + timeout_sec,
+        budget_sec=budget,
+        warnings=warnings,
+    )
