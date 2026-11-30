@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -28,7 +28,16 @@ from .locks import (
     utc_now_iso,
 )
 from .privacy import scan_text
-from .runners import build_launch_spec, build_seat_record, derive_vendor, load_reviewers_config
+from .runners import build_launch_spec, build_seat_record, derive_vendor, load_reviewers_config, write_dispatch_config_snapshot
+from .scheduling import (
+    SCHEDULING_VERSION,
+    compute_round_budget,
+    epoch_to_iso,
+    explicit_timeout_warnings,
+    is_same_cli_seat,
+    seat_timeout,
+    select_round_seats,
+)
 from .snapshots import (
     DirtyWorktreeError,
     SnapshotError,
@@ -214,15 +223,11 @@ def cmd_open(args: argparse.Namespace) -> int:
         print(f"错误: 读取 reviewers 配置失败: {exc}", file=sys.stderr)
         return 2
 
-    seat_names = (
-        [s.strip() for s in args.seats.split(",") if s.strip()]
-        if args.seats
-        else list(rev_cfg.get("default_seats", ["codex", "agy"]))
-    )
-    if not seat_names:
-        print("错误: 至少需要配置一个有效的评审席位", file=sys.stderr)
+    if args.timeout is not None and int(args.timeout) <= 0:
+        print("错误: --timeout 必须为正整数秒（省略则按席位时限自动推导整轮预算）", file=sys.stderr)
         return 2
-    for sname in seat_names:
+    explicit_seats = [s.strip() for s in args.seats.split(",") if s.strip()] if args.seats else None
+    for sname in explicit_seats or []:
         if sname not in (rev_cfg.get("seats") or {}):
             print(f"错误: 未在 reviewers 配置中找到席位 `{sname}`", file=sys.stderr)
             return 2
@@ -324,6 +329,26 @@ def cmd_open(args: argparse.Namespace) -> int:
         )
 
     author_cli, author_model, author_session = detect_author_defaults(args)
+    effective_author_cli = author_cli or str((existing_board_meta or {}).get("author_cli") or "")
+    effective_author_vendor = (
+        derive_vendor(author_model) if author_model else str((existing_board_meta or {}).get("author_vendor") or "unknown")
+    )
+    seat_names, fallback_names, selection_warnings = select_round_seats(
+        rev_cfg,
+        explicit_seats=explicit_seats,
+        no_fallback=bool(args.no_fallback),
+        author_cli=effective_author_cli,
+        author_vendor=effective_author_vendor,
+    )
+    if not seat_names:
+        print("错误: 至少需要配置一个有效的评审席位", file=sys.stderr)
+        return 2
+    for sname in seat_names:
+        if sname not in (rev_cfg.get("seats") or {}):
+            print(f"错误: 未在 reviewers 配置中找到席位 `{sname}`", file=sys.stderr)
+            return 2
+    for warn in selection_warnings:
+        print(f"警告: {warn}", file=sys.stderr)
     if kind == "code" and not author_model and not (existing_board_meta and existing_board_meta.get("author_model")):
         print(
             "警告: code 模式未指定 `--author-model`，作者厂商记为 unknown，所有席位将记为 peer，无法满足跨厂商独立 CR 法定票数。",
@@ -521,10 +546,12 @@ def cmd_open(args: argparse.Namespace) -> int:
                     )
 
             author_vendor = str(board_meta.get("author_vendor") or "unknown")
+            board_author_cli = str(board_meta.get("author_cli") or "")
             seats_roster: list[dict[str, Any]] = []
             for idx, sname in enumerate(seat_names, start=1):
                 scfg = rev_cfg["seats"][sname]
                 is_dsh = scfg.get("kind") == "dsh"
+                same_cli = is_same_cli_seat(sname, scfg, board_author_cli)
                 rec = build_seat_record(
                     seat_id=f"seat-{idx:02d}",
                     seat_key=sname,
@@ -534,10 +561,13 @@ def cmd_open(args: argparse.Namespace) -> int:
                     author_vendor=author_vendor,
                     egress=str(scfg.get("egress") or "run_with_proxy"),
                     delivered=snapshot["delivered_default"],
-                    extra={"author_vendor": author_vendor},
+                    same_cli=same_cli,
+                    extra={"author_vendor": author_vendor, "timeout_sec": seat_timeout(rev_cfg, sname)},
                 )
                 build_launch_spec(rec, scfg)
-                if kind == "plan" and rec["independence"] == "peer" and author_vendor != "unknown" and not is_dsh:
+                if same_cli:
+                    print(f"警告: 席位 `{sname}` 与作者使用同一 CLI ({board_author_cli})，记为 peer，不计入跨厂商独立票。", file=sys.stderr)
+                elif kind == "plan" and rec["independence"] == "peer" and author_vendor != "unknown" and not is_dsh:
                     print(f"警告: 席位 `{sname}` ({rec['model'] or 'unpinned'}) 与作者同源或未钉模型，记为 peer。", file=sys.stderr)
                 seats_roster.append(rec)
 
@@ -552,8 +582,17 @@ def cmd_open(args: argparse.Namespace) -> int:
 
             expect_ext = max(0, int(args.expect or 0))
             join_grace = float(args.join_grace) if args.join_grace is not None else 0.0
-            timeout_sec = int(args.timeout or 600)
-            deadline_dt = datetime.now(timezone.utc) + timedelta(seconds=timeout_sec)
+            if args.timeout is not None:
+                timeout_mode = "explicit"
+                timeout_sec = int(args.timeout)
+                timeout_warnings = explicit_timeout_warnings(rev_cfg, seat_names, timeout_sec)
+            else:
+                timeout_mode = "auto"
+                timeout_sec = compute_round_budget(rev_cfg, seat_names, fallback_names, join_grace_sec=join_grace)
+                timeout_warnings = []
+            for warn in timeout_warnings:
+                print(f"警告: {warn}", file=sys.stderr)
+            provisional_deadline = datetime.now(timezone.utc).timestamp() + timeout_sec
 
             round_meta = {
                 "board_id": board_id,
@@ -573,12 +612,19 @@ def cmd_open(args: argparse.Namespace) -> int:
                 "snapshot_worktree": None if blocked_by_privacy else snapshot["snapshot_worktree"],
                 "changed_files": snapshot["changed_files"],
                 "reviewers_config": str(cfg_path) if cfg_path else None,
-                "fallback_seats": [] if args.no_fallback else list(rev_cfg.get("fallback_seats", ["dsh"])),
+                "fallback_seats": fallback_names,
                 "fallback_triggered": False,
                 "expect_external": expect_ext,
                 "join_grace_sec": join_grace,
+                "scheduling_version": SCHEDULING_VERSION,
+                "timeout_mode": timeout_mode,
                 "timeout_sec": timeout_sec,
-                "deadline": deadline_dt.replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+                "round_budget_sec": timeout_sec,
+                "timeout_warnings": timeout_warnings,
+                "deadline": epoch_to_iso(provisional_deadline, millis=False),
+                "dispatch_started_at": None,
+                "dispatch_started_epoch": None,
+                "deadline_epoch": None,
                 "sealed": blocked_by_privacy,
                 "seal_generation": 1,
                 "sealed_at": utc_now_iso() if blocked_by_privacy else None,
@@ -597,6 +643,8 @@ def cmd_open(args: argparse.Namespace) -> int:
 
             board_meta["current_round"] = next_round
             board_meta["updated_at"] = utc_now_iso()
+            if not blocked_by_privacy:
+                write_dispatch_config_snapshot(state_root, board_id, next_round, rev_cfg)
             atomic_write_json(round_dir / "round.json", round_meta)
             atomic_write_json(board_dir / "board.json", board_meta)
             if pending_marker.exists():
@@ -632,5 +680,8 @@ def cmd_open(args: argparse.Namespace) -> int:
         "request_md": str(request_md_path),
         "snapshot_worktree": snapshot["snapshot_worktree"],
         "seats": [s["seat_id"] + ":" + s["display_name"] for s in seats_roster],
+        "fallback_seats": fallback_names,
+        "timeout_mode": timeout_mode,
+        "round_budget_sec": timeout_sec,
     }, ensure_ascii=False, indent=2))
     return 0

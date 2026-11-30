@@ -30,6 +30,7 @@ from .parser import (
     validate_verdicts_and_convergence,
 )
 from .privacy import scan_repository_files
+from .runners import remove_dispatch_config_snapshot
 from .staging import (
     is_terminal_seat_status,
     publish_persisted_staged_seats,
@@ -375,6 +376,7 @@ def cmd_close(args: argparse.Namespace) -> int:
                 if wt_str
                 else {"cleaned": True, "status": "none"}
             )
+            remove_dispatch_config_snapshot(state_root, str(board_meta["board_id"]), round_num)
             settled = round_meta.get("settled_result") or {
                 "status": check_res["status"],
                 "clean": check_res["clean"],
@@ -481,6 +483,7 @@ def cmd_close(args: argparse.Namespace) -> int:
             if wt_str
             else {"cleaned": True, "status": "none"}
         )
+        remove_dispatch_config_snapshot(state_root, str(board_meta["board_id"]), round_num)
         round_meta["sealed"] = True
         round_meta["status"] = "closed"
         round_meta["closed_at"] = utc_now_iso()

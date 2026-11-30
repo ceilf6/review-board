@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 from typing import Any
 
@@ -20,6 +21,33 @@ STRIPPED_SEAT_ENV_KEYS = frozenset({
     "ANTIGRAVITY_CONVERSATION_ID",
     "REVIEW_BOARD_AUTHOR_SESSION",
 })
+
+
+DEFAULT_CLAUDE_MAX_TURNS = 25
+SENSITIVE_ENV_KEY_RE = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH")
+MIN_EXPLICIT_ENV_SECRET_LEN = 4
+MIN_SENSITIVE_ENV_SECRET_LEN = 8
+
+
+def collect_redaction_literals(seat_cfg: dict[str, Any], child_env: dict[str, str]) -> list[str]:
+    """Values a seat child process can echo that must never reach round.json or repo logs.
+
+    Covers explicit `seat_cfg.env` values, the dsh key-file injected `DEEPSEEK_API_KEY`, and any
+    child env var whose name looks credential-like.
+    """
+    found: set[str] = set()
+    for ev in (seat_cfg.get("env") or {}).values():
+        sval = str(ev).strip()
+        if len(sval) >= MIN_EXPLICIT_ENV_SECRET_LEN:
+            found.add(sval)
+    dsh_key = str(child_env.get("DEEPSEEK_API_KEY") or "").strip()
+    if dsh_key:
+        found.add(dsh_key)
+    for k, v in child_env.items():
+        sval = str(v).strip()
+        if len(sval) >= MIN_SENSITIVE_ENV_SECRET_LEN and SENSITIVE_ENV_KEY_RE.search(str(k).upper()):
+            found.add(sval)
+    return sorted(found)
 
 
 class EgressScriptMissingError(FileNotFoundError):
@@ -210,7 +238,7 @@ def build_true_cli_command(
         argv = [exe, "-p"]
         if model:
             argv.extend(["--model", model])
-        max_turns = str(seat_cfg.get("max_turns") or 8)
+        max_turns = str(seat_cfg.get("max_turns") or DEFAULT_CLAUDE_MAX_TURNS)
         argv.extend([
             "--permission-mode",
             "plan",

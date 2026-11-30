@@ -1,9 +1,8 @@
-"""Handlers for `dispatch`, `join`, and `submit` subcommands (re-exporting `cmd_open`)."""
+"""Handler for the `dispatch` subcommand (re-exporting `cmd_open`, `cmd_join`, and `cmd_submit`)."""
 
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import shutil
@@ -15,18 +14,15 @@ from .cmd_open import SKILL_ROOT, cmd_open, detect_author_defaults
 from .locks import (
     BoardResolutionError,
     atomic_write_json,
-    atomic_write_text,
     board_lock,
     get_state_root,
-    make_ticket,
-    parse_ticket,
     read_json,
     resolve_board,
     seal_and_board_lock,
     try_file_lock,
     utc_now_iso,
 )
-from .parser import FAILURE_SEAT_STATUSES, parse_review_markdown
+from .parser import FAILURE_SEAT_STATUSES
 from .runners import (
     RETRYABLE_FAILURE_STATUSES,
     EgressScriptMissingError,
@@ -36,13 +32,13 @@ from .runners import (
     build_launch_spec,
     build_running_seat_handle,
     build_seat_record,
-    derive_vendor,
     finalize_finished_seat,
     kill_running_seat,
     load_persisted_launch_spec,
     load_reviewers_config,
     poll_running_seat,
     publish_persisted_staged_seats,
+    read_dispatch_config_snapshot,
     read_persisted_seat_pgid,
     should_trigger_fallback,
     spawn_seat,
@@ -50,10 +46,57 @@ from .runners import (
     trigger_author_wakeup,
     try_seal_round,
     validate_seat_stage_dir,
+    write_dispatch_config_snapshot,
+)
+from .scheduling import (
+    LEGACY_FALLBACK_MIN_REMAINING_SEC,
+    compute_next_poll_sleep,
+    epoch_to_iso,
+    explicit_timeout_warnings,
+    is_same_cli_seat,
+    is_scheduling_v2,
+    paired_now,
+    parse_utc_iso,
+    seat_timeout,
 )
 from .snapshots import SnapshotError, canonical_snapshot_worktree, find_repo_roots
 
+from .cmd_interactive import cmd_join, cmd_submit  # noqa: E402,F401  (re-exported for board.py)
+
 __all__ = ["cmd_open", "cmd_dispatch", "cmd_join", "cmd_submit", "detect_author_defaults"]
+
+
+STALE_ATTEMPT_FIELDS = (
+    "exit_code",
+    "failure_reason",
+    "finished_at",
+    "duration_sec",
+    "stderr_tail",
+    "egress_verified",
+)
+
+
+def _as_epoch(raw: Any) -> float | None:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    return float(raw)
+
+
+def _remaining_window_sec(rdata: dict[str, Any], now_epoch: float) -> float:
+    dl = _as_epoch(rdata.get("deadline_epoch"))
+    if dl is None:
+        dl = parse_utc_iso(rdata.get("deadline"))
+    return (dl - now_epoch) if dl is not None else 0.0
+
+
+def _first_valid_fallback(rdata: dict[str, Any], rev_cfg: dict[str, Any]) -> str | None:
+    existing_keys = {s.get("seat_key") for s in rdata.get("seats", [])}
+    for fb_key in rdata.get("fallback_seats") or []:
+        if fb_key in existing_keys:
+            continue
+        if (rev_cfg.get("seats") or {}).get(fb_key):
+            return fb_key
+    return None
 
 
 def _maybe_spawn_fallback_unlocked(
@@ -61,33 +104,52 @@ def _maybe_spawn_fallback_unlocked(
     rev_cfg: dict[str, Any],
     author_vendor: str,
     launch_fn: Any,
+    *,
+    author_cli: str = "",
+    now_epoch: float | None = None,
 ) -> None:
+    """Launch at most one fallback seat per round, only if the remaining window can fit its timeout."""
     if rdata.get("sealed") or rdata.get("fallback_triggered"):
         return
+    fb_key = _first_valid_fallback(rdata, rev_cfg)
+    if fb_key is None:
+        return
+    now = time.time() if now_epoch is None else now_epoch
+    remaining = _remaining_window_sec(rdata, now)
+    v2 = is_scheduling_v2(rdata)
+    if v2:
+        required = seat_timeout(rev_cfg, fb_key)
+        if remaining < required:
+            rdata["fallback_skipped"] = {
+                "seat_key": fb_key,
+                "reason": "insufficient_budget",
+                "remaining_sec": round(max(0.0, remaining), 1),
+                "required_sec": required,
+                "at": utc_now_iso(),
+            }
+            return
+    elif remaining <= LEGACY_FALLBACK_MIN_REMAINING_SEC:
+        return
+    fb_cfg = rev_cfg["seats"][fb_key]
     seats_list = rdata.get("seats", [])
-    existing_keys = {s.get("seat_key") for s in seats_list}
-    for fb_key in rdata.get("fallback_seats") or []:
-        if fb_key in existing_keys:
-            continue
-        fb_cfg = rev_cfg.get("seats", {}).get(fb_key)
-        if not fb_cfg:
-            continue
-        fb_rec = build_seat_record(
-            seat_id=f"seat-{len(seats_list) + 1:02d}",
-            seat_key=fb_key,
-            display_name=f"{fb_key}(fallback)",
-            origin="headless",
-            model=fb_cfg.get("model"),
-            author_vendor=author_vendor,
-            egress=str(fb_cfg.get("egress") or "run_with_proxy"),
-            delivered=rdata.get("delivered_default") or "full",
-            is_fallback=True,
-        )
-        seats_list.append(fb_rec)
-        rdata["seats"] = seats_list
-        rdata["fallback_triggered"] = True
-        launch_fn(fb_rec)
-        break
+    fb_rec = build_seat_record(
+        seat_id=f"seat-{len(seats_list) + 1:02d}",
+        seat_key=fb_key,
+        display_name=f"{fb_key}(fallback)",
+        origin="headless",
+        model=fb_cfg.get("model"),
+        author_vendor=author_vendor,
+        egress=str(fb_cfg.get("egress") or "run_with_proxy"),
+        delivered=rdata.get("delivered_default") or "full",
+        is_fallback=True,
+        same_cli=is_same_cli_seat(fb_key, fb_cfg, author_cli),
+        extra={"timeout_sec": seat_timeout(rev_cfg, fb_key)} if v2 else None,
+    )
+    seats_list.append(fb_rec)
+    rdata["seats"] = seats_list
+    rdata["fallback_triggered"] = True
+    rdata.pop("fallback_skipped", None)
+    launch_fn(fb_rec)
 
 
 def _recover_running_seat(
@@ -104,8 +166,19 @@ def _recover_running_seat(
     active_procs: dict[str, RunningSeat],
     recovered_failures: list[dict[str, Any]],
     launch_fn: Any,
+    now_epoch: float | None = None,
+    now_mono: float | None = None,
+    window_renewed: bool = False,
+    new_window_deadline_epoch: float | None = None,
 ) -> None:
-    """Adopt a live orphan seat, finalize a terminated orphan seat, or relaunch if interrupted before fork."""
+    """Adopt a live orphan seat, finalize a terminated orphan seat, or relaunch if interrupted before fork.
+
+    Live orphans keep their original start point and seat deadline (restored from persisted epochs).
+    Under `--retry-failed`, a live orphan already past its seat or old-window deadline is killed and
+    relaunched; one still within both is rebound to the new window so its on-time result is accepted.
+    """
+    if now_epoch is None or now_mono is None:
+        now_epoch, now_mono = paired_now()
     sdir_raw = srec.get("staged_dir")
     sdir_valid = validate_seat_stage_dir(state_root, board_id, round_num, srec["seat_id"], sdir_raw)
     if sdir_raw and sdir_valid is None and Path(str(sdir_raw)).exists():
@@ -126,6 +199,8 @@ def _recover_running_seat(
         recovered_pid = read_persisted_seat_pgid(sdir_valid, srec["seat_id"], int(srec.get("pid") or 0))
         if recovered_pid > 0:
             srec["pid"] = recovered_pid
+        started_epoch = _as_epoch(srec.get("started_epoch"))
+        seat_dl_epoch = _as_epoch(srec.get("seat_deadline_epoch"))
         adopted = build_running_seat_handle(
             seat_meta=srec,
             seat_cfg=adopted_cfg,
@@ -135,11 +210,36 @@ def _recover_running_seat(
             stage_dir=sdir_valid,
             proc=None,
             pid=recovered_pid,
-            started_at=dispatch_start,
+            started_at=(now_mono - max(0.0, now_epoch - started_epoch)) if started_epoch is not None else dispatch_start,
+            seat_deadline_mono=(now_mono + (seat_dl_epoch - now_epoch)) if seat_dl_epoch is not None else None,
         )
         rc = poll_running_seat(adopted)
         if rc is None:
-            active_procs[srec["seat_id"]] = adopted
+            old_window_dl = _as_epoch(srec.get("attempt_round_deadline_epoch"))
+            expired_reason: str | None = None
+            if seat_dl_epoch is not None and now_epoch >= seat_dl_epoch:
+                expired_reason = "seat_timeout"
+            elif retry_failed and old_window_dl is not None and now_epoch >= old_window_dl:
+                expired_reason = "deadline_timeout"
+            if expired_reason is None:
+                if window_renewed and new_window_deadline_epoch is not None:
+                    srec["attempt_round_deadline_epoch"] = new_window_deadline_epoch
+                active_procs[srec["seat_id"]] = adopted
+                return
+            kill_running_seat(adopted)
+            rc = poll_running_seat(adopted)
+            finalized = finalize_finished_seat(
+                adopted,
+                rc=-9 if rc is None else rc,
+                expected_snapshot_id=expected_snapshot_id,
+                round_num=round_num,
+                timeout_reason=expired_reason,
+            )
+            seats_list[idx] = finalized
+            if retry_failed:
+                launch_fn(finalized)
+            else:
+                recovered_failures.append(finalized)
             return
         invalid_md = adopted.stage_dir / f"{srec['seat_id']}.invalid.md"
         was_spawned = adopted.exit_rc_file.is_file() or adopted.alive_lock_file.exists() or any(
@@ -159,7 +259,6 @@ def _recover_running_seat(
                 rc=rc,
                 expected_snapshot_id=expected_snapshot_id,
                 round_num=round_num,
-                timed_out=False,
             )
             seats_list[idx] = finalized
             if finalized.get("status") != "done":
@@ -174,6 +273,27 @@ def _recover_running_seat(
     launch_fn(srec)
     if srec.get("status") in FAILURE_SEAT_STATUSES:
         recovered_failures.append(srec)
+
+
+def _load_dispatch_reviewers_config(
+    args: argparse.Namespace,
+    state_root: Path,
+    board_id: str,
+    round_num: int,
+    round_meta: dict[str, Any],
+) -> dict[str, Any]:
+    """Explicit `--reviewers-config` > frozen per-round snapshot > path recorded at open (legacy rounds)."""
+    if args.reviewers_config:
+        cfg = load_reviewers_config(SKILL_ROOT, state_root, Path(args.reviewers_config).resolve())
+        write_dispatch_config_snapshot(state_root, board_id, round_num, cfg)
+        return cfg
+    frozen = read_dispatch_config_snapshot(state_root, board_id, round_num)
+    if frozen is not None:
+        return frozen
+    cfg_str = round_meta.get("reviewers_config")
+    cfg = load_reviewers_config(SKILL_ROOT, state_root, Path(str(cfg_str)).resolve() if cfg_str else None)
+    write_dispatch_config_snapshot(state_root, board_id, round_num, cfg)
+    return cfg
 
 
 def _deliver_wakeup_once(
@@ -252,11 +372,12 @@ def _run_dispatch_locked(
     round_dir: Path,
     round_file: Path,
 ) -> int:
+    if args.timeout is not None and int(args.timeout) <= 0:
+        print("错误: --timeout 必须为正整数秒", file=sys.stderr)
+        return 2
     round_meta = read_json(round_file)
-    cfg_path_str = args.reviewers_config or round_meta.get("reviewers_config")
-    cfg_path = Path(cfg_path_str).resolve() if cfg_path_str else None
     try:
-        rev_cfg = load_reviewers_config(SKILL_ROOT, state_root, cfg_path)
+        rev_cfg = _load_dispatch_reviewers_config(args, state_root, board_id, round_num, round_meta)
     except Exception as exc:
         print(f"错误: 读取 reviewers 配置失败: {exc}", file=sys.stderr)
         return 2
@@ -264,17 +385,9 @@ def _run_dispatch_locked(
     snapshot_wt = canonical_snapshot_worktree(state_root, board_id, round_num)
     expected_snapshot_id = str(round_meta["snapshot_id"])
     author_vendor = str(board_meta.get("author_vendor") or "unknown")
-
-    timeout_sec = int(args.timeout or round_meta.get("timeout_sec", 600))
+    author_cli = str(board_meta.get("author_cli") or "")
+    v2 = is_scheduling_v2(round_meta)
     poll_interval = float(args.poll_interval or 1.0)
-    dispatch_start = time.monotonic()
-    deadline_mono = dispatch_start + timeout_sec
-    effective_deadline_iso = (
-        (datetime.now(timezone.utc) + timedelta(seconds=timeout_sec))
-        .replace(microsecond=0)
-        .isoformat()
-        .replace("+00:00", "Z")
-    )
 
     active_procs: dict[str, RunningSeat] = {}
 
@@ -288,7 +401,7 @@ def _run_dispatch_locked(
             if persist_rdata is not None:
                 atomic_write_json(round_file, persist_rdata)
             return
-        sync_seat_config_fields(srec, scfg, author_vendor)
+        sync_seat_config_fields(srec, scfg, author_vendor, author_cli)
         srec["author_vendor"] = author_vendor
         if srec.get("staged_dir"):
             archive_and_remove_stage_dir(round_dir, state_root, board_id, round_num, srec["seat_id"], srec.get("staged_dir"))
@@ -297,10 +410,24 @@ def _run_dispatch_locked(
         if stage_dir.name not in hist:
             hist.append(stage_dir.name)
         srec["attempt_history"] = hist
+        # One paired clock sample is both persisted (epochs) and handed to the in-memory handle (monotonic).
+        attempt_epoch, attempt_mono = paired_now()
+        seat_limit = seat_timeout(rev_cfg, skey, srec) if v2 else None
+        for stale in STALE_ATTEMPT_FIELDS:
+            srec.pop(stale, None)
+        srec["parse_state"] = None
+        srec["verdict"] = None
         srec["attempt_id"] = stage_dir.name
         srec["staged_dir"] = str(stage_dir)
         srec["status"] = "running"
-        srec["started_at"] = utc_now_iso()
+        srec["started_at"] = epoch_to_iso(attempt_epoch)
+        srec["started_epoch"] = attempt_epoch
+        srec["attempt_round_deadline_epoch"] = (persist_rdata or {}).get("deadline_epoch")
+        if seat_limit is not None:
+            srec["timeout_sec"] = seat_limit
+            srec["seat_deadline_epoch"] = attempt_epoch + seat_limit
+        else:
+            srec.pop("seat_deadline_epoch", None)
         srec["pid"] = None
         build_launch_spec(srec, scfg)
         # Persist attempt registration BEFORE spawning child process so mid-batch crashes never double-spawn!
@@ -318,6 +445,8 @@ def _run_dispatch_locked(
                 snapshot_wt=snapshot_wt,
                 global_rwp_script=global_rwp,
                 stage_dir=stage_dir,
+                attempt_mono=attempt_mono,
+                seat_deadline_mono=(attempt_mono + seat_limit) if seat_limit is not None else None,
             )
             active_procs[srec["seat_id"]] = running
         except EgressScriptMissingError as exc:
@@ -336,6 +465,9 @@ def _run_dispatch_locked(
             atomic_write_json(round_file, persist_rdata)
 
     was_already_sealed = False
+    now_epoch, now_mono = paired_now()
+    window_start_epoch = now_epoch
+    window_deadline_epoch = now_epoch
     with seal_and_board_lock(round_dir, board_dir):
         round_meta = read_json(round_file)
         if (round_dir / ".closed").is_file() or round_meta.get("closed_at"):
@@ -353,8 +485,29 @@ def _run_dispatch_locked(
                 round_meta["consumed_by"] = None
                 round_meta["seal_generation"] = int(round_meta.get("seal_generation") or 1) + 1
                 round_meta.pop("wakeup", None)
-            round_meta["deadline"] = effective_deadline_iso
+                round_meta.pop("fallback_skipped", None)
+
+            # v2 crash re-entry continues the persisted window; --retry-failed and legacy rounds open a new one.
+            window_renewed = bool(args.retry_failed) or not v2 or not round_meta.get("dispatch_started_epoch")
+            if args.timeout is not None:
+                timeout_sec = int(args.timeout)
+                if v2:
+                    round_meta["timeout_mode"] = "explicit"
+                    headless_keys = [
+                        str(s.get("seat_key")) for s in round_meta.get("seats", []) if s.get("origin") == "headless"
+                    ]
+                    round_meta["timeout_warnings"] = explicit_timeout_warnings(rev_cfg, headless_keys, timeout_sec)
+                    for warn in round_meta["timeout_warnings"]:
+                        print(f"警告: {warn}", file=sys.stderr)
+            else:
+                timeout_sec = int(round_meta.get("timeout_sec") or 600)
+            window_start_epoch = now_epoch if window_renewed else float(round_meta["dispatch_started_epoch"])
+            window_deadline_epoch = window_start_epoch + timeout_sec
             round_meta["timeout_sec"] = timeout_sec
+            round_meta["dispatch_started_epoch"] = window_start_epoch
+            round_meta["dispatch_started_at"] = epoch_to_iso(window_start_epoch)
+            round_meta["deadline_epoch"] = window_deadline_epoch
+            round_meta["deadline"] = epoch_to_iso(window_deadline_epoch, millis=False)
 
             recovered_failures: list[dict[str, Any]] = []
             seats_list = round_meta.get("seats", [])
@@ -371,11 +524,15 @@ def _run_dispatch_locked(
                         board_id=board_id,
                         round_num=round_num,
                         expected_snapshot_id=expected_snapshot_id,
-                        dispatch_start=dispatch_start,
+                        dispatch_start=now_mono - (now_epoch - window_start_epoch),
                         retry_failed=bool(args.retry_failed),
                         active_procs=active_procs,
                         recovered_failures=recovered_failures,
                         launch_fn=lambda sr: _launch_seat_record(sr, round_meta),
+                        now_epoch=now_epoch,
+                        now_mono=now_mono,
+                        window_renewed=window_renewed,
+                        new_window_deadline_epoch=window_deadline_epoch,
                     )
                     continue
 
@@ -384,13 +541,13 @@ def _run_dispatch_locked(
                     if srec.get("status") in FAILURE_SEAT_STATUSES:
                         recovered_failures.append(srec)
 
-            if (
-                recovered_failures
-                and (time.monotonic() + 5.0 < deadline_mono)
-                and any(should_trigger_fallback(u) for u in recovered_failures)
-            ):
+            if recovered_failures and any(should_trigger_fallback(u) for u in recovered_failures):
                 _maybe_spawn_fallback_unlocked(
-                    round_meta, rev_cfg, author_vendor, lambda sr: _launch_seat_record(sr, round_meta)
+                    round_meta,
+                    rev_cfg,
+                    author_vendor,
+                    lambda sr: _launch_seat_record(sr, round_meta),
+                    author_cli=author_cli,
                 )
 
             atomic_write_json(round_file, round_meta)
@@ -400,17 +557,24 @@ def _run_dispatch_locked(
         _print_dispatch_summary(board_id, board_meta_latest["alias"], round_num, final_rdata, wake_info)
         return 0
 
+    dispatch_start = now_mono - (now_epoch - window_start_epoch)
+    deadline_mono = now_mono + (window_deadline_epoch - now_epoch)
+
     def _reap_finished(at_deadline: bool = False) -> None:
         finished_updates: dict[str, dict[str, Any]] = {}
         for sid, running in list(active_procs.items()):
             rc = poll_running_seat(running)
-            killed_by_timeout = False
-            if rc is None and at_deadline:
-                kill_running_seat(running)
-                killed_by_timeout = True
-                rc = poll_running_seat(running)
-                if rc is None:
-                    rc = -9
+            timeout_reason: str | None = None
+            if rc is None:
+                if at_deadline:
+                    timeout_reason = "deadline_timeout"
+                elif running.seat_deadline_mono is not None and time.monotonic() >= running.seat_deadline_mono:
+                    timeout_reason = "seat_timeout"
+                if timeout_reason is not None:
+                    kill_running_seat(running)
+                    rc = poll_running_seat(running)
+                    if rc is None:
+                        rc = -9
             if rc is not None:
                 active_procs.pop(sid, None)
                 finished_updates[sid] = finalize_finished_seat(
@@ -418,7 +582,7 @@ def _run_dispatch_locked(
                     rc=rc,
                     expected_snapshot_id=expected_snapshot_id,
                     round_num=round_num,
-                    timed_out=killed_by_timeout,
+                    timeout_reason=timeout_reason,
                 )
 
         if not finished_updates:
@@ -431,12 +595,14 @@ def _run_dispatch_locked(
                 if s["seat_id"] in finished_updates:
                     seats_list[idx] = finished_updates[s["seat_id"]]
 
-            if (
-                not at_deadline
-                and (time.monotonic() + 5.0 < deadline_mono)
-                and any(should_trigger_fallback(u) for u in finished_updates.values())
-            ):
-                _maybe_spawn_fallback_unlocked(rdata, rev_cfg, author_vendor, lambda sr: _launch_seat_record(sr, rdata))
+            if not at_deadline and any(should_trigger_fallback(u) for u in finished_updates.values()):
+                _maybe_spawn_fallback_unlocked(
+                    rdata,
+                    rev_cfg,
+                    author_vendor,
+                    lambda sr: _launch_seat_record(sr, rdata),
+                    author_cli=author_cli,
+                )
 
             atomic_write_json(round_file, rdata)
 
@@ -463,7 +629,13 @@ def _run_dispatch_locked(
                 force_deadline=True,
             )
             break
-        time.sleep(poll_interval)
+        time.sleep(
+            compute_next_poll_sleep(
+                poll_interval,
+                time.monotonic(),
+                [r.seat_deadline_mono for r in active_procs.values()] + [deadline_mono],
+            )
+        )
 
     board_meta_latest, final_rdata, wake_info = _deliver_wakeup_once(board_dir, round_file, round_num)
     _print_dispatch_summary(board_id, board_meta_latest["alias"], round_num, final_rdata, wake_info)
@@ -507,273 +679,3 @@ def _print_dispatch_summary(
         ],
         "wakeup": wake_info,
     }, ensure_ascii=False, indent=2))
-
-
-def _print_ticket_reentry_json(mode: str, board_id: str, round_num: int, seat_id: str, ticket: str, round_dir: Path, rdata: dict[str, Any]) -> None:
-    print(json.dumps({
-        "mode": mode,
-        "board_id": board_id,
-        "round": round_num,
-        "seat_id": seat_id,
-        "ticket": ticket,
-        "snapshot_id": rdata["snapshot_id"],
-        "request_md": str(round_dir / "input/request.md"),
-        "snapshot_worktree": rdata["snapshot_worktree"],
-        "deadline": rdata["deadline"],
-    }, ensure_ascii=False, indent=2))
-
-
-def cmd_join(args: argparse.Namespace) -> int:
-    state_root = get_state_root()
-    repo_hint = Path(args.repo).resolve() if args.repo else None
-
-    if args.ticket:
-        try:
-            t_bid, t_round, t_seat, t_secret = parse_ticket(args.ticket)
-            _, board_dir, _ = resolve_board(t_bid, state_root=state_root)
-        except (ValueError, BoardResolutionError) as exc:
-            print(f"错误: {exc}", file=sys.stderr)
-            return 2
-        round_dir = board_dir / f"round-{t_round:02d}"
-        round_file_t = round_dir / "round.json"
-        if not round_file_t.is_file():
-            print(f"错误: 凭据指向的轮次不存在或已清理: round-{t_round:02d}", file=sys.stderr)
-            return 2
-        rdata = read_json(round_file_t)
-        is_late = bool(rdata.get("sealed")) or (round_dir / ".closed").exists()
-        for s in rdata.get("seats", []):
-            if s["seat_id"] == t_seat and s.get("ticket_secret") == t_secret:
-                _print_ticket_reentry_json("late" if is_late else "active_round", t_bid, t_round, t_seat, args.ticket, round_dir, rdata)
-                return 0
-        late_entry = (rdata.get("late_tickets") or {}).get(t_seat)
-        if late_entry and late_entry.get("ticket_secret") == t_secret:
-            _print_ticket_reentry_json("late", t_bid, t_round, t_seat, args.ticket, round_dir, rdata)
-            return 0
-        print("错误: 凭据校验不匹配", file=sys.stderr)
-        return 2
-
-    try:
-        board_id, board_dir, _ = resolve_board(args.board, repo_hint=repo_hint, state_root=state_root)
-    except BoardResolutionError as exc:
-        print(f"错误: {exc}", file=sys.stderr)
-        return 2
-
-    board_meta = read_json(board_dir / "board.json")
-    round_num = int(args.round or board_meta["current_round"])
-    round_dir = board_dir / f"round-{round_num:02d}"
-    round_file = round_dir / "round.json"
-    if not round_file.is_file():
-        print(f"错误: 讨论区尚未开启第 {round_num:02d} 轮", file=sys.stderr)
-        return 2
-
-    with seal_and_board_lock(round_dir, board_dir):
-        rdata = read_json(round_file)
-        pscan = rdata.get("privacy_scan") or {}
-        if not pscan.get("passed") and not pscan.get("bypassed"):
-            print(f"隐私闸门拦截: 第 {round_num:02d} 轮未通过隐私扫描，拒绝加入评审。", file=sys.stderr)
-            return 2
-
-        display_name = (args.as_name or "interactive").strip()
-        smodel = (args.model or "").strip() or None
-        author_vendor = str(board_meta.get("author_vendor") or "unknown")
-        delivered_scope = str(rdata.get("delivered_default") or "full")
-
-        if rdata.get("sealed") or (round_dir / ".closed").exists():
-            late_idx = len(rdata.get("late_tickets") or {}) + 1
-            seat_id = f"seat-late-{late_idx:02d}"
-            ticket, secret = make_ticket(board_id, round_num, seat_id)
-            late_tickets = dict(rdata.get("late_tickets") or {})
-            late_tickets[seat_id] = {
-                "display_name": display_name,
-                "model": smodel,
-                "vendor": derive_vendor(smodel),
-                "delivered": delivered_scope,
-                "ticket_secret": secret,
-                "joined_at": utc_now_iso(),
-            }
-            rdata["late_tickets"] = late_tickets
-            atomic_write_json(round_file, rdata)
-            mode = "late"
-            notice = f"第 {round_num:02d} 轮已封轮；你的提交将归入 round-{round_num:02d}/late/，不阻塞当前轮次，后续开启的新轮次将自动带入。"
-        else:
-            seats_list = rdata.get("seats", [])
-            seat_id = f"seat-{len(seats_list) + 1:02d}"
-            ticket, secret = make_ticket(board_id, round_num, seat_id)
-            seats_list.append(
-                build_seat_record(
-                    seat_id=seat_id,
-                    seat_key="interactive",
-                    display_name=display_name,
-                    origin="interactive_join",
-                    model=smodel,
-                    author_vendor=author_vendor,
-                    egress="interactive",
-                    delivered=delivered_scope,
-                    status="joined",
-                    extra={"ticket_secret": secret, "joined_at": utc_now_iso()},
-                )
-            )
-            rdata["seats"] = seats_list
-            atomic_write_json(round_file, rdata)
-            mode = "active_round"
-            notice = f"已成功占席 {seat_id}；dispatch 将等待你通过 `submit --ticket` 交稿（直至 deadline）。"
-
-    print(json.dumps({
-        "mode": mode,
-        "notice": notice,
-        "board_id": board_id,
-        "alias": board_meta["alias"],
-        "round": round_num,
-        "seat_id": seat_id,
-        "display_name": display_name,
-        "ticket": ticket,
-        "delivered": delivered_scope,
-        "snapshot_id": rdata["snapshot_id"],
-        "request_md": str(round_dir / "input/request.md"),
-        "snapshot_worktree": rdata["snapshot_worktree"],
-        "deadline": rdata["deadline"],
-    }, ensure_ascii=False, indent=2))
-    return 0
-
-
-def cmd_submit(args: argparse.Namespace) -> int:
-    state_root = get_state_root()
-    try:
-        board_id, round_num, seat_id, secret = parse_ticket(args.ticket)
-        _, board_dir, _ = resolve_board(board_id, state_root=state_root)
-    except (ValueError, BoardResolutionError) as exc:
-        print(f"错误: {exc}", file=sys.stderr)
-        return 2
-
-    round_dir = board_dir / f"round-{round_num:02d}"
-    round_file = round_dir / "round.json"
-    if not round_file.is_file():
-        print(f"错误: 凭据指向的轮次不存在: round-{round_num:02d}", file=sys.stderr)
-        return 2
-
-    if args.file:
-        fpath = Path(args.file).expanduser()
-        if not fpath.is_file():
-            print(f"错误: 评审文件不存在: {fpath}", file=sys.stderr)
-            return 2
-        content = fpath.read_text(encoding="utf-8")
-    else:
-        content = sys.stdin.read()
-
-    rdata_preview = read_json(round_file)
-    expected_snapshot_id = str(rdata_preview["snapshot_id"])
-    parsed = parse_review_markdown(
-        content,
-        expected_snapshot_id=expected_snapshot_id,
-        round_num=round_num,
-        seat_id=seat_id,
-        seat_label=seat_id,
-    )
-    if parsed["seat_state"] == "incomplete":
-        print(
-            f"错误: 提交内容不符合输出契约 ({parsed['reason']}): {'; '.join(parsed['warnings'])}\n"
-            f"请确保包含 `## 结论: 通过 | 请求修改 | 需人工判断` 与 `## 快照: {expected_snapshot_id}`。",
-            file=sys.stderr,
-        )
-        return 2
-
-    with seal_and_board_lock(round_dir, board_dir):
-        rdata = read_json(round_file)
-        is_round_sealed = bool(rdata.get("sealed")) or (round_dir / ".closed").exists()
-
-        matched_seat: dict[str, Any] | None = None
-        for s in rdata.get("seats", []):
-            if s["seat_id"] == seat_id:
-                if s.get("ticket_secret") != secret:
-                    print("错误: 提交凭据密钥不匹配", file=sys.stderr)
-                    return 2
-                matched_seat = s
-                break
-
-        late_tickets = rdata.get("late_tickets") or {}
-        matched_late = late_tickets.get(seat_id)
-        if matched_seat is None and (not matched_late or matched_late.get("ticket_secret") != secret):
-            print(f"错误: 未找到与凭据匹配的席位 {seat_id}", file=sys.stderr)
-            return 2
-
-        seat_already_done = matched_seat is not None and (
-            matched_seat.get("status") == "done" or (round_dir / "reviews" / f"{seat_id}.md").is_file()
-        )
-        if seat_already_done:
-            if is_round_sealed:
-                print(
-                    f"错误: 席位 {seat_id} 已在本轮完成交稿且本轮已封轮，禁止再次写入 late/（如需补充意见请 join 最新轮次）",
-                    file=sys.stderr,
-                )
-                return 2
-            if not args.replace:
-                print(f"错误: 席位 {seat_id} 已完成交稿，拒绝重复覆盖（如需覆盖请显式传 --replace）", file=sys.stderr)
-                return 2
-
-        if is_round_sealed or matched_seat is None:
-            late_dir = round_dir / "late"
-            late_dir.mkdir(parents=True, exist_ok=True)
-            late_path = late_dir / f"{seat_id}.md"
-            late_rel_key = f"round-{round_num:02d}/late/{seat_id}.md"
-            bmeta_live = read_json(board_dir / "board.json")
-            if late_rel_key in set(bmeta_live.get("ingested_late_files") or []):
-                print(
-                    f"错误: 迟到席位报告 {late_rel_key} 已被后续轮次带入，拒绝覆盖已消费的归档；请直接 join 当前最新轮次交稿",
-                    file=sys.stderr,
-                )
-                return 2
-            if late_path.is_file() and not args.replace:
-                print(f"错误: 迟到席位报告 {late_path} 已存在；如需覆盖请传 --replace", file=sys.stderr)
-                return 2
-            atomic_write_text(late_path, content.rstrip() + "\n", mode=0o600)
-            late_subs = list(rdata.get("late_submissions") or [])
-            late_subs.append({
-                "seat_id": seat_id,
-                "display_name": (matched_seat or matched_late or {}).get("display_name", seat_id),
-                "path": str(late_path),
-                "submitted_at": utc_now_iso(),
-            })
-            rdata["late_submissions"] = late_subs
-            atomic_write_json(round_file, rdata)
-            print(json.dumps({
-                "destination": "late",
-                "board_id": board_id,
-                "round": round_num,
-                "seat_id": seat_id,
-                "path": str(late_path),
-            }, ensure_ascii=False, indent=2))
-            return 0
-
-        existing_stage = matched_seat.get("staged_dir")
-        if existing_stage:
-            raw_existing = Path(str(existing_stage))
-            if raw_existing.exists() or raw_existing.is_symlink():
-                validated_stage = validate_seat_stage_dir(state_root, board_id, round_num, seat_id, existing_stage)
-                if validated_stage is None:
-                    print(f"错误: 席位 {seat_id} 的暂存目录归属校验失败，拒绝写入", file=sys.stderr)
-                    return 2
-                stage_dir = validated_stage
-            else:
-                stage_dir = allocate_inflight_stage_dir(state_root, board_id, round_num, seat_id)
-        else:
-            stage_dir = allocate_inflight_stage_dir(state_root, board_id, round_num, seat_id)
-        staged_review = stage_dir / f"{seat_id}.md"
-        atomic_write_text(staged_review, content.rstrip() + "\n", mode=0o600)
-        matched_seat["staged_dir"] = str(stage_dir)
-        matched_seat["status"] = "done"
-        matched_seat["parse_state"] = parsed["seat_state"]
-        matched_seat["verdict"] = parsed["verdict"]
-        matched_seat["finished_at"] = utc_now_iso()
-        atomic_write_json(round_file, rdata)
-
-    print(json.dumps({
-        "destination": "reviews",
-        "staged_until_seal": True,
-        "board_id": board_id,
-        "round": round_num,
-        "seat_id": seat_id,
-        "parse_state": parsed["seat_state"],
-        "verdict": parsed["verdict"],
-        "path": str(round_dir / "reviews" / f"{seat_id}.md"),
-    }, ensure_ascii=False, indent=2))
-    return 0

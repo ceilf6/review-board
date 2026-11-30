@@ -238,6 +238,26 @@ def strip_ip_literals(text: str) -> str:
     return cleaned
 
 
+MIN_REDACT_LITERAL_LEN = 4
+
+
+def redact_text(text: str, extra_literals: list[str] | tuple[str, ...] | set[str] | None = None) -> str:
+    """Mask known secret literals, strong secret patterns, and non-exempt IP literals in diagnostic text."""
+    if not text:
+        return text
+    cleaned = text
+    literals = sorted(
+        {str(lit) for lit in (extra_literals or []) if lit and len(str(lit)) >= MIN_REDACT_LITERAL_LEN},
+        key=len,
+        reverse=True,
+    )
+    for lit in literals:
+        cleaned = cleaned.replace(lit, "<REDACTED>")
+    for rule_name, pattern in STRONG_RULES:
+        cleaned = pattern.sub(f"<REDACTED:{rule_name}>", cleaned)
+    return strip_ip_literals(cleaned)
+
+
 def scan_repository_files(repo_dir: Path) -> list[dict[str, Any]]:
     """Scan tracked or non-git files in repo_dir for self-check in CI (§10.6)."""
     hits: list[dict[str, Any]] = []
