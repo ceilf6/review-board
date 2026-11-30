@@ -201,6 +201,83 @@ class AutoRetryDispatchTests(unittest.TestCase):
         self.assertEqual(rdata["seats"][1]["status"], "done")
         self.assertEqual([s["seat_key"] for s in rdata["seats"]], ["bad", "fb"])
 
+    def _rwp(self, name: str, body: str) -> Path:
+        path = self.base / name
+        path.write_text(body, encoding="utf-8")
+        return path
+
+    def test_transient_egress_jitter_retries_then_succeeds(self) -> None:
+        marker = self.base / "egress_once"
+        rwp = self._rwp(
+            "rwp_jitter.sh",
+            "run_with_proxy() {\n"
+            f"  if [ ! -f {marker} ]; then\n"
+            f"    : > {marker}\n"
+            "    printf 'curl: (28) Operation timed out after 30000ms\\n' >&2\n"
+            "    return 1\n"
+            "  fi\n"
+            "  printf '✓ 住宅代理出口校验通过\\n' >&2\n"
+            "  \"$@\"\n"
+            "}\n",
+        )
+        cfg = self._cfg({
+            "default_max_retries": 1,
+            "default_seats": ["jittery"],
+            "fallback_seats": ["fb"],
+            "seats": {
+                "jittery": {**self._cmd(self.passer, "gpt-6.2-astra", 5), "egress": "run_with_proxy"},
+                "fb": self._cmd(self.passer, "deepseek-flash", 5),
+            },
+        })
+        op = self._open(cfg)
+        res = run_board(
+            ["dispatch", op["board_id"], "--poll-interval", "0.05"],
+            state_home=self.state_home,
+            cwd=self.repo,
+            extra_env={"REVIEW_BOARD_RWP_SCRIPT": str(rwp)},
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        rdata = self._round(op)
+        self.assertEqual(len(rdata["seats"]), 1)
+        seat = rdata["seats"][0]
+        self.assertEqual(seat["status"], "done")
+        self.assertEqual(seat["auto_retries_used"], 1)
+        self.assertEqual([a["status"] for a in seat["attempts"]], ["blocked:egress", "done"])
+        self.assertFalse(rdata["fallback_triggered"])
+
+    def test_deterministic_egress_rejection_falls_back_without_retry(self) -> None:
+        rwp = self._rwp(
+            "rwp_reject.sh",
+            "run_with_proxy() {\n"
+            "  printf 'curl: (35) SSL_connect error\\n' >&2\n"
+            "  printf '✗ 出口纯净度 42/100 [纯净度不达标]\\n' >&2\n"
+            "  return 1\n"
+            "}\n",
+        )
+        cfg = self._cfg({
+            "default_max_retries": 1,
+            "default_seats": ["rejected"],
+            "fallback_seats": ["fb"],
+            "seats": {
+                "rejected": {**self._cmd(self.passer, "gpt-6.2-astra", 5), "egress": "run_with_proxy"},
+                "fb": self._cmd(self.passer, "deepseek-flash", 5),
+            },
+        })
+        op = self._open(cfg)
+        res = run_board(
+            ["dispatch", op["board_id"], "--poll-interval", "0.05"],
+            state_home=self.state_home,
+            cwd=self.repo,
+            extra_env={"REVIEW_BOARD_RWP_SCRIPT": str(rwp)},
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        rdata = self._round(op)
+        primary = rdata["seats"][0]
+        self.assertEqual(primary["status"], "blocked:egress")
+        self.assertFalse(primary.get("egress_transient"))
+        self.assertEqual(len(primary["attempts"]), 1)
+        self.assertEqual(rdata["seats"][1]["status"], "done")
+
     def test_skipped_fallback_keeps_single_slot_across_reentry_and_recovery(self) -> None:
         cfg = self._cfg({
             "default_max_retries": 0,

@@ -124,9 +124,6 @@ def _maybe_spawn_fallback_unlocked(
     """Launch at most one fallback seat per round, only if the remaining window can fit its timeout."""
     if rdata.get("sealed") or rdata.get("fallback_triggered"):
         return
-    if any(s.get("is_fallback") for s in rdata.get("seats", [])):
-        # The round's single fallback slot is already consumed (running, done, or budget-skipped placeholder).
-        return
     fb_key = _first_valid_fallback(rdata, rev_cfg)
     if fb_key is None:
         return
@@ -549,10 +546,13 @@ def _run_dispatch_locked(
         skey = srec.get("seat_key") or srec["display_name"]
         scfg = rev_cfg.get("seats", {}).get(skey)
         if not scfg:
+            for stale in STALE_ATTEMPT_FIELDS:
+                srec.pop(stale, None)
             srec["status"] = "failed"
             srec["parse_state"] = "incomplete"
             srec["non_retryable"] = True
             srec["failure_reason"] = f"missing seat config: {skey}"
+            srec["finished_at"] = utc_now_iso()
             srec["attempt_id"] = f"cfgerr-{len(srec.get('attempts') or []) + 1}"
             archive_attempt(srec)
             if persist_rdata is not None:
@@ -618,8 +618,8 @@ def _run_dispatch_locked(
             srec["staged_dir"] = None
             srec["status"] = "failed"
             srec["parse_state"] = "incomplete"
-            # Only deterministic launch errors skip retry; EMFILE/ENOSPC-style OSErrors may be transient.
-            srec["non_retryable"] = isinstance(exc, (FileNotFoundError, ValueError, PermissionError))
+            # Startup failures never retry: the launcher already handed over to the fallback slot.
+            srec["non_retryable"] = True
             srec["failure_reason"] = redact_text(str(exc))
             archive_attempt(srec)
         srec.pop("retry_not_before", None)

@@ -328,6 +328,9 @@ def pending_fallback_keys(round_meta: dict[str, Any], cfg: dict[str, Any]) -> li
     """The round's single, not-yet-used fallback (first valid key not already on the roster), if any."""
     if round_meta.get("fallback_triggered"):
         return []
+    if any(s.get("is_fallback") for s in round_meta.get("seats", [])):
+        # The single fallback slot is already on the roster (running, done, or budget-skipped placeholder).
+        return []
     seats_cfg = cfg.get("seats") or {}
     roster_keys = {str(s.get("seat_key")) for s in round_meta.get("seats", [])}
     return [k for k in (round_meta.get("fallback_seats") or []) if k in seats_cfg and k not in roster_keys][:1]
