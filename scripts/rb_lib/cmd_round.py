@@ -50,6 +50,8 @@ from .runners import (
 )
 from .scheduling import (
     LEGACY_FALLBACK_MIN_REMAINING_SEC,
+    LEGACY_ISO_TRUNCATION_TOLERANCE_SEC,
+    as_epoch,
     compute_next_poll_sleep,
     epoch_to_iso,
     explicit_timeout_warnings,
@@ -59,7 +61,7 @@ from .scheduling import (
     parse_utc_iso,
     seat_timeout,
 )
-from .snapshots import SnapshotError, canonical_snapshot_worktree, find_repo_roots
+from .snapshots import SnapshotError, canonical_snapshot_worktree, find_repo_roots, state_root_tracked_worktree
 
 from .cmd_interactive import cmd_join, cmd_submit  # noqa: E402,F401  (re-exported for board.py)
 
@@ -76,17 +78,16 @@ STALE_ATTEMPT_FIELDS = (
 )
 
 
-def _as_epoch(raw: Any) -> float | None:
-    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
-        return None
-    return float(raw)
-
-
 def _remaining_window_sec(rdata: dict[str, Any], now_epoch: float) -> float:
-    dl = _as_epoch(rdata.get("deadline_epoch"))
+    dl = as_epoch(rdata.get("deadline_epoch"))
     if dl is None:
         dl = parse_utc_iso(rdata.get("deadline"))
     return (dl - now_epoch) if dl is not None else 0.0
+
+
+def fallback_eligible(seat: dict[str, Any]) -> bool:
+    """A finished failure that may trigger the round's single fallback (never after a window-deadline kill)."""
+    return should_trigger_fallback(seat) and seat.get("failure_reason") != "deadline_timeout"
 
 
 def _first_valid_fallback(rdata: dict[str, Any], rev_cfg: dict[str, Any]) -> str | None:
@@ -170,22 +171,45 @@ def _recover_running_seat(
     now_mono: float | None = None,
     window_renewed: bool = False,
     new_window_deadline_epoch: float | None = None,
+    legacy_prev_deadline_epoch: float | None = None,
+    launch_allowed: bool = True,
+    same_cli_fn: Any = None,
 ) -> None:
     """Adopt a live orphan seat, finalize a terminated orphan seat, or relaunch if interrupted before fork.
 
-    Live orphans keep their original start point and seat deadline (restored from persisted epochs).
-    Under `--retry-failed`, a live orphan already past its seat or old-window deadline is killed and
-    relaunched; one still within both is rebound to the new window so its on-time result is accepted.
+    Window binding:
+    - Crash re-entry of the same window (`window_renewed=False`): every running attempt is bound to the
+      current window deadline (which reflects any `dispatch --timeout` override) before classification.
+    - `--retry-failed`: exited orphans are judged against the window they ran in; a live orphan already past
+      its seat or old-window deadline is killed and relaunched, otherwise it is rebound to the new window.
+    - Legacy rounds (window renewed on every dispatch): missing float deadlines are backfilled from the
+      previous ISO deadline (+1s truncation tolerance) and live orphans are rebound to the new window.
     """
     if now_epoch is None or now_mono is None:
         now_epoch, now_mono = paired_now()
+
+    def _relaunch(target: dict[str, Any]) -> None:
+        launch_fn(target)
+        if target.get("status") in FAILURE_SEAT_STATUSES:
+            recovered_failures.append(target)
+
+    if not window_renewed and new_window_deadline_epoch is not None:
+        srec["attempt_round_deadline_epoch"] = new_window_deadline_epoch
+    elif legacy_prev_deadline_epoch is not None:
+        if as_epoch(srec.get("attempt_round_deadline_epoch")) is None:
+            srec["attempt_round_deadline_epoch"] = legacy_prev_deadline_epoch + LEGACY_ISO_TRUNCATION_TOLERANCE_SEC
+        if as_epoch(srec.get("started_epoch")) is None:
+            legacy_start = parse_utc_iso(srec.get("started_at"))
+            if legacy_start is not None:
+                srec["started_epoch"] = legacy_start
+
     sdir_raw = srec.get("staged_dir")
     sdir_valid = validate_seat_stage_dir(state_root, board_id, round_num, srec["seat_id"], sdir_raw)
     if sdir_raw and sdir_valid is None and Path(str(sdir_raw)).exists():
         srec["staged_dir"] = None
         srec["pid"] = None
-        if retry_failed:
-            launch_fn(srec)
+        if retry_failed and launch_allowed:
+            _relaunch(srec)
         else:
             srec["status"] = "failed"
             srec["parse_state"] = "incomplete"
@@ -196,11 +220,17 @@ def _recover_running_seat(
 
     if sdir_valid is not None:
         adopted_cfg = load_persisted_launch_spec(sdir_valid, srec)
+        if same_cli_fn is not None and same_cli_fn(srec):
+            # Attempts launched before same-CLI detection may carry a stale `independent` launch spec.
+            srec["same_cli"] = True
+            srec["independence"] = "peer"
+            if isinstance(srec.get("launch_spec"), dict):
+                srec["launch_spec"]["independence"] = "peer"
         recovered_pid = read_persisted_seat_pgid(sdir_valid, srec["seat_id"], int(srec.get("pid") or 0))
         if recovered_pid > 0:
             srec["pid"] = recovered_pid
-        started_epoch = _as_epoch(srec.get("started_epoch"))
-        seat_dl_epoch = _as_epoch(srec.get("seat_deadline_epoch"))
+        started_epoch = as_epoch(srec.get("started_epoch"))
+        seat_dl_epoch = as_epoch(srec.get("seat_deadline_epoch"))
         adopted = build_running_seat_handle(
             seat_meta=srec,
             seat_cfg=adopted_cfg,
@@ -215,14 +245,14 @@ def _recover_running_seat(
         )
         rc = poll_running_seat(adopted)
         if rc is None:
-            old_window_dl = _as_epoch(srec.get("attempt_round_deadline_epoch"))
-            expired_reason: str | None = None
+            window_dl = as_epoch(srec.get("attempt_round_deadline_epoch"))
+            exceeded: list[tuple[float, str]] = []
             if seat_dl_epoch is not None and now_epoch >= seat_dl_epoch:
-                expired_reason = "seat_timeout"
-            elif retry_failed and old_window_dl is not None and now_epoch >= old_window_dl:
-                expired_reason = "deadline_timeout"
-            if expired_reason is None:
-                if window_renewed and new_window_deadline_epoch is not None:
+                exceeded.append((seat_dl_epoch, "seat_timeout"))
+            if window_dl is not None and now_epoch >= window_dl and (retry_failed or not window_renewed):
+                exceeded.append((window_dl, "deadline_timeout"))
+            if not exceeded:
+                if new_window_deadline_epoch is not None:
                     srec["attempt_round_deadline_epoch"] = new_window_deadline_epoch
                 active_procs[srec["seat_id"]] = adopted
                 return
@@ -233,11 +263,11 @@ def _recover_running_seat(
                 rc=-9 if rc is None else rc,
                 expected_snapshot_id=expected_snapshot_id,
                 round_num=round_num,
-                timeout_reason=expired_reason,
+                timeout_reason=min(exceeded)[1],  # the earliest exceeded deadline is the one that applied
             )
             seats_list[idx] = finalized
-            if retry_failed:
-                launch_fn(finalized)
+            if retry_failed and launch_allowed:
+                _relaunch(finalized)
             else:
                 recovered_failures.append(finalized)
             return
@@ -262,17 +292,19 @@ def _recover_running_seat(
             )
             seats_list[idx] = finalized
             if finalized.get("status") != "done":
-                if retry_failed:
-                    launch_fn(finalized)
+                if retry_failed and launch_allowed:
+                    _relaunch(finalized)
                 else:
                     recovered_failures.append(finalized)
             return
         shutil.rmtree(sdir_valid, ignore_errors=True)
         srec["staged_dir"] = None
 
-    launch_fn(srec)
-    if srec.get("status") in FAILURE_SEAT_STATUSES:
-        recovered_failures.append(srec)
+    if not launch_allowed:
+        # Interrupted before fork and the window already expired: leave it for the forced deadline seal.
+        srec["status"] = "pending"
+        return
+    _relaunch(srec)
 
 
 def _load_dispatch_reviewers_config(
@@ -341,6 +373,13 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         return 2
 
     round_meta = read_json(round_file)
+    if (round_dir / ".closed").is_file() or round_meta.get("closed_at"):
+        print(f"错误: 第 {round_num:02d} 轮已结算关闭 (.closed)，禁止重新派发或解封；请通过 open 开启新一轮。", file=sys.stderr)
+        return 2
+    tracked_wt = state_root_tracked_worktree(state_root)
+    if tracked_wt is not None:
+        print(f"错误: 状态目录 {state_root} 位于 Git 工作树 {tracked_wt} 内且未被忽略，拒绝派发（会落盘含凭据的配置快照）。", file=sys.stderr)
+        return 2
     pscan = round_meta.get("privacy_scan") or {}
     if not pscan.get("passed") and not pscan.get("bypassed"):
         print(f"隐私闸门拦截: 第 {round_num:02d} 轮未通过隐私扫描，拒绝派发。", file=sys.stderr)
@@ -489,6 +528,7 @@ def _run_dispatch_locked(
 
             # v2 crash re-entry continues the persisted window; --retry-failed and legacy rounds open a new one.
             window_renewed = bool(args.retry_failed) or not v2 or not round_meta.get("dispatch_started_epoch")
+            legacy_prev_deadline = None if v2 else parse_utc_iso(round_meta.get("deadline"))
             if args.timeout is not None:
                 timeout_sec = int(args.timeout)
                 if v2:
@@ -508,6 +548,8 @@ def _run_dispatch_locked(
             round_meta["dispatch_started_at"] = epoch_to_iso(window_start_epoch)
             round_meta["deadline_epoch"] = window_deadline_epoch
             round_meta["deadline"] = epoch_to_iso(window_deadline_epoch, millis=False)
+            # Re-entering a window that already expired offline must not spawn anything new.
+            launch_allowed = now_epoch < window_deadline_epoch
 
             recovered_failures: list[dict[str, Any]] = []
             seats_list = round_meta.get("seats", [])
@@ -533,15 +575,22 @@ def _run_dispatch_locked(
                         now_mono=now_mono,
                         window_renewed=window_renewed,
                         new_window_deadline_epoch=window_deadline_epoch,
+                        legacy_prev_deadline_epoch=legacy_prev_deadline,
+                        launch_allowed=launch_allowed,
+                        same_cli_fn=lambda sr: is_same_cli_seat(
+                            str(sr.get("seat_key") or ""), (rev_cfg.get("seats") or {}).get(sr.get("seat_key")) or {}, author_cli
+                        ),
                     )
                     continue
 
+                if not launch_allowed:
+                    continue
                 if st == "pending" or (args.retry_failed and st in RETRYABLE_FAILURE_STATUSES):
                     _launch_seat_record(srec, round_meta)
                     if srec.get("status") in FAILURE_SEAT_STATUSES:
                         recovered_failures.append(srec)
 
-            if recovered_failures and any(should_trigger_fallback(u) for u in recovered_failures):
+            if launch_allowed and any(fallback_eligible(u) for u in recovered_failures):
                 _maybe_spawn_fallback_unlocked(
                     round_meta,
                     rev_cfg,
@@ -595,7 +644,7 @@ def _run_dispatch_locked(
                 if s["seat_id"] in finished_updates:
                     seats_list[idx] = finished_updates[s["seat_id"]]
 
-            if not at_deadline and any(should_trigger_fallback(u) for u in finished_updates.values()):
+            if not at_deadline and any(fallback_eligible(u) for u in finished_updates.values()):
                 _maybe_spawn_fallback_unlocked(
                     rdata,
                     rev_cfg,
@@ -608,16 +657,19 @@ def _run_dispatch_locked(
 
     while True:
         _reap_finished(at_deadline=False)
-        sealed, final_rdata = try_seal_round(
-            board_dir=board_dir,
-            round_dir=round_dir,
-            round_file=round_file,
-            state_root=state_root,
-            dispatch_started_monotonic=dispatch_start,
-            force_deadline=False,
-        )
-        if sealed:
-            break
+        # Check the window first: re-entering after an offline expiry must seal as `deadline` (the forced path
+        # still reports `all_seats_terminal` when the round was genuinely sealable within the window).
+        if time.monotonic() < deadline_mono:
+            sealed, final_rdata = try_seal_round(
+                board_dir=board_dir,
+                round_dir=round_dir,
+                round_file=round_file,
+                state_root=state_root,
+                dispatch_started_monotonic=dispatch_start,
+                force_deadline=False,
+            )
+            if sealed:
+                break
         if time.monotonic() >= deadline_mono:
             _reap_finished(at_deadline=True)
             _, final_rdata = try_seal_round(

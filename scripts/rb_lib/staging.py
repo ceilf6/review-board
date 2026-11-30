@@ -366,7 +366,7 @@ def publish_persisted_staged_seats(round_dir: Path, seats: list[dict[str, Any]],
                         if st_rev.is_file() and s.get("status") == "done":
                             atomic_write_text(
                                 reviews_dir / f"{sid}.md",
-                                st_rev.read_text(encoding="utf-8", errors="replace"),
+                                redact_text(st_rev.read_text(encoding="utf-8", errors="replace"), literals),
                                 mode=0o600,
                             )
 
@@ -410,6 +410,22 @@ def try_seal_round(
         joined_external = sum(1 for s in seats if s.get("origin") == "interactive_join")
 
         if force_deadline:
+            window_deadline = rdata.get("deadline_epoch")
+            grace_fit = join_grace <= float(rdata.get("timeout_sec") or 0)
+            # A forced seal still reports `all_seats_terminal` when the round was already sealable on time:
+            # every seat terminal, expected external seats joined, grace elapsed within the window, and no
+            # attempt of this window hit the round deadline.
+            sealable_on_time = (
+                bool(seats)
+                and all(is_terminal_seat_status(str(s.get("status", ""))) for s in seats)
+                and joined_external >= expected_external
+                and grace_fit
+                and not any(
+                    s.get("failure_reason") == "deadline_timeout"
+                    and (window_deadline is None or s.get("attempt_round_deadline_epoch") == window_deadline)
+                    for s in seats
+                )
+            )
             for s in seats:
                 if not is_terminal_seat_status(str(s.get("status", ""))):
                     s["status"] = "timeout"
@@ -419,7 +435,7 @@ def try_seal_round(
             publish_persisted_staged_seats(round_dir, seats, state_root)
             rdata["sealed"] = True
             rdata["sealed_at"] = utc_now_iso()
-            rdata["seal_reason"] = "deadline"
+            rdata["seal_reason"] = "all_seats_terminal" if sealable_on_time else "deadline"
             atomic_write_json(round_file, rdata)
             return True, rdata
 

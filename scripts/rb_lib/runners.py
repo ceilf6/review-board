@@ -32,7 +32,7 @@ from .parser import (
     translate_agy_json_to_markdown,
 )
 from .privacy import redact_text
-from .scheduling import derive_vendor, is_same_cli_seat
+from .scheduling import as_epoch, derive_vendor, is_same_cli_seat
 from .staging import (
     ALIVE_LOCK_MIN_FD,
     allocate_inflight_stage_dir,
@@ -121,12 +121,18 @@ def sync_seat_config_fields(
     """Re-synchronize model, vendor, independence, and egress when launching/retrying a headless seat."""
     clean_model = str(scfg.get("model") or "").strip() or None
     svendor = derive_vendor(clean_model)
-    same_cli = bool(srec.get("same_cli")) or is_same_cli_seat(str(srec.get("seat_key") or ""), scfg, author_cli)
+    # Recompute from the current config whenever the author CLI is known; keep the recorded flag otherwise.
+    if author_cli:
+        same_cli = is_same_cli_seat(str(srec.get("seat_key") or ""), scfg, author_cli)
+    else:
+        same_cli = bool(srec.get("same_cli"))
     srec["model"] = clean_model
     srec["vendor"] = svendor
     srec["author_vendor"] = author_vendor
     if same_cli:
         srec["same_cli"] = True
+    else:
+        srec.pop("same_cli", None)
     srec["independence"] = compute_independence(author_vendor, svendor, same_cli)
     srec["egress"] = str(scfg.get("egress") or "run_with_proxy")
 
@@ -173,8 +179,6 @@ MERGEABLE_TOP_LEVEL_KEYS = (
     "fallback_seats",
     "rwp_script",
     "default_seat_timeout_sec",
-    "default_max_retries",
-    "retry_backoff_sec",
 )
 
 
@@ -523,9 +527,9 @@ def late_exit_reason(seat_meta: dict[str, Any], receipt_epoch: float | None) -> 
         return None
     exceeded: list[tuple[float, str]] = []
     for field, reason in (("seat_deadline_epoch", "seat_timeout"), ("attempt_round_deadline_epoch", "deadline_timeout")):
-        raw = seat_meta.get(field)
-        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and receipt_epoch > float(raw):
-            exceeded.append((float(raw), reason))
+        dl = as_epoch(seat_meta.get(field))
+        if dl is not None and receipt_epoch > dl:
+            exceeded.append((dl, reason))
     # The earliest exceeded deadline is the one that would have killed the attempt online.
     return min(exceeded)[1] if exceeded else None
 
@@ -556,14 +560,44 @@ def finalize_finished_seat(
     timed_out: bool = False,
     timeout_reason: str | None = None,
 ) -> dict[str, Any]:
+    """Finalize a finished attempt and mask this attempt's secret literals in every persisted diagnostic."""
+    seat = _finalize_finished_seat_unredacted(
+        running,
+        rc=rc,
+        expected_snapshot_id=expected_snapshot_id,
+        round_num=round_num,
+        timed_out=timed_out,
+        timeout_reason=timeout_reason,
+    )
+    literals = load_redaction_literals(running.stage_dir, running.seat_id)
+    for field in ("failure_reason", "stderr_tail"):
+        if isinstance(seat.get(field), str):
+            seat[field] = redact_text(seat[field], literals)
+    return seat
+
+
+def _finalize_finished_seat_unredacted(
+    running: RunningSeat,
+    rc: int,
+    expected_snapshot_id: str,
+    round_num: int,
+    timed_out: bool = False,
+    timeout_reason: str | None = None,
+) -> dict[str, Any]:
     """Idempotently validate and finalize seat output inside its disk-persisted stage_dir.
 
     `timeout_reason` is `seat_timeout` (per-seat limit) or `deadline_timeout` (round window); the legacy
     `timed_out=True` flag maps to `deadline_timeout`. A self-exited attempt whose `exit.rc` receipt landed
     after its persisted deadline is classified the same way, so online and crash-adoption paths agree.
     """
-    elapsed = round(time.monotonic() - running.started_at, 2)
     seat = dict(running.seat_meta)
+    receipt_epoch = exit_receipt_epoch(running)
+    started_epoch = as_epoch(seat.get("started_epoch"))
+    if receipt_epoch is not None and started_epoch is not None and receipt_epoch >= started_epoch:
+        # Self-exited attempts: measure up to the exit receipt, excluding any time dispatch was offline.
+        elapsed = round(receipt_epoch - started_epoch, 2)
+    else:
+        elapsed = round(time.monotonic() - running.started_at, 2)
     literals = load_redaction_literals(running.stage_dir, running.seat_id)
     seat["exit_code"] = rc
     seat["duration_sec"] = elapsed
@@ -582,7 +616,7 @@ def finalize_finished_seat(
 
     reason = timeout_reason or ("deadline_timeout" if timed_out else None)
     if reason is None:
-        reason = late_exit_reason(seat, exit_receipt_epoch(running))
+        reason = late_exit_reason(seat, receipt_epoch)
     if reason is not None:
         return _fail_seat(seat, running, "timeout", reason)
 
@@ -590,7 +624,8 @@ def finalize_finished_seat(
         passed_banner = "✓ 住宅代理出口校验通过" in egress_txt
         if not passed_banner:
             seat["egress_verified"] = False
-            reason = redact_text(egress_txt.strip()[-500:], literals) or f"missing residential egress verification banner (rc={rc})"
+            # Redact the full log before truncating so a cut can never expose a partial secret literal.
+            reason = redact_text(egress_txt.strip(), literals)[-500:] or f"missing residential egress verification banner (rc={rc})"
             return _fail_seat(seat, running, "blocked:egress", reason)
         seat["egress_verified"] = True
     else:

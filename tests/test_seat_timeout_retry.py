@@ -23,6 +23,7 @@ from rb_lib.cmd_round import cmd_dispatch  # noqa: E402
 from rb_lib.privacy import redact_text  # noqa: E402
 from rb_lib.runners import (  # noqa: E402
     _merge_reviewer_cfg,
+    sync_seat_config_fields,
     dispatch_config_snapshot_path,
     late_exit_reason,
     load_reviewers_config,
@@ -30,6 +31,7 @@ from rb_lib.runners import (  # noqa: E402
 )
 from rb_lib.scheduling import (  # noqa: E402
     compute_next_poll_sleep,
+    epoch_to_iso,
     compute_round_budget,
     is_same_origin_seat,
     parse_utc_iso,
@@ -112,6 +114,15 @@ class SchedulingPureFunctionTests(unittest.TestCase):
         self.assertEqual(late_exit_reason(meta, 150.0), "seat_timeout")
         self.assertEqual(late_exit_reason({"seat_deadline_epoch": 300.0, "attempt_round_deadline_epoch": 200.0}, 250.0), "deadline_timeout")
         self.assertIsNone(late_exit_reason({}, 1e12))
+
+    def test_same_cli_flag_is_recomputed_from_current_config(self) -> None:
+        srec = {"seat_key": "rev", "same_cli": True}
+        sync_seat_config_fields(srec, {"kind": "claude", "cli": "claude", "model": "claude-opus-5-5"}, "google", "agy")
+        self.assertNotIn("same_cli", srec)
+        self.assertEqual(srec["independence"], "independent")
+        sync_seat_config_fields(srec, {"kind": "agy", "cli": "agy", "model": "claude-opus-5-5"}, "google", "agy")
+        self.assertTrue(srec["same_cli"])
+        self.assertEqual(srec["independence"], "peer")
 
     def test_bounded_poll_sleep(self) -> None:
         self.assertEqual(compute_next_poll_sleep(30.0, 100.0, [None, 102.5, 160.0]), 2.5)
@@ -409,6 +420,144 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
         self.assertTrue(after["fallback_triggered"])
         self.assertEqual(after["seats"][1]["status"], "done")
         self.assertNotIn("seat_deadline_epoch", after["seats"][0])
+
+
+    def test_reentry_with_larger_timeout_accepts_orphan_finishing_between_deadlines(self) -> None:
+        slow_pass = write_fake_reviewer_script(self.base / "slow_pass.py", "time.sleep(3)\n" + PASS_BODY)
+        cfg = self._cfg("cfg.json", {"default_seats": ["s"], "fallback_seats": [], "seats": {"s": self._cmd(slow_pass, "gpt-6.2-astra", 30)}})
+        op = self._open(cfg, "--timeout", "2")
+        self._dispatch_crash_after_spawn(op["board_id"], cfg)
+        res = run_board(["dispatch", op["board_id"], "--timeout", "10", "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        rdata = self._round(op)
+        self.assertEqual(rdata["seats"][0]["status"], "done")
+        self.assertEqual(rdata["seats"][0]["attempt_round_deadline_epoch"], rdata["deadline_epoch"])
+        self.assertEqual(rdata["seal_reason"], "all_seats_terminal")
+
+    def test_reentry_after_offline_expiry_never_spawns_pending_seats(self) -> None:
+        cfg = self._cfg("cfg.json", {
+            "default_seats": ["a", "b"],
+            "fallback_seats": ["fb"],
+            "seats": {
+                "a": self._cmd(self.sleeper, "gpt-6.2-astra", 30),
+                "b": self._cmd(self.passer, "gemini-4-carbon-high", 30),
+                "fb": self._cmd(self.passer, "deepseek-flash", 1),
+            },
+        })
+        op = self._open(cfg, "--timeout", "1")
+        self._dispatch_crash_after_spawn(op["board_id"], cfg)
+        time.sleep(1.3)
+        res = run_board(["dispatch", op["board_id"], "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        rdata = self._round(op)
+        self.assertEqual(rdata["seal_reason"], "deadline")
+        self.assertEqual(rdata["seats"][0]["failure_reason"], "deadline_timeout")
+        self.assertFalse(rdata["seats"][1].get("attempt_history"))
+        self.assertEqual(len(rdata["seats"]), 2)
+        self.assertNotIn("fallback_skipped", rdata)
+
+    def test_retry_failed_relaunch_failure_still_triggers_fallback(self) -> None:
+        seats = {"s": self._cmd(self.sleeper, "gpt-6.2-astra", 1), "fb": self._cmd(self.passer, "deepseek-flash", 5)}
+        cfg = self._cfg("cfg.json", {"default_seats": ["s"], "fallback_seats": ["fb"], "seats": seats})
+        cfg_without_primary = self._cfg("cfg_b.json", {"default_seats": ["fb"], "fallback_seats": ["fb"], "seats": {"fb": seats["fb"]}})
+        op = self._open(cfg)
+        self._dispatch_crash_after_spawn(op["board_id"], cfg)
+        time.sleep(1.4)
+        res = run_board(
+            ["dispatch", op["board_id"], "--retry-failed", "--reviewers-config", str(cfg_without_primary), "--poll-interval", "0.05"],
+            state_home=self.state_home,
+            cwd=self.repo,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        rdata = self._round(op)
+        self.assertIn("missing seat config", rdata["seats"][0]["failure_reason"])
+        self.assertEqual(rdata["seats"][1]["seat_key"], "fb")
+        self.assertEqual(rdata["seats"][1]["status"], "done")
+
+    def test_stdout_only_failure_diagnostics_reach_stderr_tail(self) -> None:
+        stdout_fail = write_fake_reviewer_script(self.base / "stdout_fail.py", "print('Error: max turns reached'); sys.exit(1)\n")
+        cfg = self._cfg("cfg.json", {"default_seats": ["c"], "fallback_seats": [], "seats": {"c": self._cmd(stdout_fail, "gpt-6.2-astra", 5)}})
+        op = self._open(cfg)
+        run_board(["dispatch", op["board_id"], "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
+        seat = self._round(op)["seats"][0]
+        self.assertEqual(seat["status"], "failed")
+        self.assertIn("max turns reached", seat["stderr_tail"])
+
+    def test_echoed_secret_masked_in_contract_failure_and_published_review(self) -> None:
+        secret = "sv" + secrets.token_hex(12)
+        bad_snapshot = write_fake_reviewer_script(
+            self.base / "bad_snap.py",
+            "sys.stdin.read(); print('## 结论: 通过\\n## 快照: ' + os.environ['SEAT_FIXTURE_VALUE'])\n",
+        )
+        good_echo = write_fake_reviewer_script(
+            self.base / "good_echo.py",
+            "snap = re.search(r'snapshot_id:\\s*(\\S+)', sys.stdin.read()).group(1)\n"
+            "print(f'## 结论: 通过\\n## 快照: {snap}\\n\\nnote ' + os.environ['SEAT_FIXTURE_VALUE'])\n",
+        )
+        env = {"SEAT_FIXTURE_VALUE": secret}
+        cfg = self._cfg("cfg.json", {
+            "default_seats": ["bad", "good"],
+            "fallback_seats": [],
+            "seats": {"bad": self._cmd(bad_snapshot, "gpt-6.2-astra", 5, env=env), "good": self._cmd(good_echo, "gemini-4-carbon-high", 5, env=env)},
+        })
+        op = self._open(cfg)
+        res = run_board(["dispatch", op["board_id"], "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        rdir = Path(op["board_dir"]) / "round-01"
+        rdata = self._round(op)
+        self.assertEqual(rdata["seats"][0]["status"], "invalid_contract")
+        self.assertEqual(rdata["seats"][1]["status"], "done")
+        texts = [(rdir / "round.json").read_text(encoding="utf-8"), res.stdout]
+        texts += [p.read_text(encoding="utf-8", errors="replace") for sub in ("reviews", "logs") for p in (rdir / sub).glob("*") if p.is_file()]
+        self.assertNotIn(secret, "\n".join(texts))
+        self.assertIn("<REDACTED>", (rdir / "reviews/seat-02.md").read_text(encoding="utf-8"))
+
+    def test_state_root_inside_unignored_worktree_is_refused(self) -> None:
+        cfg = self._cfg("cfg.json", {"default_seats": ["fast"], "fallback_seats": [], "seats": {"fast": self._cmd(self.passer, "gpt-6.2-astra", 5)}})
+        res = run_board(
+            ["open", PLAN, "--author-cli", "claude", "--author-model", "claude-opus-5-5", "--reviewers-config", str(cfg)],
+            state_home=self.repo / ".rb-state",
+            cwd=self.repo,
+        )
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("Git 工作树", res.stderr)
+        self.assertFalse((self.repo / ".rb-state/configs").exists())
+
+    def test_dispatch_on_closed_round_does_not_recreate_config_snapshot(self) -> None:
+        cfg = self._cfg("cfg.json", {"default_seats": ["fast"], "fallback_seats": [], "seats": {"fast": self._cmd(self.passer, "gpt-6.2-astra", 5)}})
+        op = self._open(cfg)
+        bid = op["board_id"]
+        run_board(["dispatch", bid, "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
+        run_board(["collect", bid], state_home=self.state_home, cwd=self.repo)
+        self.assertEqual(run_board(["close", bid], state_home=self.state_home, cwd=self.repo).returncode, 0)
+        snap = dispatch_config_snapshot_path(self.state_home, bid, 1)
+        self.assertFalse(snap.exists())
+        again = run_board(["dispatch", bid, "--reviewers-config", str(cfg)], state_home=self.state_home, cwd=self.repo)
+        self.assertEqual(again.returncode, 2)
+        self.assertFalse(snap.exists())
+
+    def test_legacy_exited_orphan_judged_against_previous_iso_deadline(self) -> None:
+        quick_pass = write_fake_reviewer_script(self.base / "quick_pass.py", "time.sleep(0.5)\n" + PASS_BODY)
+        cfg = self._cfg("cfg.json", {"default_seats": ["s"], "fallback_seats": [], "seats": {"s": self._cmd(quick_pass, "gpt-6.2-astra", 30)}})
+        op = self._open(cfg)
+        self._dispatch_crash_after_spawn(op["board_id"], cfg)
+        rdata = self._round(op)
+        for key in ("scheduling_version", "timeout_mode", "round_budget_sec", "timeout_warnings", "dispatch_started_at",
+                    "dispatch_started_epoch", "deadline_epoch"):
+            rdata.pop(key, None)
+        seat = rdata["seats"][0]
+        started = seat["started_epoch"]
+        for key in ("started_epoch", "seat_deadline_epoch", "attempt_round_deadline_epoch", "timeout_sec"):
+            seat.pop(key, None)
+        rdata["deadline"] = epoch_to_iso(started - 3, millis=False)  # the old window ended before the receipt
+        rdata["timeout_sec"] = 600
+        self._write_round(op, rdata)
+        time.sleep(1.0)
+        res = run_board(["dispatch", op["board_id"], "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        seat = self._round(op)["seats"][0]
+        self.assertEqual(seat["failure_reason"], "deadline_timeout")
+        self.assertLess(seat["duration_sec"], 3.0)
 
 
 if __name__ == "__main__":

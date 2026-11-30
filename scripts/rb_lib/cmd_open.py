@@ -48,6 +48,7 @@ from .snapshots import (
     find_repo_roots,
     is_git_ignored,
     is_working_tree_dirty,
+    state_root_tracked_worktree,
 )
 from .templates import build_request_markdown
 
@@ -181,6 +182,14 @@ def _normalized_plan_targets(paths: list[Path]) -> list[str]:
 def cmd_open(args: argparse.Namespace) -> int:
     cwd = Path(args.cwd).resolve() if args.cwd else Path.cwd().resolve()
     state_root = get_state_root()
+    tracked_wt = state_root_tracked_worktree(state_root)
+    if tracked_wt is not None:
+        print(
+            f"错误: 状态目录 {state_root} 位于 Git 工作树 {tracked_wt} 内且未被忽略；其中会保存含凭据的派发配置快照与脱敏清单。"
+            "请把 REVIEW_BOARD_HOME 指向仓库外目录，或将其加入忽略规则。",
+            file=sys.stderr,
+        )
+        return 2
     wt_base = state_root.resolve() / "worktrees"
     try:
         live_top, main_root = find_repo_roots(cwd)

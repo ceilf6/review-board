@@ -1,6 +1,7 @@
-"""Pure scheduling helpers: heterogeneous seat selection, per-seat timeouts, round budget, and clock math.
+"""Scheduling helpers: heterogeneous seat selection, per-seat timeouts, round budget, and clock math.
 
-Everything here is side-effect free so dispatch/open logic can be unit-tested without spawning processes.
+No filesystem or process side effects (only `paired_now`/`dispatch_window_expired` read the clock), so
+dispatch/open decisions can be unit-tested without spawning seats.
 """
 
 from __future__ import annotations
@@ -14,9 +15,9 @@ from typing import Any, Iterable
 
 SCHEDULING_VERSION = 2
 DEFAULT_SEAT_TIMEOUT_SEC = 900
-DEFAULT_RETRY_BACKOFF_SEC = 15.0
 BUDGET_SLACK_SEC = 60
 LEGACY_FALLBACK_MIN_REMAINING_SEC = 5.0
+LEGACY_ISO_TRUNCATION_TOLERANCE_SEC = 1.0
 DEFAULT_SEAT_COUNT = 2
 
 
@@ -187,30 +188,6 @@ def seat_timeout(cfg: dict[str, Any], seat_key: str, seat_rec: dict[str, Any] | 
     return float(DEFAULT_SEAT_TIMEOUT_SEC)
 
 
-def seat_max_retries(cfg: dict[str, Any], seat_key: str, *, is_fallback: bool = False) -> int:
-    """Automatic retries for a primary seat (fallback seats never retry)."""
-    if is_fallback:
-        return 0
-    seat_cfg = (cfg.get("seats") or {}).get(seat_key) or {}
-    for raw in (seat_cfg.get("max_retries"), cfg.get("default_max_retries")):
-        if raw is None:
-            continue
-        try:
-            return max(0, int(raw))
-        except (TypeError, ValueError):
-            continue
-    return 0
-
-
-def retry_backoff(cfg: dict[str, Any]) -> float:
-    raw = cfg.get("retry_backoff_sec")
-    try:
-        val = float(raw) if raw is not None else DEFAULT_RETRY_BACKOFF_SEC
-    except (TypeError, ValueError):
-        val = DEFAULT_RETRY_BACKOFF_SEC
-    return max(0.0, val) if math.isfinite(val) else DEFAULT_RETRY_BACKOFF_SEC
-
-
 def compute_round_budget(
     cfg: dict[str, Any],
     primaries: Iterable[str],
@@ -218,12 +195,8 @@ def compute_round_budget(
     *,
     join_grace_sec: float = 0.0,
 ) -> int:
-    """Auto round budget = slowest primary (timeouts × attempts + backoffs) + first fallback timeout + slack."""
-    backoff = retry_backoff(cfg)
-    primary_budget = 0.0
-    for key in primaries:
-        retries = seat_max_retries(cfg, key)
-        primary_budget = max(primary_budget, seat_timeout(cfg, key) * (1 + retries) + backoff * retries)
+    """Auto round budget = slowest primary timeout + first fallback timeout + slack (never below join grace)."""
+    primary_budget = max((seat_timeout(cfg, key) for key in primaries), default=0.0)
     fb_list = list(fallbacks)
     fallback_budget = seat_timeout(cfg, fb_list[0]) if fb_list else 0.0
     grace = math.ceil(max(0.0, float(join_grace_sec or 0.0)))
@@ -249,7 +222,8 @@ def compute_next_poll_sleep(poll_interval: float, now_mono: float, deadlines_mon
     return sleep_for
 
 
-def _as_epoch(raw: Any) -> float | None:
+def as_epoch(raw: Any) -> float | None:
+    """Read a persisted float epoch field (ints accepted, bools and strings rejected)."""
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         return None
     return float(raw)
@@ -259,7 +233,7 @@ def dispatch_window_expired(rdata: dict[str, Any], now_epoch: float | None = Non
     """True once a started dispatch window passed its deadline, even if the dispatch process is offline."""
     now = time.time() if now_epoch is None else now_epoch
     if rdata.get("dispatch_started_epoch"):
-        dl = _as_epoch(rdata.get("deadline_epoch"))
+        dl = as_epoch(rdata.get("deadline_epoch"))
         return dl is not None and now >= dl
     if is_scheduling_v2(rdata):
         return False
@@ -269,4 +243,5 @@ def dispatch_window_expired(rdata: dict[str, Any], now_epoch: float | None = Non
         for s in rdata.get("seats", [])
     )
     dl_iso = parse_utc_iso(rdata.get("deadline"))
-    return started and dl_iso is not None and now >= dl_iso
+    # Legacy ISO deadlines were truncated to whole seconds.
+    return started and dl_iso is not None and now >= dl_iso + LEGACY_ISO_TRUNCATION_TOLERANCE_SEC
