@@ -47,7 +47,6 @@ from .staging import (
     is_seat_stage_locked,
     is_stage_quarantined,
     is_terminal_seat_status,
-    load_redaction_literals,
     load_redaction_manifest_strict,
     mark_stage_quarantined,
     open_high_alive_lock_fd,
@@ -588,6 +587,7 @@ def finalize_finished_seat(
     """Finalize a finished attempt fail-closed: enforce `.redact.json` / `.quarantined` before reading any output."""
     seat = dict(running.seat_meta)
     receipt_epoch = exit_receipt_epoch(running)
+    completed_ep = receipt_epoch if receipt_epoch is not None else time.time()
     started_epoch = as_epoch(seat.get("started_epoch"))
     if receipt_epoch is not None and started_epoch is not None and receipt_epoch >= started_epoch:
         elapsed = round(receipt_epoch - started_epoch, 2)
@@ -605,6 +605,7 @@ def finalize_finished_seat(
         mark_stage_quarantined(running.stage_dir, running.seat_id)
         seat["exit_code"] = rc
         seat["duration_sec"] = elapsed
+        seat["completed_epoch"] = completed_ep
         seat["finished_at"] = utc_now_iso()
         seat["stderr_tail"] = ""
         seat["verdict"] = None
@@ -633,6 +634,7 @@ def finalize_finished_seat(
     for field in ("failure_reason", "stderr_tail"):
         if isinstance(seat.get(field), str):
             seat[field] = redact_text(seat[field], literals)
+    seat["completed_epoch"] = completed_ep
     seat["redaction_verified"] = True
     return seat
 

@@ -262,25 +262,36 @@ def redact_text(text: str, extra_literals: list[str] | tuple[str, ...] | set[str
 
 
 def _iter_repo_scan_candidates(repo_resolved: Path) -> list[Path]:
-    """Use `git ls-files --cached --others --exclude-standard` inside Git worktrees; fall back to `rglob` otherwise."""
+    """Use `git ls-files --cached --others --exclude-standard` inside unignored Git worktrees; fall back to `rglob`."""
     import subprocess
 
-    inside = subprocess.run(
-        ["git", "-C", str(repo_resolved), "rev-parse", "--is-inside-work-tree"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-    )
-    if inside.returncode == 0:
-        listed = subprocess.run(
-            ["git", "-C", str(repo_resolved), "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "."],
+    try:
+        inside = subprocess.run(
+            ["git", "-C", str(repo_resolved), "rev-parse", "--is-inside-work-tree"],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             check=False,
         )
-        if listed.returncode == 0:
-            rels = {raw.decode("utf-8", "surrogateescape") for raw in listed.stdout.split(b"\x00") if raw}
-            return sorted(repo_resolved / rel for rel in rels)
+        if inside.returncode == 0:
+            # If the target directory itself is gitignored (e.g. `self-scan <ignored_subdir>`), fall back to `rglob`.
+            self_ignored = subprocess.run(
+                ["git", "-C", str(repo_resolved), "check-ignore", "-q", "."],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=False,
+            )
+            if self_ignored.returncode != 0:
+                listed = subprocess.run(
+                    ["git", "-C", str(repo_resolved), "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "."],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    check=False,
+                )
+                if listed.returncode == 0:
+                    rels = {raw.decode("utf-8", "surrogateescape") for raw in listed.stdout.split(b"\x00") if raw}
+                    return sorted(repo_resolved / rel for rel in rels)
+    except OSError:
+        pass
     return sorted(repo_resolved.rglob("*"))
 
 

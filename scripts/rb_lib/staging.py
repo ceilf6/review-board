@@ -17,6 +17,7 @@ from .locks import atomic_write_json, atomic_write_text, seal_and_board_lock, ut
 from .parser import TERMINAL_SEAT_STATUSES
 from .privacy import mask_literals, redact_text
 from .retry import INSUFFICIENT_BUDGET, RETRYING_STATUS, archive_attempt, release_retry_plan
+from .scheduling import as_epoch
 
 ALIVE_LOCK_MIN_FD = 199
 
@@ -120,11 +121,7 @@ def write_redaction_literals(
     literals: list[str],
     secret_literals: list[str] | None = None,
 ) -> None:
-    """Persist this attempt's mask lists (0600, outside the repo) so every later reader can apply them.
-
-    `literals` (broad: incl. every explicit seat env value) masks diagnostics; `secret_literals` (narrow:
-    credentials only) masks published review bodies.
-    """
+    """Persist this attempt's mask lists (0600, outside the repo) so every later reader can apply them."""
     payload = {"literals": sorted(set(literals)), "secret_literals": sorted(set(secret_literals or []))}
     atomic_write_json(redaction_file(stage_dir, seat_id), payload, mode=0o600)
 
@@ -158,21 +155,10 @@ def load_redaction_manifest_strict(
     return list(lits), list(sec_lits)
 
 
-def load_redaction_literals(stage_dir: Path | None, seat_id: str, key: str = "literals") -> list[str]:
-    manifest = load_redaction_manifest_strict(stage_dir, seat_id, required=True)
-    if manifest is None:
-        return []
-    return manifest[1] if key == "secret_literals" else manifest[0]
-
-
 def load_secret_literals_strict(stage_dir: Path, seat_id: str, *, required: bool = False) -> list[str] | None:
     """`None` = manifest unreadable, incomplete, or missing when `required=True`."""
     manifest = load_redaction_manifest_strict(stage_dir, seat_id, required=required)
     return None if manifest is None else manifest[1]
-
-
-def redact_stage_text(text: str, stage_dir: Path | None, seat_id: str) -> str:
-    return redact_text(text, load_redaction_literals(stage_dir, seat_id))
 
 
 def is_empty_prefork_stage_dir(stage_dir: Path, seat_id: str) -> bool:
@@ -421,13 +407,10 @@ def archive_and_remove_stage_dir(
     return True
 
 
-def _safe_unlink(path: Path | None) -> None:
-    if path is None:
-        return
-    try:
-        path.unlink()
-    except OSError:
-        pass
+def _unlink_if_missing_ok(path: Path | None) -> None:
+    """Treat only `FileNotFoundError` as already deleted; propagate real `OSError`s so pending flags stay intact."""
+    if path is not None:
+        path.unlink(missing_ok=True)
 
 
 def complete_pending_cap_archives(
@@ -451,7 +434,7 @@ def complete_pending_cap_archives(
         if is_stage_quarantined(sdir, sid, srec):
             mark_stage_quarantined(sdir, sid)
             srec["redaction_quarantined"] = True
-            _safe_unlink(published_md if published_md.is_file() else None)
+            _unlink_if_missing_ok(published_md)
             srec.pop("pending_cap_archive", None)
             mutated = True
             continue
@@ -469,8 +452,8 @@ def complete_pending_cap_archives(
                 if not late_path.is_file():
                     body = src_md.read_text(encoding="utf-8", errors="replace").rstrip() + "\n"
                     atomic_write_text(late_path, body, mode=0o600)
-                _safe_unlink(staged_md if (staged_md is not None and staged_md.is_file()) else None)
-                _safe_unlink(published_md if published_md.is_file() else None)
+                _unlink_if_missing_ok(staged_md)
+                _unlink_if_missing_ok(published_md)
             if late_path.is_file():
                 late_subs = list(rdata.get("late_submissions") or [])
                 if not any(item.get("seat_id") == sid for item in late_subs):
@@ -485,13 +468,13 @@ def complete_pending_cap_archives(
             mutated = True
             continue
 
-        # Headless seat: require valid two-key manifest before writing any in-repo timed_out.md
+        # Headless seat: require verified broad `literals` before writing any diagnostic `timed_out.md`
+        manifest = load_redaction_manifest_strict(sdir, sid, required=True) if sdir is not None else None
         if staged_md is not None and staged_md.is_file():
-            manifest = load_redaction_manifest_strict(sdir, sid, required=True)
             if manifest is None:
                 mark_stage_quarantined(sdir, sid)
                 srec["redaction_quarantined"] = True
-                _safe_unlink(published_md if published_md.is_file() else None)
+                _unlink_if_missing_ok(published_md)
                 srec.pop("pending_cap_archive", None)
                 mutated = True
                 continue
@@ -501,25 +484,34 @@ def complete_pending_cap_archives(
             atomic_write_text(logs_dir / f"{sid}.timed_out.md", body, mode=0o600)
             if sdir is not None:
                 atomic_write_text(logs_dir / f"{sdir.name}.timed_out.md", body, mode=0o600)
-            _safe_unlink(staged_md)
-            _safe_unlink(published_md if published_md.is_file() else None)
+            _unlink_if_missing_ok(staged_md)
+            _unlink_if_missing_ok(published_md)
         elif published_md.is_file():
-            # Already published before `sealed=True` crashed: `published_md` was already secret-masked at publish time.
             logs_dir = round_dir / "logs"
             logs_dir.mkdir(parents=True, exist_ok=True)
-            body = redact_text(published_md.read_text(encoding="utf-8", errors="replace")).rstrip() + "\n"
+            if manifest is not None:
+                body = redact_text(published_md.read_text(encoding="utf-8", errors="replace"), manifest[0]).rstrip() + "\n"
+            else:
+                # Stage manifest already cleaned on a legacy state: never copy unmasked broad env literals into logs/.
+                body = "[timed out after publish; stage manifest unavailable]\n"
             atomic_write_text(logs_dir / f"{sid}.timed_out.md", body, mode=0o600)
             att_id = str(srec.get("attempt_id") or "").strip()
             if att_id:
                 atomic_write_text(logs_dir / f"{att_id}.timed_out.md", body, mode=0o600)
-            _safe_unlink(published_md)
+            _unlink_if_missing_ok(published_md)
         srec.pop("pending_cap_archive", None)
         mutated = True
     return mutated
 
 
-def publish_persisted_staged_seats(round_dir: Path, seats: list[dict[str, Any]], state_root: Path) -> None:
-    """Publish validated per-seat staged files into `round_dir/{reviews,logs}/` and clean only owned dirs."""
+def publish_persisted_staged_seats(
+    round_dir: Path,
+    seats: list[dict[str, Any]],
+    state_root: Path,
+    *,
+    remove_stage: bool = True,
+) -> None:
+    """Publish validated per-seat staged files into `round_dir/{reviews,logs}/` and optionally clean owned dirs."""
     board_id, round_num = _infer_board_and_round(round_dir)
     if not board_id or round_num <= 0:
         return
@@ -544,9 +536,10 @@ def publish_persisted_staged_seats(round_dir: Path, seats: list[dict[str, Any]],
                     if is_seat_pid_alive(s.get("pid"), sdir_resolved):
                         protected_sdir = sdir_resolved
                     elif is_empty_prefork_stage_dir(sdir_resolved, sid):
-                        shutil.rmtree(sdir_resolved, ignore_errors=True)
-                        s["staged_dir"] = None
-                        s["pid"] = None
+                        if remove_stage:
+                            shutil.rmtree(sdir_resolved, ignore_errors=True)
+                            s["staged_dir"] = None
+                            s["pid"] = None
                     else:
                         quarantined = is_stage_quarantined(sdir_resolved, sid, s)
                         req = is_redaction_manifest_required(sdir_resolved, sid, origin=origin)
@@ -568,7 +561,14 @@ def publish_persisted_staged_seats(round_dir: Path, seats: list[dict[str, Any]],
                             st_raw = sdir_resolved / f"{sid}.raw.json"
                             st_inv = sdir_resolved / f"{sid}.invalid.md"
                             st_rev = sdir_resolved / f"{sid}.md"
+                            st_rc = sdir_resolved / f"{sid}.exit.rc"
                             att_name = sdir_resolved.name
+
+                            if as_epoch(s.get("completed_epoch")) is None:
+                                for cand in (st_rc, st_rev):
+                                    if cand.is_file():
+                                        s["completed_epoch"] = cand.stat().st_mtime
+                                        break
 
                             if st_err.is_file():
                                 err_txt = redact_text(st_err.read_text(encoding="utf-8", errors="replace"), literals)
@@ -592,20 +592,45 @@ def publish_persisted_staged_seats(round_dir: Path, seats: list[dict[str, Any]],
                                     mode=0o600,
                                 )
 
-                            shutil.rmtree(sdir_resolved, ignore_errors=True)
-                            s["staged_dir"] = None
-                            s["pid"] = None
+                            if remove_stage:
+                                shutil.rmtree(sdir_resolved, ignore_errors=True)
+                                s["staged_dir"] = None
+                                s["pid"] = None
+                            else:
+                                protected_sdir = sdir_resolved
 
-        for hist_att in list(s.get("attempt_history") or []):
-            cand = inflight_base / str(hist_att)
-            if protected_sdir is not None and cand.exists() and cand.resolve() == protected_sdir:
-                continue
-            if cand.is_dir():
-                archive_and_remove_stage_dir(round_dir, state_root, board_id, round_num, sid, cand, origin=origin)
+        if remove_stage:
+            for hist_att in list(s.get("attempt_history") or []):
+                cand = inflight_base / str(hist_att)
+                if protected_sdir is not None and cand.exists() and cand.resolve() == protected_sdir:
+                    continue
+                if cand.is_dir():
+                    archive_and_remove_stage_dir(round_dir, state_root, board_id, round_num, sid, cand, origin=origin)
 
 
 def is_terminal_seat_status(status: str) -> bool:
     return status in TERMINAL_SEAT_STATUSES
+
+
+def _seal_and_cleanup_stage_dirs(
+    *,
+    round_dir: Path,
+    round_file: Path,
+    state_root: Path,
+    rdata: dict[str, Any],
+    seal_reason: str,
+) -> dict[str, Any]:
+    """Publish keeping manifests until `sealed=True` is persisted, then clean stage dirs."""
+    seats: list[dict[str, Any]] = rdata.get("seats", [])
+    complete_pending_cap_archives(rdata, round_dir, state_root)
+    publish_persisted_staged_seats(round_dir, seats, state_root, remove_stage=False)
+    rdata["sealed"] = True
+    rdata["sealed_at"] = utc_now_iso()
+    rdata["seal_reason"] = seal_reason
+    atomic_write_json(round_file, rdata)
+    publish_persisted_staged_seats(round_dir, seats, state_root, remove_stage=True)
+    atomic_write_json(round_file, rdata)
+    return rdata
 
 
 def try_seal_round(
@@ -623,7 +648,7 @@ def try_seal_round(
         seats: list[dict[str, Any]] = rdata.get("seats", [])
         if rdata.get("sealed"):
             complete_pending_cap_archives(rdata, round_dir, state_root)
-            publish_persisted_staged_seats(round_dir, seats, state_root)
+            publish_persisted_staged_seats(round_dir, seats, state_root, remove_stage=True)
             atomic_write_json(round_file, rdata)
             return True, rdata
 
@@ -634,7 +659,6 @@ def try_seal_round(
         if force_deadline:
             window_deadline = rdata.get("deadline_epoch")
             grace_fit = join_grace <= float(rdata.get("timeout_sec") or 0)
-            # Compute `sealable_on_time` BEFORE rolling back `retrying` or converting `joined`/`running`/`pending`.
             sealable_on_time = (
                 bool(seats)
                 and all(is_terminal_seat_status(str(s.get("status", ""))) for s in seats)
@@ -661,13 +685,10 @@ def try_seal_round(
                         archived_ids = {a.get("attempt_id") for a in s.get("attempts") or []}
                         if s.get("attempt_id") not in archived_ids:
                             archive_attempt(s)
-            complete_pending_cap_archives(rdata, round_dir, state_root)
-            publish_persisted_staged_seats(round_dir, seats, state_root)
-            rdata["sealed"] = True
-            rdata["sealed_at"] = utc_now_iso()
-            rdata["seal_reason"] = "all_seats_terminal" if sealable_on_time else "deadline"
-            atomic_write_json(round_file, rdata)
-            return True, rdata
+            seal_reason = "all_seats_terminal" if sealable_on_time else "deadline"
+            return True, _seal_and_cleanup_stage_dirs(
+                round_dir=round_dir, round_file=round_file, state_root=state_root, rdata=rdata, seal_reason=seal_reason
+            )
 
         if joined_external < expected_external:
             return False, rdata
@@ -676,18 +697,15 @@ def try_seal_round(
             return False, rdata
 
         if seats and all(is_terminal_seat_status(str(s.get("status", ""))) for s in seats):
-            complete_pending_cap_archives(rdata, round_dir, state_root)
-            publish_persisted_staged_seats(round_dir, seats, state_root)
-            rdata["sealed"] = True
-            rdata["sealed_at"] = utc_now_iso()
             window_deadline = rdata.get("deadline_epoch")
             hit_window_deadline = window_deadline is not None and any(
                 s.get("failure_reason") == "deadline_timeout"
                 and s.get("attempt_round_deadline_epoch") == window_deadline
                 for s in seats
             )
-            rdata["seal_reason"] = "deadline" if hit_window_deadline else "all_seats_terminal"
-            atomic_write_json(round_file, rdata)
-            return True, rdata
+            seal_reason = "deadline" if hit_window_deadline else "all_seats_terminal"
+            return True, _seal_and_cleanup_stage_dirs(
+                round_dir=round_dir, round_file=round_file, state_root=state_root, rdata=rdata, seal_reason=seal_reason
+            )
 
         return False, rdata

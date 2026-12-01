@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-import shutil
 import sys
 import time
 from typing import Any
@@ -24,10 +23,11 @@ from .locks import (
 )
 from .privacy import redact_text
 from .recovery import (
-    WindowBinding,
-    freeze_existing_attempts_before_renewal,
-    infer_prev_window_generation,
+    cleanup_unspawned_stage_dir,
+    fallback_eligible,
     mark_done_seats_past_deadline,
+    maybe_spawn_fallback_unlocked,
+    prepare_dispatch_window_locked,
     recover_running_seat,
 )
 from .retry import (
@@ -46,14 +46,12 @@ from .runners import (
     allocate_inflight_stage_dir,
     archive_and_remove_stage_dir,
     build_launch_spec,
-    build_seat_record,
     finalize_finished_seat,
     kill_running_seat,
     load_reviewers_config,
     poll_running_seat,
     publish_persisted_staged_seats,
     read_dispatch_config_snapshot,
-    should_trigger_fallback,
     spawn_seat,
     sync_seat_config_fields,
     trigger_author_wakeup,
@@ -61,8 +59,6 @@ from .runners import (
     write_dispatch_config_snapshot,
 )
 from .scheduling import (
-    LEGACY_FALLBACK_MIN_REMAINING_SEC,
-    LEGACY_ISO_TRUNCATION_TOLERANCE_SEC,
     WINDOW_SAME,
     as_epoch,
     compute_next_poll_sleep,
@@ -71,16 +67,10 @@ from .scheduling import (
     is_scheduling_v2,
     paired_now,
     parse_utc_iso,
-    pending_fallback_keys,
-    resolve_dispatch_window,
     seat_timeout,
 )
 from .snapshots import SnapshotError, canonical_snapshot_worktree, find_repo_roots, state_root_tracked_worktree
-from .staging import (
-    complete_pending_cap_archives,
-    is_empty_prefork_stage_dir,
-    load_redaction_manifest_strict,
-)
+from .staging import complete_pending_cap_archives, load_redaction_manifest_strict
 
 from .cmd_interactive import cmd_join, cmd_submit  # noqa: E402,F401  (re-exported for board.py)
 
@@ -97,6 +87,7 @@ STALE_ATTEMPT_FIELDS = (
     "exit_code",
     "failure_reason",
     "finished_at",
+    "completed_epoch",
     "duration_sec",
     "stderr_tail",
     "egress_verified",
@@ -105,106 +96,6 @@ STALE_ATTEMPT_FIELDS = (
     "redaction_verified",
     "attempt_auto_retry",
 )
-
-_SPAWNED_OUTPUT_SUFFIXES = ("pgid", "exit.rc", "md.part", "raw.json.part", "codex-last.part", "stderr.log", "md", "raw.json")
-
-
-def _remaining_window_sec(rdata: dict[str, Any], now_epoch: float) -> float:
-    dl = as_epoch(rdata.get("deadline_epoch"))
-    if dl is None:
-        dl = parse_utc_iso(rdata.get("deadline"))
-    return (dl - now_epoch) if dl is not None else 0.0
-
-
-def fallback_eligible(seat: dict[str, Any]) -> bool:
-    """A finished failure that may trigger the round's single fallback (never after a window-deadline kill)."""
-    return (
-        seat.get("status") not in (RETRYING_STATUS, "skipped")
-        and should_trigger_fallback(seat)
-        and seat.get("failure_reason") != "deadline_timeout"
-    )
-
-
-def _first_valid_fallback(rdata: dict[str, Any], rev_cfg: dict[str, Any]) -> str | None:
-    return next(iter(pending_fallback_keys(rdata, rev_cfg)), None)
-
-
-def _maybe_spawn_fallback_unlocked(
-    rdata: dict[str, Any],
-    rev_cfg: dict[str, Any],
-    author_vendor: str,
-    launch_fn: Any,
-    *,
-    author_cli: str = "",
-    now_epoch: float | None = None,
-) -> None:
-    """Launch at most one fallback seat per round, only if the remaining window can fit its timeout."""
-    if rdata.get("sealed") or rdata.get("fallback_triggered"):
-        return
-    fb_key = _first_valid_fallback(rdata, rev_cfg)
-    if fb_key is None:
-        return
-    now = time.time() if now_epoch is None else now_epoch
-    remaining = _remaining_window_sec(rdata, now)
-    v2 = is_scheduling_v2(rdata)
-    if v2:
-        required = seat_timeout(rev_cfg, fb_key)
-        if remaining < required:
-            fb_cfg = rev_cfg["seats"][fb_key]
-            seats_list = rdata.get("seats", [])
-            seats_list.append(
-                build_seat_record(
-                    seat_id=f"seat-{len(seats_list) + 1:02d}",
-                    seat_key=fb_key,
-                    display_name=f"{fb_key}(fallback)",
-                    origin="headless",
-                    model=fb_cfg.get("model"),
-                    author_vendor=author_vendor,
-                    egress=str(fb_cfg.get("egress") or "run_with_proxy"),
-                    delivered=rdata.get("delivered_default") or "full",
-                    is_fallback=True,
-                    same_cli=is_same_cli_seat(fb_key, fb_cfg, author_cli),
-                    extra={
-                        "timeout_sec": required,
-                        "status": "skipped",
-                        "parse_state": "incomplete",
-                        "failure_reason": "insufficient_budget",
-                        "redaction_verified": True,
-                        "attempt_window_generation": int(rdata.get("window_generation") or 1),
-                    },
-                )
-            )
-            rdata["seats"] = seats_list
-            rdata["fallback_skipped"] = {
-                "seat_key": fb_key,
-                "reason": "insufficient_budget",
-                "remaining_sec": round(max(0.0, remaining), 1),
-                "required_sec": required,
-                "at": utc_now_iso(),
-            }
-            return
-    elif remaining <= LEGACY_FALLBACK_MIN_REMAINING_SEC:
-        return
-    fb_cfg = rev_cfg["seats"][fb_key]
-    seats_list = rdata.get("seats", [])
-    fb_rec = build_seat_record(
-        seat_id=f"seat-{len(seats_list) + 1:02d}",
-        seat_key=fb_key,
-        display_name=f"{fb_key}(fallback)",
-        origin="headless",
-        model=fb_cfg.get("model"),
-        author_vendor=author_vendor,
-        egress=str(fb_cfg.get("egress") or "run_with_proxy"),
-        delivered=rdata.get("delivered_default") or "full",
-        is_fallback=True,
-        same_cli=is_same_cli_seat(fb_key, fb_cfg, author_cli),
-        extra={"timeout_sec": seat_timeout(rev_cfg, fb_key)} if v2 else None,
-    )
-    seats_list.append(fb_rec)
-    rdata["seats"] = seats_list
-    rdata["fallback_triggered"] = True
-    rdata.pop("fallback_skipped", None)
-    launch_fn(fb_rec)
 
 
 def _load_dispatch_reviewers_config(
@@ -305,15 +196,6 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         return 2
 
 
-def _cleanup_unspawned_stage_dir(stage_dir: Path, seat_id: str) -> bool:
-    if is_empty_prefork_stage_dir(stage_dir, seat_id) or not any(
-        (stage_dir / f"{seat_id}.{sfx}").exists() for sfx in _SPAWNED_OUTPUT_SUFFIXES
-    ):
-        shutil.rmtree(stage_dir, ignore_errors=True)
-        return True
-    return False
-
-
 def _run_dispatch_locked(
     args: argparse.Namespace,
     state_root: Path,
@@ -346,7 +228,10 @@ def _run_dispatch_locked(
         if dl_cap is None and persist_rdata is not None:
             dl_cap = parse_utc_iso(persist_rdata.get("deadline"))
         if dl_cap is not None and attempt_epoch >= dl_cap:
-            srec["status"] = "pending"
+            if srec.get("status") == RETRYING_STATUS:
+                release_retry_plan(srec, INSUFFICIENT_BUDGET, srec.get("failure_reason"))
+            else:
+                srec["status"] = "pending"
             return
         cur_win_gen = int((persist_rdata or {}).get("window_generation") or window_generation)
         was_auto_retry = int(srec.get("auto_retries_used") or 0) > 0
@@ -426,7 +311,7 @@ def _run_dispatch_locked(
         except EgressScriptMissingError as exc:
             manifest = load_redaction_manifest_strict(stage_dir, srec["seat_id"], required=True)
             reason = redact_text(str(exc), manifest[0]) if manifest is not None else "egress_script_missing"
-            if _cleanup_unspawned_stage_dir(stage_dir, srec["seat_id"]):
+            if cleanup_unspawned_stage_dir(stage_dir, srec["seat_id"]):
                 srec["staged_dir"] = None
             srec["status"] = "blocked:egress"
             srec["parse_state"] = "incomplete"
@@ -445,7 +330,7 @@ def _run_dispatch_locked(
                 reason = "invalid_seat_config"
             else:
                 reason = "launch_error_redaction_unavailable"
-            if _cleanup_unspawned_stage_dir(stage_dir, srec["seat_id"]):
+            if cleanup_unspawned_stage_dir(stage_dir, srec["seat_id"]):
                 srec["staged_dir"] = None
             srec["status"] = "failed"
             srec["parse_state"] = "incomplete"
@@ -461,7 +346,6 @@ def _run_dispatch_locked(
             atomic_write_json(round_file, persist_rdata)
 
     def _settle_finalized(srec: dict[str, Any], *, allow_retry: bool) -> None:
-        """Archive the finished attempt and either park the seat in backoff or leave it for fallback."""
         archive_attempt(srec)
         if not allow_retry:
             return
@@ -473,10 +357,10 @@ def _run_dispatch_locked(
             srec["retry_skipped"] = INSUFFICIENT_BUDGET
 
     def _launch_due_retries() -> float | None:
-        """Pre-check all `retrying` seats for missing config or tight budget; relaunch due seats."""
-        now_epoch = time.time()
+        """Pre-check all `retrying` seats under lock and re-verify per-seat budget right before each launch."""
         next_epoch: float | None = None
         with board_lock(board_dir):
+            now_epoch = time.time()
             rdata = read_json(round_file)
             mutated = False
             due = []
@@ -499,9 +383,16 @@ def _run_dispatch_locked(
             if not due and not mutated:
                 return next_epoch
             for srec in due:
-                _admit_and_launch_seat_unlocked(srec, rdata)
+                launch_now = time.time()
+                skey = srec.get("seat_key")
+                if skey not in (rev_cfg.get("seats") or {}):
+                    release_retry_plan(srec, "seat_config_missing", srec.get("failure_reason") or "missing seat config")
+                elif window_deadline_epoch - launch_now < seat_timeout(rev_cfg, skey):
+                    release_retry_plan(srec, INSUFFICIENT_BUDGET, srec.get("failure_reason"))
+                else:
+                    _admit_and_launch_seat_unlocked(srec, rdata)
             if any(fallback_eligible(s) for s in rdata.get("seats", [])):
-                _maybe_spawn_fallback_unlocked(
+                maybe_spawn_fallback_unlocked(
                     rdata, rev_cfg, author_vendor, lambda sr: _admit_and_launch_seat_unlocked(sr, rdata), author_cli=author_cli
                 )
             atomic_write_json(round_file, rdata)
@@ -527,7 +418,6 @@ def _run_dispatch_locked(
                 print(f"错误: 读取 reviewers 配置失败: {exc}", file=sys.stderr)
                 return 2
 
-        # Flush any persisted `pending_cap_archive` task FIRST before `--retry-failed` or `staged_dir` replacement.
         if complete_pending_cap_archives(round_meta, round_dir, state_root):
             atomic_write_json(round_file, round_meta)
 
@@ -545,86 +435,32 @@ def _run_dispatch_locked(
                 return 2
             global_rwp = rev_cfg.get("rwp_script")
             now_epoch, now_mono = paired_now()
-            prev_gen = infer_prev_window_generation(round_meta)
-            legacy_prev_deadline = None if v2 else parse_utc_iso(round_meta.get("deadline"))
-            prev_deadline_epoch = as_epoch(round_meta.get("deadline_epoch"))
-            if prev_deadline_epoch is None and legacy_prev_deadline is not None:
-                prev_deadline_epoch = legacy_prev_deadline + LEGACY_ISO_TRUNCATION_TOLERANCE_SEC
-
-            if args.retry_failed:
-                round_meta["sealed"] = False
-                round_meta["sealed_at"] = None
-                round_meta["consumed_by"] = None
-                round_meta["seal_generation"] = int(round_meta.get("seal_generation") or 1) + 1
-                round_meta["retry_window_inflight"] = True
-                round_meta.pop("wakeup", None)
-                round_meta.pop("fallback_skipped", None)
-
-            window = resolve_dispatch_window(
-                round_meta, rev_cfg, explicit_timeout=args.timeout, retry_failed=bool(args.retry_failed), now_epoch=now_epoch
+            binding = prepare_dispatch_window_locked(
+                round_meta,
+                rev_cfg,
+                explicit_timeout=args.timeout,
+                retry_failed=bool(args.retry_failed),
+                now_epoch=now_epoch,
             )
-            window_start_epoch = window.start_epoch
-            window_deadline_epoch = window.deadline_epoch
-            if window.renewed:
-                freeze_existing_attempts_before_renewal(
-                    round_meta, prev_gen=max(1, prev_gen), prev_deadline_epoch=prev_deadline_epoch
-                )
-                window_generation = prev_gen + 1
-            else:
-                window_generation = max(1, prev_gen)
-            round_meta["window_generation"] = window_generation
-
-            if window.timeout_mode is not None:
-                round_meta["timeout_mode"] = window.timeout_mode
-            if is_scheduling_v2(round_meta):
-                round_meta["round_budget_sec"] = window.timeout_sec
-            if window.timeout_mode == "explicit" and (args.timeout is not None or window.renewed):
-                round_meta["timeout_warnings"] = window.warnings
-                for warn in window.warnings:
-                    print(f"警告: {warn}", file=sys.stderr)
-            round_meta["timeout_sec"] = window.timeout_sec
-            round_meta["dispatch_started_epoch"] = window_start_epoch
-            round_meta["dispatch_started_at"] = epoch_to_iso(window_start_epoch)
-            round_meta["deadline_epoch"] = window_deadline_epoch
-            round_meta["deadline"] = epoch_to_iso(window_deadline_epoch, millis=False)
-
-            binding = WindowBinding(
-                mode=window.mode,
-                window_generation=window_generation,
-                deadline_epoch=window_deadline_epoch,
-                legacy_prev_deadline_epoch=legacy_prev_deadline,
-                launch_allowed=window.launch_allowed,
-                resuming_incomplete_retry=bool(round_meta.get("retry_window_inflight") and not args.retry_failed),
-            )
+            window_generation = binding.window_generation
+            window_start_epoch = binding.start_epoch
+            window_deadline_epoch = binding.deadline_epoch
             launch_allowed = binding.launch_allowed
 
-            for srec in round_meta.get("seats", []):
-                if (
-                    srec.get("status") == "skipped"
-                    and srec.get("failure_reason") == INSUFFICIENT_BUDGET
-                    and binding.is_manual_retry_for(srec)
-                    and window_deadline_epoch - now_epoch >= seat_timeout(rev_cfg, str(srec.get("seat_key") or ""))
-                ):
-                    reset_manual_retry_state(srec)
-                    srec["status"] = "pending"
-                    srec["parse_state"] = None
-                    srec.pop("failure_reason", None)
-                    srec["attempt_window_generation"] = window_generation
-                    round_meta["fallback_triggered"] = True
-                    round_meta.pop("fallback_skipped", None)
-
             if binding.mode == WINDOW_SAME:
-                if mark_done_seats_past_deadline(
+                mark_done_seats_past_deadline(
                     round_meta,
-                    round_dir=round_dir,
                     state_root=state_root,
                     board_id=board_id,
                     round_num=round_num,
                     window_deadline_epoch=window_deadline_epoch,
-                ):
-                    atomic_write_json(round_file, round_meta)
+                )
+                atomic_write_json(round_file, round_meta)
                 if complete_pending_cap_archives(round_meta, round_dir, state_root):
                     atomic_write_json(round_file, round_meta)
+            else:
+                # Persist new window, generation, frozen deadlines, and `retry_window_inflight` BEFORE touching any seat.
+                atomic_write_json(round_file, round_meta)
 
             seats_list = round_meta.get("seats", [])
             for idx, srec in enumerate(seats_list):
@@ -660,7 +496,7 @@ def _run_dispatch_locked(
                     _admit_and_launch_seat_unlocked(srec, round_meta)
 
             if launch_allowed and any(s.get("origin") == "headless" and fallback_eligible(s) for s in seats_list):
-                _maybe_spawn_fallback_unlocked(
+                maybe_spawn_fallback_unlocked(
                     round_meta,
                     rev_cfg,
                     author_vendor,
@@ -719,7 +555,7 @@ def _run_dispatch_locked(
                     _settle_finalized(seats_list[idx], allow_retry=not at_deadline)
 
             if not at_deadline and any(fallback_eligible(u) for u in finished_updates.values()):
-                _maybe_spawn_fallback_unlocked(
+                maybe_spawn_fallback_unlocked(
                     rdata,
                     rev_cfg,
                     author_vendor,
