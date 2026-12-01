@@ -22,6 +22,7 @@ from .locks import (
     resolve_board,
     utc_now_iso,
 )
+from .observability import enrich_round_status_readonly
 from .parser import (
     annotate_suspected_duplicates,
     parse_deferred_entries,
@@ -547,7 +548,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     cur_round = int(args.round or bmeta.get("current_round", 0))
     rdata = {}
     if cur_round >= 1 and (board_dir / f"round-{cur_round:02d}/round.json").is_file():
-        rdata = read_json(board_dir / f"round-{cur_round:02d}/round.json")
+        rdata = enrich_round_status_readonly(read_json(board_dir / f"round-{cur_round:02d}/round.json"))
     print(json.dumps({"board_id": board_id, "board": bmeta, "current_round_detail": rdata}, ensure_ascii=False, indent=2))
     return 0
 

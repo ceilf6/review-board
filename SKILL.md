@@ -72,6 +72,7 @@ rb dispatch <board_id_or_alias>
 - **每个席位有自己的时限**（`seats.<key>.timeout_sec`，缺省 `default_seat_timeout_sec`=900s；`agy` 默认 1800s）。席位超时只终止该席位并记 `failure_reason: seat_timeout`。主席位超时、异常退出或出口探测瞬时网络错误（`curl=28/35` 等）后，先退避 `retry_backoff_sec`（默认 15s）**自动重试**同一席位（`default_max_retries`=1，可按席位配 `max_retries`，替补不重试）；重试用尽、启动即失败（缺 CLI/可执行文件/配置）或出口被策略拒绝时，只要整轮剩余时间够替补跑完就补位一次，否则记 `retry_skipped`/`fallback_skipped`。每次尝试都记入席位的 `attempts`。
 - 不传 `--timeout` 时整轮预算按「最慢主席位 × (1 + 重试次数) + 退避 + 首个替补时限 + 60s」自动推导（默认作者 `claude` 最坏约 76 分钟；常态全部交稿即封轮）。显式 `--timeout` 是整轮硬上限，小于席位时限时会输出 `timeout_warnings`。
 - 宿主后台任务若有自身超时，请设得不低于整轮预算（`open` 输出的 `round_budget_sec`）。dispatch 中途退出后直接重跑 `dispatch` 会沿用原截止时间与各席位起点继续（含退避与重试计数）；`--retry-failed` 开启新窗口并重置各席位的自动重试次数。
+- `dispatch` 结束输出的 JSON 摘要包含轮级 `timeout_mode`、`round_budget_sec`、`fallback_skipped`，以及每席位的 `duration_sec`、`timeout_sec`、`auto_retries_used`、`failure_reason`、`retry_skipped`、`attempts`（历史尝试轨迹）。
 
 ### 3. 唤醒后汇总与逐条裁决（`collect` → 编辑 `verdict.md`）
 
@@ -148,5 +149,7 @@ rb join <board_id_or_alias> --as <你的标识> --model <你的当前模型>
 
 ```bash
 rb status                  # 列出本机全部讨论区及收敛状态
-rb status <board_id>       # 查看单个讨论区与当前轮次席位详情
+rb status <board_id>       # 查看单个讨论区与当前轮次席位详情（只读，不改写 round.json）
 ```
+
+- 当轮次尚未封轮（`sealed == false`）时，`rb status <board_id>` 会在内存中只读注入窗口级 `elapsed_sec`、`remaining_sec`，并为在途的 `running`、`joined`、`retrying` 席位实时计算 `elapsed_sec`、`remaining_sec` 与 `progress` 进度描述（如受整轮截止截断的剩余时间、交互席等待派发提示、退避倒计时），对磁盘零写入。
