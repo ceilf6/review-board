@@ -42,10 +42,13 @@ from .staging import (
     codex_receiver_has_wakeup,
     extract_dsh_agent_default_model,
     is_pid_alive,
+    is_redaction_manifest_required,
     is_seat_pid_alive,
     is_seat_stage_locked,
+    is_stage_quarantined,
     is_terminal_seat_status,
-    load_redaction_literals,
+    load_redaction_manifest_strict,
+    mark_stage_quarantined,
     open_high_alive_lock_fd,
     publish_persisted_staged_seats,
     read_persisted_seat_pgid,
@@ -384,17 +387,26 @@ def spawn_seat(
     `attempt_mono`/`seat_deadline_mono` come from the same paired clock sample that was persisted into
     `round.json` before spawning, so online kills and crash-adoption checks share one start point.
     """
+    seat_id = seat_meta["seat_id"]
+    if stage_dir is None:
+        stage_dir = allocate_inflight_stage_dir(state_root, board_id, round_num, seat_id)
+    seat_meta["attempt_id"] = stage_dir.name
+    seat_meta["staged_dir"] = str(stage_dir)
+
+    child_env = build_sanitized_seat_env(seat_cfg)
+    write_redaction_literals(
+        stage_dir,
+        seat_id,
+        collect_redaction_literals(seat_cfg, child_env),
+        collect_secret_literals(child_env),
+    )
+
     egress_policy = str(seat_cfg.get("egress") or "run_with_proxy")
     if egress_policy not in ("run_with_proxy", "none"):
         raise ValueError(
             f"席位 {seat_meta['seat_id']} 配置了非法的 egress={egress_policy!r}（仅允许 'run_with_proxy' 或 'none'，§9.3）"
         )
 
-    seat_id = seat_meta["seat_id"]
-    if stage_dir is None:
-        stage_dir = allocate_inflight_stage_dir(state_root, board_id, round_num, seat_id)
-    seat_meta["attempt_id"] = stage_dir.name
-    seat_meta["staged_dir"] = str(stage_dir)
     handle = build_running_seat_handle(
         seat_meta=seat_meta,
         seat_cfg=seat_cfg,
@@ -411,13 +423,6 @@ def spawn_seat(
     (round_dir / "reviews").mkdir(parents=True, exist_ok=True)
     (round_dir / "logs").mkdir(parents=True, exist_ok=True)
 
-    child_env = build_sanitized_seat_env(seat_cfg)
-    write_redaction_literals(
-        stage_dir,
-        seat_id,
-        collect_redaction_literals(seat_cfg, child_env),
-        collect_secret_literals(child_env),
-    )
     kind = str(seat_cfg.get("kind") or "command")
     dsh_patch_file: Path | None = None
     dsh_exe: str | None = None
@@ -481,17 +486,17 @@ def spawn_seat(
                     pass
     f_egress = os.fdopen(egress_fd_raw, "wb")
     open_handles: list[Any] = [f_egress]
-
-    alive_lock_fd = open_high_alive_lock_fd(handle.alive_lock_file)
-
-    if uses_stdin:
-        f_stdin = open(round_dir / "input/request.md", "rb")
-        open_handles.append(f_stdin)
-        stdin_arg: Any = f_stdin
-    else:
-        stdin_arg = subprocess.DEVNULL
+    alive_lock_fd: int | None = None
 
     try:
+        alive_lock_fd = open_high_alive_lock_fd(handle.alive_lock_file)
+        if uses_stdin:
+            f_stdin = open(round_dir / "input/request.md", "rb")
+            open_handles.append(f_stdin)
+            stdin_arg: Any = f_stdin
+        else:
+            stdin_arg = subprocess.DEVNULL
+
         proc = subprocess.Popen(
             launch_argv,
             stdin=stdin_arg,
@@ -503,10 +508,11 @@ def spawn_seat(
             start_new_session=True,
         )
     finally:
-        try:
-            os.close(alive_lock_fd)
-        except OSError:
-            pass
+        if alive_lock_fd is not None:
+            try:
+                os.close(alive_lock_fd)
+            except OSError:
+                pass
         for fh in open_handles:
             try:
                 fh.close()
@@ -578,45 +584,73 @@ def finalize_finished_seat(
     timed_out: bool = False,
     timeout_reason: str | None = None,
 ) -> dict[str, Any]:
-    """Finalize a finished attempt and mask this attempt's secret literals in every persisted diagnostic."""
-    seat = _finalize_finished_seat_unredacted(
-        running,
-        rc=rc,
-        expected_snapshot_id=expected_snapshot_id,
-        round_num=round_num,
-        timed_out=timed_out,
-        timeout_reason=timeout_reason,
-    )
-    literals = load_redaction_literals(running.stage_dir, running.seat_id)
-    for field in ("failure_reason", "stderr_tail"):
-        if isinstance(seat.get(field), str):
-            seat[field] = redact_text(seat[field], literals)
-    return seat
-
-
-def _finalize_finished_seat_unredacted(
-    running: RunningSeat,
-    rc: int,
-    expected_snapshot_id: str,
-    round_num: int,
-    timed_out: bool = False,
-    timeout_reason: str | None = None,
-) -> dict[str, Any]:
-    """Idempotently validate and finalize seat output inside its disk-persisted stage_dir.
-
-    `timeout_reason` is `seat_timeout` (per-seat limit) or `deadline_timeout` (round window); the legacy
-    `timed_out=True` flag maps to `deadline_timeout`. A self-exited attempt whose `exit.rc` receipt landed
-    after its persisted deadline is classified the same way, so online and crash-adoption paths agree.
-    """
+    """Finalize a finished attempt fail-closed: enforce `.redact.json` / `.quarantined` before reading any output."""
     seat = dict(running.seat_meta)
     receipt_epoch = exit_receipt_epoch(running)
+    completed_ep = receipt_epoch if receipt_epoch is not None else time.time()
     started_epoch = as_epoch(seat.get("started_epoch"))
     if receipt_epoch is not None and started_epoch is not None and receipt_epoch >= started_epoch:
-        # Self-exited attempts: measure up to the exit receipt, excluding any time dispatch was offline.
         elapsed = round(receipt_epoch - started_epoch, 2)
     else:
         elapsed = round(time.monotonic() - running.started_at, 2)
-    literals = load_redaction_literals(running.stage_dir, running.seat_id)
+
+    reason = timeout_reason or ("deadline_timeout" if timed_out else None)
+    if reason is None:
+        reason = late_exit_reason(seat, receipt_epoch)
+
+    quarantined = is_stage_quarantined(running.stage_dir, running.seat_id, seat)
+    req = is_redaction_manifest_required(running.stage_dir, running.seat_id, origin=str(seat.get("origin") or ""))
+    manifest = None if quarantined else load_redaction_manifest_strict(running.stage_dir, running.seat_id, required=req)
+    if manifest is None:
+        mark_stage_quarantined(running.stage_dir, running.seat_id)
+        seat["exit_code"] = rc
+        seat["duration_sec"] = elapsed
+        seat["completed_epoch"] = completed_ep
+        seat["finished_at"] = utc_now_iso()
+        seat["stderr_tail"] = ""
+        seat["verdict"] = None
+        seat["parse_state"] = "incomplete"
+        seat["redaction_quarantined"] = True
+        seat["redaction_verified"] = True
+        if reason is not None:
+            seat["status"] = "timeout"
+            seat["failure_reason"] = reason
+        else:
+            seat["status"] = "failed"
+            seat["failure_reason"] = "redaction_list_unreadable"
+        return seat
+
+    literals, _ = manifest
+    seat = _finalize_finished_seat_with_literals(
+        seat=seat,
+        running=running,
+        rc=rc,
+        elapsed=elapsed,
+        reason=reason,
+        literals=literals,
+        expected_snapshot_id=expected_snapshot_id,
+        round_num=round_num,
+    )
+    for field in ("failure_reason", "stderr_tail"):
+        if isinstance(seat.get(field), str):
+            seat[field] = redact_text(seat[field], literals)
+    seat["completed_epoch"] = completed_ep
+    seat["redaction_verified"] = True
+    return seat
+
+
+def _finalize_finished_seat_with_literals(
+    *,
+    seat: dict[str, Any],
+    running: RunningSeat,
+    rc: int,
+    elapsed: float,
+    reason: str | None,
+    literals: list[str],
+    expected_snapshot_id: str,
+    round_num: int,
+) -> dict[str, Any]:
+    """Idempotently validate and finalize seat output inside its disk-persisted stage_dir with verified `literals`."""
     seat["exit_code"] = rc
     seat["duration_sec"] = elapsed
     seat["finished_at"] = utc_now_iso()
@@ -632,9 +666,6 @@ def _finalize_finished_seat_unredacted(
     egress_policy = str(running.seat_cfg.get("egress") or "run_with_proxy")
     egress_txt = running.egress_log.read_text(encoding="utf-8", errors="replace") if running.egress_log.is_file() else ""
 
-    reason = timeout_reason or ("deadline_timeout" if timed_out else None)
-    if reason is None:
-        reason = late_exit_reason(seat, receipt_epoch)
     if reason is not None:
         return _fail_seat(seat, running, "timeout", reason)
 

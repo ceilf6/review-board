@@ -353,7 +353,12 @@ def resolve_dispatch_window(
     - Warnings always use the primary seats (same basis as `open`).
     """
     v2 = is_scheduling_v2(round_meta)
-    renewed = retry_failed or not v2 or not round_meta.get("dispatch_started_epoch")
+    resuming_inflight_retry = (
+        not retry_failed
+        and bool(round_meta.get("retry_window_inflight"))
+        and bool(round_meta.get("dispatch_started_epoch"))
+    )
+    renewed = retry_failed or (not v2 and not resuming_inflight_retry) or not round_meta.get("dispatch_started_epoch")
     mode = round_meta.get("timeout_mode") if v2 else None
     warnings: list[str] = []
     primaries = round_primary_keys(round_meta)

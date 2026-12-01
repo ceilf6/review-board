@@ -23,6 +23,7 @@ from .locks import (
 from .parser import parse_review_markdown
 from .runners import allocate_inflight_stage_dir, build_seat_record, derive_vendor, validate_seat_stage_dir
 from .scheduling import dispatch_window_expired
+from .staging import complete_pending_cap_archives
 
 __all__ = ["cmd_join", "cmd_submit"]
 
@@ -216,6 +217,9 @@ def cmd_submit(args: argparse.Namespace) -> int:
             print(f"错误: 未找到与凭据匹配的席位 {seat_id}", file=sys.stderr)
             return 2
 
+        if complete_pending_cap_archives(rdata, round_dir, state_root):
+            atomic_write_json(round_file, rdata)
+
         seat_already_done = matched_seat is not None and (
             matched_seat.get("status") == "done" or (round_dir / "reviews" / f"{seat_id}.md").is_file()
         )
@@ -246,7 +250,11 @@ def cmd_submit(args: argparse.Namespace) -> int:
                 print(f"错误: 迟到席位报告 {late_path} 已存在；如需覆盖请传 --replace", file=sys.stderr)
                 return 2
             atomic_write_text(late_path, content.rstrip() + "\n", mode=0o600)
-            late_subs = list(rdata.get("late_submissions") or [])
+            late_subs = [
+                item
+                for item in (rdata.get("late_submissions") or [])
+                if not (item.get("seat_id") == seat_id or item.get("path") == str(late_path))
+            ]
             late_subs.append({
                 "seat_id": seat_id,
                 "display_name": (matched_seat or matched_late or {}).get("display_name", seat_id),
@@ -283,6 +291,7 @@ def cmd_submit(args: argparse.Namespace) -> int:
         matched_seat["status"] = "done"
         matched_seat["parse_state"] = parsed["seat_state"]
         matched_seat["verdict"] = parsed["verdict"]
+        matched_seat["completed_epoch"] = staged_review.stat().st_mtime
         matched_seat["finished_at"] = utc_now_iso()
         atomic_write_json(round_file, rdata)
 

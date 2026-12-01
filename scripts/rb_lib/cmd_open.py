@@ -631,6 +631,7 @@ def cmd_open(args: argparse.Namespace) -> int:
                 "expect_external": expect_ext,
                 "join_grace_sec": join_grace,
                 "scheduling_version": SCHEDULING_VERSION,
+                "window_generation": 0,
                 "timeout_mode": timeout_mode,
                 "timeout_sec": timeout_sec,
                 "round_budget_sec": timeout_sec,
