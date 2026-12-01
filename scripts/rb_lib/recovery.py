@@ -314,9 +314,10 @@ def mark_done_seats_past_deadline(
     board_id: str,
     round_num: int,
     window_deadline_epoch: float,
+    window_generation: int | None = None,
 ) -> bool:
     """Step 1 of `WINDOW_SAME` tightened-deadline capping (never uses post-deadline publish mtimes in `reviews/`)."""
-    cur_gen = max(1, infer_prev_window_generation(round_meta))
+    cur_gen = window_generation if window_generation is not None else max(1, infer_prev_window_generation(round_meta))
     marked = False
     for srec in round_meta.get("seats", []):
         if str(srec.get("status") or "") != "done":

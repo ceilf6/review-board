@@ -21,6 +21,7 @@ from .locks import (
     try_file_lock,
     utc_now_iso,
 )
+from .observability import build_dispatch_summary
 from .privacy import redact_text
 from .recovery import (
     cleanup_unspawned_stage_dir,
@@ -358,6 +359,16 @@ def _run_dispatch_locked(
 
     def _launch_due_retries() -> float | None:
         """Pre-check all `retrying` seats under lock and re-verify per-seat budget right before each launch."""
+        def _release_if_unviable(srec: dict[str, Any], start_epoch: float) -> bool:
+            skey = srec.get("seat_key")
+            if skey not in (rev_cfg.get("seats") or {}):
+                release_retry_plan(srec, "seat_config_missing", srec.get("failure_reason") or "missing seat config")
+                return True
+            if window_deadline_epoch - start_epoch < seat_timeout(rev_cfg, skey):
+                release_retry_plan(srec, INSUFFICIENT_BUDGET, srec.get("failure_reason"))
+                return True
+            return False
+
         next_epoch: float | None = None
         with board_lock(board_dir):
             now_epoch = time.time()
@@ -367,14 +378,9 @@ def _run_dispatch_locked(
             for srec in rdata.get("seats", []):
                 if srec.get("status") != RETRYING_STATUS:
                     continue
-                skey = srec.get("seat_key")
                 nb = as_epoch(srec.get("retry_not_before_epoch"))
                 effective_start = max(now_epoch, nb if nb is not None else now_epoch)
-                if skey not in (rev_cfg.get("seats") or {}):
-                    release_retry_plan(srec, "seat_config_missing", srec.get("failure_reason") or "missing seat config")
-                    mutated = True
-                elif window_deadline_epoch - effective_start < seat_timeout(rev_cfg, skey):
-                    release_retry_plan(srec, INSUFFICIENT_BUDGET, srec.get("failure_reason"))
+                if _release_if_unviable(srec, effective_start):
                     mutated = True
                 elif nb is None or nb <= now_epoch:
                     due.append(srec)
@@ -383,13 +389,7 @@ def _run_dispatch_locked(
             if not due and not mutated:
                 return next_epoch
             for srec in due:
-                launch_now = time.time()
-                skey = srec.get("seat_key")
-                if skey not in (rev_cfg.get("seats") or {}):
-                    release_retry_plan(srec, "seat_config_missing", srec.get("failure_reason") or "missing seat config")
-                elif window_deadline_epoch - launch_now < seat_timeout(rev_cfg, skey):
-                    release_retry_plan(srec, INSUFFICIENT_BUDGET, srec.get("failure_reason"))
-                else:
+                if not _release_if_unviable(srec, time.time()):
                     _admit_and_launch_seat_unlocked(srec, rdata)
             if any(fallback_eligible(s) for s in rdata.get("seats", [])):
                 maybe_spawn_fallback_unlocked(
@@ -454,6 +454,7 @@ def _run_dispatch_locked(
                     board_id=board_id,
                     round_num=round_num,
                     window_deadline_epoch=window_deadline_epoch,
+                    window_generation=window_generation,
                 )
                 atomic_write_json(round_file, round_meta)
                 if complete_pending_cap_archives(round_meta, round_dir, state_root):
@@ -590,16 +591,7 @@ def _run_dispatch_locked(
         if sealed:
             break
         if time.monotonic() >= deadline_mono:
-            _reap_finished(time.monotonic())
-            _, final_rdata = try_seal_round(
-                board_dir=board_dir,
-                round_dir=round_dir,
-                round_file=round_file,
-                state_root=state_root,
-                dispatch_started_monotonic=dispatch_start,
-                force_deadline=True,
-            )
-            break
+            continue
         time.sleep(
             compute_next_poll_sleep(
                 poll_interval,
@@ -633,22 +625,4 @@ def _print_dispatch_summary(
     final_rdata: dict[str, Any],
     wake_info: dict[str, Any],
 ) -> None:
-    print(json.dumps({
-        "board_id": board_id,
-        "alias": alias,
-        "round": round_num,
-        "sealed": final_rdata.get("sealed"),
-        "seal_reason": final_rdata.get("seal_reason"),
-        "seats": [
-            {
-                "seat_id": s["seat_id"],
-                "display_name": s.get("display_name"),
-                "status": s.get("status"),
-                "parse_state": s.get("parse_state"),
-                "verdict": s.get("verdict"),
-                "exit_code": s.get("exit_code"),
-            }
-            for s in final_rdata.get("seats", [])
-        ],
-        "wakeup": wake_info,
-    }, ensure_ascii=False, indent=2))
+    print(json.dumps(build_dispatch_summary(board_id, alias, round_num, final_rdata, wake_info), ensure_ascii=False, indent=2))
