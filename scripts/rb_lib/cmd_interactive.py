@@ -23,6 +23,7 @@ from .locks import (
 from .parser import parse_review_markdown
 from .runners import allocate_inflight_stage_dir, build_seat_record, derive_vendor, validate_seat_stage_dir
 from .scheduling import dispatch_window_expired
+from .staging import complete_pending_cap_archives
 
 __all__ = ["cmd_join", "cmd_submit"]
 
@@ -197,6 +198,8 @@ def cmd_submit(args: argparse.Namespace) -> int:
 
     with seal_and_board_lock(round_dir, board_dir):
         rdata = read_json(round_file)
+        if complete_pending_cap_archives(rdata, round_dir, state_root):
+            atomic_write_json(round_file, rdata)
         is_round_sealed = (
             bool(rdata.get("sealed")) or (round_dir / ".closed").exists() or dispatch_window_expired(rdata)
         )

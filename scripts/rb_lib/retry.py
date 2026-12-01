@@ -1,6 +1,6 @@
-"""Seat failure retry policy (§3.3): failure classification, egress-transient detection and backoff decisions.
+"""Seat failure retry policy (§3.3): failure classification, egress-transient detection, backoff & state transitions.
 
-Pure functions only; `cmd_round` owns persistence and orchestration.
+Pure functions only; `cmd_round` and `staging` own lock acquisition and disk persistence.
 """
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from .scheduling import retry_backoff, seat_max_retries, seat_timeout
+from .scheduling import epoch_to_iso, retry_backoff, seat_max_retries, seat_timeout
 
 RETRYING_STATUS = "retrying"
 INSUFFICIENT_BUDGET = "insufficient_budget"
@@ -84,14 +84,59 @@ def decide_retry(
     return RetryDecision(True, None, backoff)
 
 
+def plan_retry(srec: dict[str, Any], decision: RetryDecision, *, now_epoch: float) -> None:
+    """Park a failed primary seat in `retrying` backoff until `now_epoch + decision.backoff_sec`."""
+    not_before = now_epoch + decision.backoff_sec
+    srec["auto_retries_used"] = int(srec.get("auto_retries_used") or 0) + 1
+    srec["last_failure"] = {
+        "attempt_id": srec.get("attempt_id"),
+        "status": srec.get("status"),
+        "failure_reason": srec.get("failure_reason"),
+    }
+    srec["status"] = RETRYING_STATUS
+    srec["retry_not_before_epoch"] = not_before
+    srec["retry_not_before"] = epoch_to_iso(not_before)
+
+
+def release_retry_plan(srec: dict[str, Any], reason: str, fallback_failure_reason: Any = None) -> None:
+    """Roll back a planned retry that will not execute, restoring the previous terminal failure."""
+    last = srec.pop("last_failure", None) or {}
+    srec["status"] = last.get("status") or "failed"
+    srec["failure_reason"] = last.get("failure_reason") if last.get("failure_reason") is not None else fallback_failure_reason
+    srec["retry_skipped"] = reason
+    srec.pop("retry_not_before", None)
+    srec.pop("retry_not_before_epoch", None)
+    srec["auto_retries_used"] = max(0, int(srec.get("auto_retries_used") or 0) - 1)
+
+
+def backfill_attempt_auto_retry(srec: dict[str, Any]) -> None:
+    """Preserve whether an in-flight pre-upgrade attempt was launched as an auto-retry before resetting window quota."""
+    if "attempt_auto_retry" not in srec and srec.get("status") == "running":
+        srec["attempt_auto_retry"] = int(srec.get("auto_retries_used") or 0) > 0
+
+
+def reset_manual_retry_state(srec: dict[str, Any]) -> None:
+    """Clear per-window retry counters and transient backoff fields for `--retry-failed` or incomplete-retry resume."""
+    srec["auto_retries_used"] = 0
+    srec.pop("retry_skipped", None)
+    srec.pop("retry_not_before", None)
+    srec.pop("retry_not_before_epoch", None)
+    srec.pop("last_failure", None)
+
+
 def archive_attempt(srec: dict[str, Any]) -> None:
-    """Idempotently append the current finished attempt to `srec["attempts"]` keyed by `attempt_id`."""
+    """Idempotently append or update the current finished attempt in `srec["attempts"]` keyed by `attempt_id`."""
     attempt_id = srec.get("attempt_id")
     if not attempt_id:
         return
     attempts = list(srec.get("attempts") or [])
     entry = {k: srec.get(k) for k in ARCHIVED_ATTEMPT_FIELDS}
-    entry["auto_retry"] = int(srec.get("auto_retries_used") or 0) > 0
+    entry["auto_retry"] = (
+        bool(srec["attempt_auto_retry"])
+        if "attempt_auto_retry" in srec
+        else (int(srec.get("auto_retries_used") or 0) > 0)
+    )
+    entry["redaction_verified"] = bool(srec.get("redaction_verified"))
     attempts[:] = [a for a in attempts if a.get("attempt_id") != attempt_id]
     attempts.append(entry)
     srec["attempts"] = attempts

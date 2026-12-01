@@ -909,6 +909,8 @@ class PublishFailClosedTests(unittest.TestCase):
             (sd / "seat-01.redact.json").write_text("{not json", encoding="utf-8")
             self.assertIsNone(load_secret_literals_strict(sd, "seat-01"))
             (sd / "seat-01.redact.json").write_text(json.dumps({"secret_literals": ["seven77"]}), encoding="utf-8")
+            self.assertIsNone(load_secret_literals_strict(sd, "seat-01"))
+            (sd / "seat-01.redact.json").write_text(json.dumps({"literals": ["seven77"], "secret_literals": ["seven77"]}), encoding="utf-8")
             self.assertEqual(load_secret_literals_strict(sd, "seat-01"), ["seven77"])
 
     def test_short_named_credential_is_masked_in_secret_literals(self):

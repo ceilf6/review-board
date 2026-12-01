@@ -261,12 +261,35 @@ def redact_text(text: str, extra_literals: list[str] | tuple[str, ...] | set[str
     return strip_ip_literals(cleaned)
 
 
+def _iter_repo_scan_candidates(repo_resolved: Path) -> list[Path]:
+    """Use `git ls-files --cached --others --exclude-standard` inside Git worktrees; fall back to `rglob` otherwise."""
+    import subprocess
+
+    inside = subprocess.run(
+        ["git", "-C", str(repo_resolved), "rev-parse", "--is-inside-work-tree"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if inside.returncode == 0:
+        listed = subprocess.run(
+            ["git", "-C", str(repo_resolved), "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "."],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        if listed.returncode == 0:
+            rels = {raw.decode("utf-8", "surrogateescape") for raw in listed.stdout.split(b"\x00") if raw}
+            return sorted(repo_resolved / rel for rel in rels)
+    return sorted(repo_resolved.rglob("*"))
+
+
 def scan_repository_files(repo_dir: Path) -> list[dict[str, Any]]:
-    """Scan tracked or non-git files in repo_dir for self-check in CI (§10.6)."""
+    """Scan tracked and unignored untracked files in repo_dir for self-check in CI (§10.6)."""
     hits: list[dict[str, Any]] = []
     skip_dirs = {".git", "__pycache__", ".worktrees", "sessions", "node_modules", ".venv"}
     repo_resolved = repo_dir.resolve()
-    for path in sorted(repo_resolved.rglob("*")):
+    for path in _iter_repo_scan_candidates(repo_resolved):
         rel_parts = path.relative_to(repo_resolved).parts
         if any(part in skip_dirs for part in rel_parts):
             continue

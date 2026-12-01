@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 from pathlib import Path
+import secrets
 import shutil
 import stat
 import subprocess
@@ -62,28 +63,68 @@ def is_git_ignored(main_root: Path, target_path: Path) -> bool:
     return res.returncode == 0
 
 
+INFLIGHT_SEAT_ARTIFACT_NAMES = (
+    "seat-01.md",
+    "seat-01.md.part",
+    "seat-01.raw.json",
+    "seat-01.raw.json.part",
+    "seat-01.codex-last.part",
+    "seat-01.invalid.md",
+    "seat-01.stderr.log",
+    "seat-01.redact.json",
+    "seat-01.launch.json",
+    "seat-01.exit.rc",
+    "seat-01.pgid",
+    "seat-01.alive.lock",
+    "seat-01.quarantined",
+    "seat-01.dsh-dump.yml",
+    "seat-01.dsh-probe.rc",
+    "seat-01.dsh-model-patch.yml",
+)
+
+
 def state_root_tracked_worktree(state_root: Path) -> Path | None:
     """Return the Git worktree that would track files under `state_root`, or None when it is outside/ignored.
 
-    The state root holds secret-bearing files (dispatch config snapshots, per-attempt redaction lists),
-    so it must never live inside a worktree where `git add` could pick them up.
+    The state root holds secret-bearing files (dispatch config snapshots, per-attempt redaction lists,
+    raw `.part` outputs, and egress logs), so when nested inside a Git worktree the directory itself must
+    be ignored and no negation rule (`!pattern`) may re-expose any real artifact path or suffix.
     """
     probe_dir = state_root.resolve()
     top = _run_git(probe_dir, ["rev-parse", "--show-toplevel"])
     if top.returncode != 0:
         return None
     worktree = Path(top.stdout.decode("utf-8", "replace").strip()).resolve()
-    # Refuse if any file under `state_root` is already tracked in the index, and probe each secret-bearing
-    # subtree across representative extensions (json/log/yml) so a narrow `*.json` rule cannot sneak raw logs through.
     tracked = _run_git(worktree, ["ls-files", "--", str(probe_dir)])
     if tracked.returncode != 0 or tracked.stdout.strip():
         return worktree
-    for sub in ("configs", "inflight", "egress"):
-        for probe_name in ("probe.json", "probe.log", "probe.yml"):
-            probe_file = probe_dir / sub / probe_name
-            ignored = _run_git(worktree, ["check-ignore", "-q", "--no-index", str(probe_file)])
-            if ignored.returncode != 0:
-                return worktree
+    # Require Git to classify the state_root directory itself as ignored, not merely selected child patterns.
+    dir_ignored = _run_git(worktree, ["check-ignore", "-q", "--no-index", str(probe_dir)])
+    if dir_ignored.returncode != 0:
+        return worktree
+    tok = secrets.token_hex(6)
+    inflight_att = probe_dir / "inflight" / tok / "round-01" / f"seat-01-{tok}"
+    egress_rnd = probe_dir / "egress" / tok / "round-01"
+    configs_bd = probe_dir / "configs" / tok
+    probe_paths = [
+        probe_dir / "boards.json",
+        probe_dir / ".registry.lock",
+        probe_dir / f"rb-probe-{tok}",
+        probe_dir / f".rb-probe-{tok}",
+        configs_bd / "round-01.dispatch-config.json",
+        configs_bd / f"rb-probe-{tok}",
+        egress_rnd / f"seat-01-{tok}.log",
+        egress_rnd / "seat-01.log",
+        egress_rnd / f".seat-01.{tok}.lnk",
+        egress_rnd / f"rb-probe-{tok}",
+        inflight_att / f"rb-probe-{tok}",
+        inflight_att / f".rb-probe-{tok}",
+        *(inflight_att / name for name in INFLIGHT_SEAT_ARTIFACT_NAMES),
+    ]
+    for probe_file in probe_paths:
+        ignored = _run_git(worktree, ["check-ignore", "-q", "--no-index", str(probe_file)])
+        if ignored.returncode != 0:
+            return worktree
     return None
 
 
