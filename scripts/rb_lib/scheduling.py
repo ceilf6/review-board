@@ -190,6 +190,11 @@ def select_round_seats(
         primaries = filtered[:count]
     else:
         primaries = list(cfg.get("default_seats") or [])
+        for key in primaries:
+            if key in seats and not is_seat_supported_on_platform(seats.get(key)):
+                raise ValueError(
+                    f"席位 {key!r} 当前仅支持 macOS（需要 /usr/bin/sandbox-exec 只读沙箱），无法在当前平台使用。"
+                )
     fallbacks = [] if no_fallback else _valid_fallbacks(cfg, primaries, author_cli=author_cli, author_vendor=author_vendor)
     return primaries, fallbacks, warnings
 

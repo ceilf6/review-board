@@ -458,6 +458,36 @@ class TestMcodeSeat(unittest.TestCase):
             self.assertNotIn("Traceback", err_text)
             self.assertFalse((repo / "sessions/reviews").exists())
 
+            # Legacy static default_seats=["mcode"] must also fail fast on non-macOS with exit 2.
+            legacy_cfg = root / "legacy-mcode.json"
+            legacy_cfg.write_text(json.dumps({"default_seats": ["mcode"]}), encoding="utf-8")
+            err_buf_legacy = io.StringIO()
+            try:
+                os.chdir(repo)
+                with (
+                    mock.patch.dict(os.environ, {"REVIEW_BOARD_HOME": str(state_home)}),
+                    mock.patch("rb_lib.scheduling.sys.platform", "linux"),
+                    redirect_stderr(err_buf_legacy),
+                ):
+                    rc_legacy = board_cli.main(
+                        [
+                            "open",
+                            str(plan),
+                            "--id",
+                            "mcode-legacy-linux-reject",
+                            "--reviewers-config",
+                            str(legacy_cfg),
+                            "--no-fallback",
+                        ]
+                    )
+            finally:
+                os.chdir(prev_cwd)
+            legacy_err = err_buf_legacy.getvalue()
+            self.assertEqual(rc_legacy, 2, legacy_err)
+            self.assertIn("错误:", legacy_err)
+            self.assertNotIn("Traceback", legacy_err)
+            self.assertFalse((repo / "sessions/reviews").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
