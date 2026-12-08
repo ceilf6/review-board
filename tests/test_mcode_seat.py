@@ -410,6 +410,54 @@ class TestMcodeSeat(unittest.TestCase):
             self.assertEqual(final["verdict"], "通过")
             self.assertIsNone(final["egress_verified"])
 
+    def test_cmd_open_non_macos_explicit_mcode_returns_exit_2_without_traceback(self) -> None:
+        import io
+        from contextlib import redirect_stderr
+        import board as board_cli
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo = root / "repo"
+            state_home = root / "rb-state"
+            repo.mkdir()
+            state_home.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+            plan = repo / "plan.md"
+            plan.write_text("# Demo Plan\n\nBody.\n", encoding="utf-8")
+            subprocess.run(["git", "add", "plan.md"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+            err_buf = io.StringIO()
+            prev_cwd = Path.cwd()
+            try:
+                os.chdir(repo)
+                with (
+                    mock.patch.dict(os.environ, {"REVIEW_BOARD_HOME": str(state_home)}),
+                    mock.patch("rb_lib.scheduling.sys.platform", "linux"),
+                    redirect_stderr(err_buf),
+                ):
+                    rc = board_cli.main(
+                        [
+                            "open",
+                            str(plan),
+                            "--id",
+                            "mcode-linux-reject",
+                            "--seats",
+                            "mcode",
+                            "--no-fallback",
+                        ]
+                    )
+            finally:
+                os.chdir(prev_cwd)
+
+            err_text = err_buf.getvalue()
+            self.assertEqual(rc, 2, err_text)
+            self.assertIn("错误:", err_text)
+            self.assertNotIn("Traceback", err_text)
+            self.assertFalse((repo / "sessions/reviews").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
