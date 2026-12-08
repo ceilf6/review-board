@@ -97,13 +97,26 @@ class TestMcodeSeat(unittest.TestCase):
             inp.mkdir()
             out_part = root / "seat-01.codex-last.part"
 
+            seat_cfg = {
+                "kind": "mcode",
+                "cli": str(fake_bin),
+                "model": "minimax/MiniMax-M4",
+                "egress": "none",
+            }
+            if os.uname().sysname != "Darwin":
+                with self.assertRaises(RuntimeError):
+                    build_true_cli_command(
+                        seat_cfg=seat_cfg,
+                        skill_root=SKILL_ROOT,
+                        round_input_dir=inp,
+                        snapshot_wt=wt,
+                        codex_out_part=out_part,
+                        seat_id="seat-01",
+                    )
+                seat_cfg = {**seat_cfg, "allow_unsandboxed": True}
+
             argv, uses_stdin = build_true_cli_command(
-                seat_cfg={
-                    "kind": "mcode",
-                    "cli": str(fake_bin),
-                    "model": "minimax/MiniMax-M4",
-                    "egress": "none",
-                },
+                seat_cfg=seat_cfg,
                 skill_root=SKILL_ROOT,
                 round_input_dir=inp,
                 snapshot_wt=wt,
@@ -118,6 +131,24 @@ class TestMcodeSeat(unittest.TestCase):
             self.assertIn("minimax/MiniMax-M4", argv)
             self.assertIn("-o", argv)
             self.assertIn(str(out_part), argv)
+
+            # Fail-closed on non-Darwin platforms without explicit opt-in
+            fake_uname = mock.Mock(sysname="Linux")
+            with mock.patch("rb_lib.cli_specs.os.uname", return_value=fake_uname):
+                with self.assertRaises(RuntimeError):
+                    build_true_cli_command(
+                        seat_cfg={
+                            "kind": "mcode",
+                            "cli": str(fake_bin),
+                            "model": "minimax/MiniMax-M4",
+                            "egress": "none",
+                        },
+                        skill_root=SKILL_ROOT,
+                        round_input_dir=inp,
+                        snapshot_wt=wt,
+                        codex_out_part=out_part,
+                        seat_id="seat-01",
+                    )
 
             profile = build_mcode_seatbelt_profile(
                 snapshot_wt=wt,
@@ -172,10 +203,15 @@ class TestMcodeSeat(unittest.TestCase):
                 codex_out_part=out_part,
             )
             probe = (
-                "import pathlib, sys\n"
+                "import os, pathlib, sys\n"
                 "wt, inp, out = map(pathlib.Path, sys.argv[1:4])\n"
                 "assert wt.joinpath('source.py').read_text() == \"print('ok')\\n\"\n"
-                "for forbidden in (wt / 'hacked.txt', inp / 'tamper.md'):\n"
+                "try:\n"
+                "    os.chmod(wt / 'source.py', 0o644)\n"
+                "    raise SystemExit('chmod on snapshot unexpectedly succeeded')\n"
+                "except PermissionError:\n"
+                "    pass\n"
+                "for forbidden in (wt / 'hacked.txt', inp / 'tamper.md', pathlib.Path.home() / '.rb-sandbox-probe-forbidden'):\n"
                 "    try:\n"
                 "        forbidden.write_text('bad')\n"
                 "        raise SystemExit(f'write unexpectedly succeeded: {forbidden}')\n"
@@ -228,6 +264,11 @@ class TestMcodeSeat(unittest.TestCase):
                 "model": "minimax/MiniMax-M4",
                 "egress": "none",
                 "format": "markdown",
+                **(
+                    {"allow_unsandboxed": True}
+                    if os.uname().sysname != "Darwin"
+                    else {}
+                ),
             }
             seat_meta = build_seat_record(
                 seat_id="seat-01",

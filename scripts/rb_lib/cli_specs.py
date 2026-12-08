@@ -338,6 +338,11 @@ def build_true_cli_command(
                 codex_out_part=codex_out_part,
             )
             argv = [str(sandbox_exec), "-p", profile, *argv]
+        elif not seat_cfg.get("allow_unsandboxed"):
+            raise RuntimeError(
+                "mcode 席位需要 macOS /usr/bin/sandbox-exec 只读沙箱以防止修改快照与主工作树；"
+                "当前平台不支持该沙箱，已 fail-closed 拒绝启动（仅测试环境可显式设置 allow_unsandboxed=true）。"
+            )
         return argv, True
 
     if kind == "claude":
