@@ -23,7 +23,7 @@ from rb_lib.cli_specs import (
 )
 from rb_lib.runners import build_seat_record, compute_independence, finalize_finished_seat, spawn_seat
 from rb_lib.scheduling import derive_vendor, is_seat_supported_on_platform, select_round_seats
-from rb_lib.snapshots import state_root_tracked_worktree
+from rb_lib.snapshots import INFLIGHT_SEAT_ARTIFACT_NAMES, state_root_tracked_worktree
 
 
 class TestMcodeSeat(unittest.TestCase):
@@ -59,17 +59,35 @@ class TestMcodeSeat(unittest.TestCase):
         for model in ("minimax/MiniMax-M4", "MiniMax-M4", "minimax-text-01", "abab", "abab6.5s", "abab7"):
             self.assertEqual(derive_vendor(model), "minimax", model)
 
-    def test_state_root_probe_rejects_unignored_mcode_tmp_negation(self) -> None:
+    def test_state_root_probe_covers_mcode_tmp_artifacts_and_rejects_negation(self) -> None:
+        self.assertIn(".mcode-tmp", INFLIGHT_SEAT_ARTIFACT_NAMES)
+        self.assertIn(".mcode-tmp/probe.tmp", INFLIGHT_SEAT_ARTIFACT_NAMES)
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp).resolve()
             subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
             state_root = repo / ".rb-state"
             state_root.mkdir()
             (repo / ".gitignore").write_text(
-                ".rb-state\n!*.tmp\n",
+                ".rb-state/*\n!.rb-state/**/\n!*.tmp\n",
                 encoding="utf-8",
             )
             self.assertEqual(state_root_tracked_worktree(state_root), repo)
+
+            (repo / ".gitignore").write_text(".rb-state/\n", encoding="utf-8")
+            probed: list[str] = []
+            from rb_lib import snapshots as snap_mod
+
+            real_run_git = snap_mod._run_git
+
+            def spy_run_git(cwd: Path, args: list[str], input_bytes: bytes | None = None):
+                if args[:3] == ["check-ignore", "-q", "--no-index"]:
+                    probed.append(args[3])
+                return real_run_git(cwd, args, input_bytes=input_bytes)
+
+            with mock.patch("rb_lib.snapshots._run_git", side_effect=spy_run_git):
+                self.assertIsNone(state_root_tracked_worktree(state_root))
+            self.assertTrue(any(p.endswith("/.mcode-tmp") for p in probed), probed)
+            self.assertTrue(any(p.endswith("/.mcode-tmp/probe.tmp") for p in probed), probed)
 
     def test_direct_seats_strip_proxy_only_when_egress_none_and_do_not_leak_path(self) -> None:
         base_env = {
