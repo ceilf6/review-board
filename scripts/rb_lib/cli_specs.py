@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sys
 from typing import Any
 
 TRANSPARENT_BODY = 'exec "$@" >&3 2>&4 3>&- 4>&-'
@@ -85,14 +86,19 @@ def resolve_rwp_script(seat_cfg: dict[str, Any], global_rwp_script: str | None =
     )
 
 
-def resolve_cli_binary(cli_name: str) -> str | None:
+def resolve_cli_binary(cli_name: str, *, extra_dirs: tuple[Path, ...] = ()) -> str | None:
     if os.path.sep in cli_name:
         p = Path(cli_name).expanduser()
         return str(p) if p.is_file() and os.access(p, os.X_OK) else None
     found = shutil.which(cli_name)
     if found:
         return found
-    for fallback_dir in (Path.home() / ".local/bin", Path("/opt/homebrew/bin"), Path("/usr/local/bin")):
+    for fallback_dir in (
+        Path.home() / ".local/bin",
+        *extra_dirs,
+        Path("/opt/homebrew/bin"),
+        Path("/usr/local/bin"),
+    ):
         cand = fallback_dir / cli_name
         if cand.is_file() and os.access(cand, os.X_OK):
             return str(cand)
@@ -112,13 +118,36 @@ def build_sanitized_seat_env(
     for k in keys_to_remove:
         src.pop(k, None)
 
-    extra_paths = [str(Path.home() / ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin"]
+    extra_paths = [
+        str(Path.home() / ".local/bin"),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+    ]
+    if seat_cfg.get("kind") == "mcode":
+        extra_paths.insert(1, str(Path.home() / ".minimax-code/bin"))
     cur_path = src.get("PATH", "/usr/bin:/bin")
     path_parts = cur_path.split(":")
     for ep in reversed(extra_paths):
         if ep not in path_parts:
             path_parts.insert(0, ep)
     src["PATH"] = ":".join(path_parts)
+
+    if seat_cfg.get("kind") in ("mcode", "dsh") and str(seat_cfg.get("egress") or "run_with_proxy") == "none":
+        for proxy_key in (
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "no_proxy",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+        ):
+            src.pop(proxy_key, None)
+
+    if seat_cfg.get("kind") == "mcode":
+        # Prevent read-only git commands inside Seatbelt from trying to create .git/index.lock.
+        src["GIT_OPTIONAL_LOCKS"] = "0"
 
     for ek, ev in (seat_cfg.get("env") or {}).items():
         if ek in STRIPPED_SEAT_ENV_KEYS or ek == "DSH_PERMISSION_MODE" or str(ek).startswith("BASH_FUNC_"):
@@ -137,6 +166,54 @@ def build_sanitized_seat_env(
     return src
 
 
+def _seatbelt_escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def build_mcode_seatbelt_profile(
+    *,
+    snapshot_wt: Path,
+    round_input_dir: Path,
+    seat_tmp_dir: Path,
+    protected_roots: tuple[Path, ...] = (),
+    home_dir: Path | None = None,
+) -> str:
+    """Build a macOS Seatbelt profile restricting writes to per-seat TMPDIR and mcode runtime state only."""
+    home = (home_dir or Path.home()).resolve()
+    snap = snapshot_wt.resolve()
+    inp = round_input_dir.resolve()
+    stmp = seat_tmp_dir.resolve()
+    state_allow = [
+        str(home / ".minimax"),
+        str(home / ".minimax-code/.mcode-active"),
+    ]
+    deny_subpaths = [
+        str(snap),
+        str(inp),
+        str(home / ".minimax-code/bin"),
+        str(home / ".minimax-code/releases"),
+        *(str(Path(p).resolve()) for p in protected_roots),
+    ]
+    allow_state_clauses = [
+        '(literal "/dev/null")',
+        f'(literal "{_seatbelt_escape(str(home / ".minimax-code/.mcode-update.lock"))}")',
+    ]
+    allow_state_clauses.extend(f'(subpath "{_seatbelt_escape(p)}")' for p in state_allow)
+    deny_clauses = [f'(subpath "{_seatbelt_escape(p)}")' for p in dict.fromkeys(deny_subpaths)]
+    deny_clauses.append(f'(literal "{_seatbelt_escape(str(home / ".minimax-code/current"))}")')
+    deny_clauses.append(f'(literal "{_seatbelt_escape(str(home / ".minimax-code/install.json"))}")')
+    # Seatbelt uses last-match-wins: deny all -> allow mcode runtime state -> deny all protected
+    # roots (snapshot, input, board, state_root, CLI bin) -> finally allow only per-seat TMPDIR.
+    return (
+        "(version 1)\n"
+        "(allow default)\n"
+        "(deny file-write*)\n"
+        f"(allow file-write* {' '.join(allow_state_clauses)})\n"
+        f"(deny file-write* {' '.join(deny_clauses)})\n"
+        f'(allow file-write* (subpath "{_seatbelt_escape(str(stmp))}"))\n'
+    )
+
+
 def build_true_cli_command(
     *,
     seat_cfg: dict[str, Any],
@@ -146,6 +223,8 @@ def build_true_cli_command(
     codex_out_part: Path,
     seat_id: str,
     dsh_patch_file: Path | None = None,
+    mcode_tmp_dir: Path | None = None,
+    protected_roots: tuple[Path, ...] = (),
     search_path: str | None = None,
 ) -> tuple[list[str], bool]:
     kind = seat_cfg.get("kind", "command")
@@ -242,6 +321,54 @@ def build_true_cli_command(
         if dsh_patch_file is not None:
             argv.extend(["--patch", str(dsh_patch_file)])
         argv.extend(["--approval-policy", "never", "-"])
+        return argv, True
+
+    if kind == "mcode":
+        exe = resolve_cli_binary(
+            seat_cfg.get("cli", "mcode"),
+            extra_dirs=(Path.home() / ".minimax-code/bin",),
+        )
+        if not exe:
+            raise FileNotFoundError("未找到 mcode 可执行文件")
+        if not model:
+            raise ValueError("mcode 席位必须显式配置 model (--model)")
+        readonly_guard = (
+            f"只读评审模式：工作目录 {snapshot_wt} 为只读快照，"
+            "严禁修改、创建或删除任何文件，严禁执行写操作命令，仅阅读文件并按提示词契约直接输出评审正文"
+            "（首行必须以 `## 结论: ` 开头，紧接 `## 快照: <snapshot_id>`，不要加开场白或外层代码块围栏）。"
+        )
+        argv = [
+            exe,
+            "exec",
+            "--input",
+            "-",
+            "--cwd",
+            str(snapshot_wt),
+            "--model",
+            model,
+            "--permission",
+            "off",
+            "--output-format",
+            "text",
+            "--append-system-prompt",
+            readonly_guard,
+        ]
+        sandbox_exec = Path("/usr/bin/sandbox-exec")
+        if sys.platform == "darwin" and sandbox_exec.is_file() and os.access(sandbox_exec, os.X_OK):
+            seat_tmp = mcode_tmp_dir or (codex_out_part.parent / ".mcode-tmp")
+            seat_tmp.mkdir(parents=True, exist_ok=True, mode=0o700)
+            profile = build_mcode_seatbelt_profile(
+                snapshot_wt=snapshot_wt,
+                round_input_dir=round_input_dir,
+                seat_tmp_dir=seat_tmp,
+                protected_roots=protected_roots,
+            )
+            argv = [str(sandbox_exec), "-p", profile, *argv]
+        elif not seat_cfg.get("allow_unsandboxed"):
+            raise RuntimeError(
+                "mcode 席位需要 macOS /usr/bin/sandbox-exec 只读沙箱以防止修改快照与主工作树；"
+                "当前平台不支持该沙箱，已 fail-closed 拒绝启动（仅测试环境可显式设置 allow_unsandboxed=true）。"
+            )
         return argv, True
 
     if kind == "claude":

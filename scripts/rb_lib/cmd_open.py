@@ -347,13 +347,17 @@ def cmd_open(args: argparse.Namespace) -> int:
     effective_author_vendor = (
         derive_vendor(author_model) if author_model else str((existing_board_meta or {}).get("author_vendor") or "unknown")
     )
-    seat_names, fallback_names, selection_warnings = select_round_seats(
-        rev_cfg,
-        explicit_seats=explicit_seats,
-        no_fallback=bool(args.no_fallback),
-        author_cli=effective_author_cli,
-        author_vendor=effective_author_vendor,
-    )
+    try:
+        seat_names, fallback_names, selection_warnings = select_round_seats(
+            rev_cfg,
+            explicit_seats=explicit_seats,
+            no_fallback=bool(args.no_fallback),
+            author_cli=effective_author_cli,
+            author_vendor=effective_author_vendor,
+        )
+    except ValueError as exc:
+        print(f"错误: {exc}", file=sys.stderr)
+        return 2
     if not seat_names:
         print("错误: 至少需要配置一个有效的评审席位", file=sys.stderr)
         return 2

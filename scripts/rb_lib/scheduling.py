@@ -9,8 +9,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import math
+import os
 from pathlib import Path
 import re
+import sys
 import time
 from typing import Any, Iterable
 
@@ -39,6 +41,8 @@ def derive_vendor(model: str | None) -> str:
         return "google"
     if m.startswith("deepseek-"):
         return "deepseek"
+    if m.startswith(("minimax/", "minimax-", "abab")):
+        return "minimax"
     return "unknown"
 
 
@@ -115,6 +119,14 @@ def is_same_cli_seat(seat_key: str, seat_cfg: dict[str, Any] | None, author_cli:
     return bool(cli) and cli in _seat_cli_names(seat_key, seat_cfg or {})
 
 
+def is_seat_supported_on_platform(seat_cfg: dict[str, Any] | None) -> bool:
+    """Return False for seats requiring macOS Seatbelt sandboxing (`mcode`) on unsupported hosts."""
+    cfg = seat_cfg or {}
+    if cfg.get("kind") == "mcode" and not cfg.get("allow_unsandboxed"):
+        return sys.platform == "darwin" and os.access("/usr/bin/sandbox-exec", os.X_OK)
+    return True
+
+
 def _valid_fallbacks(
     cfg: dict[str, Any],
     primaries: list[str],
@@ -127,10 +139,13 @@ def _valid_fallbacks(
     def _same(k: str) -> bool:
         return is_same_origin_seat(k, seats.get(k), author_cli=author_cli, author_vendor=author_vendor)
 
-    configured = [k for k in (cfg.get("fallback_seats") or []) if k in seats and k not in primaries]
+    def _ok(k: str) -> bool:
+        return k in seats and k not in primaries and is_seat_supported_on_platform(seats.get(k))
+
+    configured = [k for k in (cfg.get("fallback_seats") or []) if _ok(k)]
     picked = [k for k in configured if not _same(k)]
     if configured and not picked and cfg.get("candidate_seats"):
-        picked = [k for k in cfg["candidate_seats"] if k in seats and k not in primaries and not _same(k)]
+        picked = [k for k in cfg["candidate_seats"] if _ok(k) and not _same(k)]
     return picked
 
 
@@ -144,17 +159,26 @@ def select_round_seats(
 ) -> tuple[list[str], list[str], list[str]]:
     """Return `(primary_seats, fallback_seats, warnings)` for a new round.
 
-    - Explicit `--seats` wins as-is (same-origin seats are kept but recorded as `peer`).
-    - Otherwise `candidate_seats` filtered by same-origin, first `default_seat_count` entries.
+    - Explicit `--seats` wins as-is (same-origin seats are kept but recorded as `peer`);
+      unsupported platform seats (e.g. `mcode` on non-macOS) fail fast here.
+    - Otherwise `candidate_seats` filtered by platform support and same-origin, first `default_seat_count` entries.
     - Otherwise legacy static `default_seats`.
     """
     seats = cfg.get("seats") or {}
     warnings: list[str] = []
     if explicit_seats is not None:
         primaries = list(explicit_seats)
+        for key in primaries:
+            if key in seats and not is_seat_supported_on_platform(seats.get(key)):
+                raise ValueError(
+                    f"席位 {key!r} 当前仅支持 macOS（需要 /usr/bin/sandbox-exec 只读沙箱），无法在当前平台使用。"
+                )
     elif cfg.get("candidate_seats"):
         count = max(1, int(cfg.get("default_seat_count") or DEFAULT_SEAT_COUNT))
-        cands = [k for k in cfg["candidate_seats"] if k in seats]
+        cands = [
+            k for k in cfg["candidate_seats"]
+            if k in seats and is_seat_supported_on_platform(seats.get(k))
+        ]
         filtered = [
             k for k in cands
             if not is_same_origin_seat(k, seats.get(k), author_cli=author_cli, author_vendor=author_vendor)
@@ -166,6 +190,11 @@ def select_round_seats(
         primaries = filtered[:count]
     else:
         primaries = list(cfg.get("default_seats") or [])
+        for key in primaries:
+            if key in seats and not is_seat_supported_on_platform(seats.get(key)):
+                raise ValueError(
+                    f"席位 {key!r} 当前仅支持 macOS（需要 /usr/bin/sandbox-exec 只读沙箱），无法在当前平台使用。"
+                )
     fallbacks = [] if no_fallback else _valid_fallbacks(cfg, primaries, author_cli=author_cli, author_vendor=author_vendor)
     return primaries, fallbacks, warnings
 

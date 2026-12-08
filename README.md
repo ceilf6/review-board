@@ -4,7 +4,7 @@
 
 ## 解决的核心痛点
 
-1. **消除人工剪贴板搬运**：作者会话一键快照并后台并行拉起异构模型 CLI（`codex`、`agy`、`dsh`、`claude`），同时支持任意交互式会话凭 `board_id` 动态 `join` 参会，全员终态后自动回调唤醒作者。
+1. **消除人工剪贴板搬运**：作者会话一键快照并后台并行拉起异构模型 CLI（`codex`、`agy`、`mcode`、`dsh`、`claude`），同时支持任意交互式会话凭 `board_id` 动态 `join` 参会，全员终态后自动回调唤醒作者。
 2. **稳定意见 ID 与留痕账本**：自动合并生成稳定编号（如 `r02-seat01-R1`），维护跨轮 `deferred.md`（冻结项 `D1, D2...`）、`backlog.md` 与 `history.md`。
 3. **五道防纠缠护栏**：事前 `--out-of-scope` 边界声明、写死严重度定义、单席位排序后配额截断（≤8 条且 `minor+nit` ≤3）、留痕的 `不触达` 裁决冻结、法定票数与轮次上限自动收敛。
 4. **工程级隔离与安全门禁**：
@@ -22,7 +22,7 @@
 
 ### 住宅出口前置校验配置（`egress`）
 
-默认席位（`assets/reviewers.default.json`）均启用 `egress: "run_with_proxy"`，通过 `/bin/bash --noprofile --norc` + `TRANSPARENT_SHELL_BODIES` 透传启动评审器并校验出口环境。脚本按以下顺序查找 `run-with-proxy.sh`：
+默认席位（`codex`、`claude`、`agy`、`dsh`）均启用 `egress: "run_with_proxy"`，通过 `/bin/bash --noprofile --norc` + `TRANSPARENT_SHELL_BODIES` 透传启动评审器并校验出口环境。国内直连席位 `mcode`（MiniMax Code，**当前仅支持 macOS**）默认设为 `egress: "none"` 并自动剥离继承的代理环境变量，在 macOS 下强制通过 `/usr/bin/sandbox-exec` 每席位独立 `TMPDIR` 只读沙箱限制写入快照、主工作树、其他席位目录与 CLI 安装目录（非 macOS 平台在选席和启动阶段均 fail-closed 跳过/拒绝）；若对直连暴露本机出口 IP 有顾虑，可在 `~/.review-board/reviewers.json` 中显式移除或覆盖（同理，如需在个人本机让 `dsh` 直连，可在 `~/.review-board/reviewers.json` 为 `dsh` 覆写 `"egress": "none"`，系统同样会自动剥离继承代理变量）。脚本按以下顺序查找 `run-with-proxy.sh`：
 
 1. 环境变量 `REVIEW_BOARD_RWP_SCRIPT`
 2. `~/.review-board/reviewers.json` 中的席位级或顶层 `"rwp_script"` 字段
