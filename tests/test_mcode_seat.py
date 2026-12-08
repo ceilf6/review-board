@@ -22,7 +22,7 @@ from rb_lib.cli_specs import (
     resolve_cli_binary,
 )
 from rb_lib.runners import build_seat_record, compute_independence, finalize_finished_seat, spawn_seat
-from rb_lib.scheduling import derive_vendor
+from rb_lib.scheduling import derive_vendor, select_round_seats
 
 
 class TestMcodeSeat(unittest.TestCase):
@@ -39,10 +39,20 @@ class TestMcodeSeat(unittest.TestCase):
         self.assertEqual(compute_independence("anthropic", derive_vendor(mcode["model"])), "independent")
         self.assertEqual(compute_independence("openai", derive_vendor(mcode["model"])), "independent")
 
-        # dsh is also direct-connect; codex/claude/agy remain residential-proxy wrapped.
-        self.assertEqual(cfg["seats"]["dsh"]["egress"], "none")
-        for proxied in ("codex", "claude", "agy"):
+        # Existing default seats (including dsh) keep residential-proxy egress by default.
+        for proxied in ("codex", "claude", "agy", "dsh"):
             self.assertEqual(cfg["seats"][proxied]["egress"], "run_with_proxy", proxied)
+
+        # On non-macOS hosts, candidate selection skips mcode and explicit --seats mcode fails fast.
+        with mock.patch("rb_lib.scheduling.sys.platform", "linux"):
+            prim, fb, _ = select_round_seats(
+                cfg, explicit_seats=None, no_fallback=False, author_cli="dsh", author_vendor="deepseek"
+            )
+            self.assertEqual((prim, fb), (["codex", "claude"], ["agy"]))
+            with self.assertRaises(ValueError):
+                select_round_seats(
+                    cfg, explicit_seats=["mcode"], no_fallback=True, author_cli="agy", author_vendor="google"
+                )
 
     def test_derive_vendor_minimax_prefixes(self) -> None:
         for model in ("minimax/MiniMax-M4", "MiniMax-M4", "minimax-text-01", "abab6.5s"):

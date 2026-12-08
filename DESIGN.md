@@ -316,7 +316,7 @@ TRANSPARENT_SHELL_BODIES = frozenset({
 
 校验失败即不启动，席位记 `blocked:egress` + 失败原因，交给 §6 法定票数裁决本轮还能不能收敛。
 
-`reviewers.json` 的 `egress` 只有两个合法值：`run_with_proxy`（默认，海外厂商端点 `codex`/`claude`/`agy` 必须用它）与 `none`（用于不出网/本机测试席位，以及经站主显式批准的国内直连席位 `mcode` MiniMax Code 与 `dsh` DeepSeek——显式 `egress: "none"` 时自动剥离继承的代理环境变量，`mcode` 在 macOS 通过 `sandbox-exec` 仅放行每席位独立 `TMPDIR` 与运行状态目录、拒绝写入快照/主工作树/其他席位/CLI 安装目录）。**不提供「写死某个代理地址」**；海外端点偶发 502 的正确处理是重试或换席位，不是降级直连。使用 `mcode` / `dsh` 直连席位时会直接从当前网络出口连接对应端点，不经过住宅代理封装。
+`reviewers.json` 的 `egress` 只有两个合法值：`run_with_proxy`（默认，既有席位 `codex`/`claude`/`agy`/`dsh` 均采用）与 `none`（用于不出网/本机测试席位、用户本机显式覆写，以及经批准的 macOS-only 直连席位 `mcode` MiniMax Code——显式 `egress: "none"` 时自动剥离继承的代理环境变量，`mcode` 强制通过 macOS `sandbox-exec` 仅放行每席位独立 `TMPDIR` 与运行状态目录、拒绝写入快照/主工作树/其他席位/CLI 安装目录，非 macOS 平台在选席与启动阶段 fail-closed 跳过/拒绝）。**不提供「写死某个代理地址」**；海外端点偶发 502 的正确处理是重试或换席位，不是降级直连。使用直连席位时会直接从当前网络出口连接对应端点，不经过住宅代理封装。
 
 ### 9.4 放行规则不是「单一固定 IP」
 

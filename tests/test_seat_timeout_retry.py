@@ -57,11 +57,12 @@ class SchedulingPureFunctionTests(unittest.TestCase):
         self.default_cfg = load_reviewers_config(SKILL_ROOT, Path(tempfile.gettempdir()) / "rb-nonexistent-state")
 
     def test_dynamic_selection_avoids_author_origin(self) -> None:
+        dsh_fb = ["agy", "mcode"] if (sys.platform == "darwin" and os.access("/usr/bin/sandbox-exec", os.X_OK)) else ["agy"]
         cases = {
             ("agy", "google"): (["codex", "claude"], ["dsh"]),
             ("claude", "anthropic"): (["codex", "agy"], ["dsh"]),
             ("codex", "openai"): (["claude", "agy"], ["dsh"]),
-            ("dsh", "deepseek"): (["codex", "claude"], ["agy", "mcode"]),
+            ("dsh", "deepseek"): (["codex", "claude"], dsh_fb),
             ("mcode", "minimax"): (["codex", "claude"], ["dsh"]),
         }
         for (cli, vendor), (want_primary, want_fb) in cases.items():
