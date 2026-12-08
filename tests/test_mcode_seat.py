@@ -66,7 +66,7 @@ class TestMcodeSeat(unittest.TestCase):
             state_root = repo / ".rb-state"
             state_root.mkdir()
             (repo / ".gitignore").write_text(
-                ".rb-state/\n!.rb-state/inflight/**/.mcode-tmp/**\n",
+                ".rb-state\n!*.tmp\n",
                 encoding="utf-8",
             )
             self.assertEqual(state_root_tracked_worktree(state_root), repo)
