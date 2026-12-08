@@ -23,7 +23,7 @@ rb() {
 }
 ```
 
-> **出口校验前置说明**：默认海外席位（`codex`、`claude`、`agy`、`dsh`）要求存在住宅出口校验脚本（按 `REVIEW_BOARD_RWP_SCRIPT` → `~/.review-board/reviewers.json` 的 `rwp_script` → `~/.local/share/run-with-proxy/run-with-proxy.sh` 查找）；未配置时席位会安全阻断为 `blocked:egress`。`mcode`（MiniMax Code）默认配置 `egress: "none"` 并自动剥离继承的代理环境变量，直接连接无需代理包装脚本。
+> **出口校验前置说明**：默认海外席位（`codex`、`claude`、`agy`）要求存在住宅出口校验脚本（按 `REVIEW_BOARD_RWP_SCRIPT` → `~/.review-board/reviewers.json` 的 `rwp_script` → `~/.local/share/run-with-proxy/run-with-proxy.sh` 查找）；未配置时席位会安全阻断为 `blocked:egress`。国内直连席位 `mcode`（MiniMax Code）与 `dsh`（DeepSeek）默认配置 `egress: "none"` 并自动剥离继承的代理环境变量，直接连接无需代理包装脚本。
 
 ---
 

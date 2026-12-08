@@ -437,6 +437,12 @@ def spawn_seat(
             seat_id=seat_id,
         )
 
+    mcode_tmp_dir: Path | None = None
+    if kind == "mcode":
+        mcode_tmp_dir = stage_dir / ".mcode-tmp"
+        mcode_tmp_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        child_env["TMPDIR"] = str(mcode_tmp_dir)
+
     launch_spec = build_launch_spec(seat_meta, seat_cfg)
     atomic_write_json(stage_dir / f"{seat_id}.launch.json", launch_spec, mode=0o600)
 
@@ -448,6 +454,7 @@ def spawn_seat(
         codex_out_part=handle.codex_out_part,
         seat_id=seat_id,
         dsh_patch_file=dsh_patch_file,
+        mcode_tmp_dir=mcode_tmp_dir,
         search_path=child_env.get("PATH"),
     )
 

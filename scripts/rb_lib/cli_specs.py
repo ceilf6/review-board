@@ -131,7 +131,7 @@ def build_sanitized_seat_env(
             path_parts.insert(0, ep)
     src["PATH"] = ":".join(path_parts)
 
-    if seat_cfg.get("kind") == "mcode" and str(seat_cfg.get("egress") or "none") == "none":
+    if seat_cfg.get("kind") in ("mcode", "dsh") and str(seat_cfg.get("egress") or "run_with_proxy") == "none":
         for proxy_key in ("http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
             src.pop(proxy_key, None)
 
@@ -160,34 +160,38 @@ def build_mcode_seatbelt_profile(
     *,
     snapshot_wt: Path,
     round_input_dir: Path,
-    codex_out_part: Path,
+    seat_tmp_dir: Path,
     home_dir: Path | None = None,
 ) -> str:
-    """Build a macOS Seatbelt profile that blocks all writes except mcode state, temp dirs, and output file."""
+    """Build a macOS Seatbelt profile restricting writes to per-seat TMPDIR and mcode runtime state only."""
     home = (home_dir or Path.home()).resolve()
     snap = snapshot_wt.resolve()
     inp = round_input_dir.resolve()
-    out_file = codex_out_part.resolve()
+    stmp = seat_tmp_dir.resolve()
     allow_subpaths = [
-        "/private/tmp",
-        "/tmp",
-        "/private/var/folders",
-        str(home / ".minimax-code"),
-        str(home / ".mcode"),
-        str(home / ".config/mcode"),
+        str(stmp),
+        str(home / ".minimax"),
+        str(home / ".minimax-code/.mcode-active"),
+    ]
+    deny_subpaths = [
+        str(snap),
+        str(inp),
+        str(home / ".minimax-code/bin"),
+        str(home / ".minimax-code/releases"),
     ]
     allow_clauses = ['(literal "/dev/null")']
     allow_clauses.extend(f'(subpath "{_seatbelt_escape(p)}")' for p in allow_subpaths)
-    # Seatbelt uses last-match-wins: deny all writes first, allow runtime dirs, then
-    # explicitly deny snapshot/input subtrees (even if under /private/var/folders), and
-    # finally allow the exact output file literal.
+    deny_clauses = [f'(subpath "{_seatbelt_escape(p)}")' for p in deny_subpaths]
+    deny_clauses.append(f'(literal "{_seatbelt_escape(str(home / ".minimax-code/current"))}")')
+    deny_clauses.append(f'(literal "{_seatbelt_escape(str(home / ".minimax-code/install.json"))}")')
+    # Seatbelt uses last-match-wins: deny all writes first, allow only per-seat TMPDIR and
+    # mcode runtime state dirs (never shared /tmp, /private/var/folders, repo, stage, or CLI bin).
     return (
         "(version 1)\n"
         "(allow default)\n"
         "(deny file-write*)\n"
         f"(allow file-write* {' '.join(allow_clauses)})\n"
-        f'(deny file-write* (subpath "{_seatbelt_escape(str(snap))}") (subpath "{_seatbelt_escape(str(inp))}"))\n'
-        f'(allow file-write* (literal "{_seatbelt_escape(str(out_file))}"))\n'
+        f"(deny file-write* {' '.join(deny_clauses)})\n"
     )
 
 
@@ -200,6 +204,7 @@ def build_true_cli_command(
     codex_out_part: Path,
     seat_id: str,
     dsh_patch_file: Path | None = None,
+    mcode_tmp_dir: Path | None = None,
     search_path: str | None = None,
 ) -> tuple[list[str], bool]:
     kind = seat_cfg.get("kind", "command")
@@ -325,17 +330,17 @@ def build_true_cli_command(
             "off",
             "--output-format",
             "text",
-            "-o",
-            str(codex_out_part),
             "--append-system-prompt",
             readonly_guard,
         ]
         sandbox_exec = Path("/usr/bin/sandbox-exec")
         if os.uname().sysname == "Darwin" and sandbox_exec.is_file() and os.access(sandbox_exec, os.X_OK):
+            seat_tmp = mcode_tmp_dir or (codex_out_part.parent / ".mcode-tmp")
+            seat_tmp.mkdir(parents=True, exist_ok=True, mode=0o700)
             profile = build_mcode_seatbelt_profile(
                 snapshot_wt=snapshot_wt,
                 round_input_dir=round_input_dir,
-                codex_out_part=codex_out_part,
+                seat_tmp_dir=seat_tmp,
             )
             argv = [str(sandbox_exec), "-p", profile, *argv]
         elif not seat_cfg.get("allow_unsandboxed"):

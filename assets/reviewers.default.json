@@ -41,7 +41,7 @@
       "kind": "dsh",
       "cli": "dsh",
       "model": "deepseek-flash",
-      "egress": "run_with_proxy",
+      "egress": "none",
       "format": "markdown"
     }
   }

@@ -1,4 +1,4 @@
-"""Unit and sandbox regression tests for native mcode (MiniMax Code) direct-connect reviewer seat."""
+"""Unit and sandbox regression tests for direct-connect mcode and dsh reviewer seats."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ from rb_lib.scheduling import derive_vendor
 
 
 class TestMcodeSeat(unittest.TestCase):
-    def test_default_reviewers_includes_direct_mcode_seat(self) -> None:
+    def test_default_reviewers_direct_seats_and_proxy_seats(self) -> None:
         cfg = json.loads((SKILL_ROOT / "assets/reviewers.default.json").read_text(encoding="utf-8"))
         self.assertIn("mcode", cfg["candidate_seats"])
         mcode = cfg["seats"]["mcode"]
@@ -39,11 +39,16 @@ class TestMcodeSeat(unittest.TestCase):
         self.assertEqual(compute_independence("anthropic", derive_vendor(mcode["model"])), "independent")
         self.assertEqual(compute_independence("openai", derive_vendor(mcode["model"])), "independent")
 
+        # dsh is also direct-connect; codex/claude/agy remain residential-proxy wrapped.
+        self.assertEqual(cfg["seats"]["dsh"]["egress"], "none")
+        for proxied in ("codex", "claude", "agy"):
+            self.assertEqual(cfg["seats"][proxied]["egress"], "run_with_proxy", proxied)
+
     def test_derive_vendor_minimax_prefixes(self) -> None:
         for model in ("minimax/MiniMax-M4", "MiniMax-M4", "minimax-text-01", "abab6.5s"):
             self.assertEqual(derive_vendor(model), "minimax", model)
 
-    def test_mcode_sanitized_env_strips_proxy_vars_and_does_not_leak_path_to_other_seats(self) -> None:
+    def test_direct_seats_strip_proxy_only_when_egress_none_and_do_not_leak_path(self) -> None:
         base_env = {
             "PATH": "/usr/bin:/bin",
             "http_proxy": "http://127.0.0.1:7897",
@@ -55,13 +60,22 @@ class TestMcodeSeat(unittest.TestCase):
         }
         minimax_bin = str(Path.home() / ".minimax-code/bin")
 
-        mcode_env = build_sanitized_seat_env(
-            {"kind": "mcode", "egress": "none", "model": "minimax/MiniMax-M4"},
+        # Explicit egress="none" strips proxy vars for both mcode and dsh.
+        for kind, model in (("mcode", "minimax/MiniMax-M4"), ("dsh", "deepseek-flash")):
+            env = build_sanitized_seat_env(
+                {"kind": kind, "egress": "none", "model": model},
+                base_env=base_env,
+            )
+            for key in ("http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+                self.assertNotIn(key, env, f"{kind} should strip {key}")
+
+        # Omitted egress defaults to run_with_proxy (consistent with spawn_seat) and does not strip proxy vars.
+        mcode_default_egress = build_sanitized_seat_env(
+            {"kind": "mcode", "model": "minimax/MiniMax-M4"},
             base_env=base_env,
         )
-        for key in ("http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
-            self.assertNotIn(key, mcode_env)
-        self.assertIn(minimax_bin, mcode_env["PATH"].split(":"))
+        self.assertEqual(mcode_default_egress.get("HTTP_PROXY"), "http://127.0.0.1:7897")
+        self.assertIn(minimax_bin, mcode_default_egress["PATH"].split(":"))
 
         # Sibling seats must not gain ~/.minimax-code/bin in PATH or binary discovery.
         codex_env = build_sanitized_seat_env(
@@ -85,7 +99,7 @@ class TestMcodeSeat(unittest.TestCase):
                     str(fake_other),
                 )
 
-    def test_build_true_cli_command_and_seatbelt_profile(self) -> None:
+    def test_build_true_cli_command_and_tightened_seatbelt_profile(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             fake_bin = root / "mcode"
@@ -95,7 +109,9 @@ class TestMcodeSeat(unittest.TestCase):
             wt.mkdir()
             inp = root / "input"
             inp.mkdir()
-            out_part = root / "seat-01.codex-last.part"
+            seat_tmp = root / "stage" / ".mcode-tmp"
+            seat_tmp.mkdir(parents=True)
+            out_part = root / "stage" / "seat-01.codex-last.part"
 
             seat_cfg = {
                 "kind": "mcode",
@@ -112,6 +128,7 @@ class TestMcodeSeat(unittest.TestCase):
                         snapshot_wt=wt,
                         codex_out_part=out_part,
                         seat_id="seat-01",
+                        mcode_tmp_dir=seat_tmp,
                     )
                 seat_cfg = {**seat_cfg, "allow_unsandboxed": True}
 
@@ -122,6 +139,7 @@ class TestMcodeSeat(unittest.TestCase):
                 snapshot_wt=wt,
                 codex_out_part=out_part,
                 seat_id="seat-01",
+                mcode_tmp_dir=seat_tmp,
             )
             self.assertTrue(uses_stdin)
             self.assertIn(str(fake_bin), argv)
@@ -129,8 +147,7 @@ class TestMcodeSeat(unittest.TestCase):
             self.assertIn("--cwd", argv)
             self.assertIn(str(wt), argv)
             self.assertIn("minimax/MiniMax-M4", argv)
-            self.assertIn("-o", argv)
-            self.assertIn(str(out_part), argv)
+            self.assertNotIn("-o", argv)
 
             # Fail-closed on non-Darwin platforms without explicit opt-in
             fake_uname = mock.Mock(sysname="Linux")
@@ -148,17 +165,19 @@ class TestMcodeSeat(unittest.TestCase):
                         snapshot_wt=wt,
                         codex_out_part=out_part,
                         seat_id="seat-01",
+                        mcode_tmp_dir=seat_tmp,
                     )
 
             profile = build_mcode_seatbelt_profile(
                 snapshot_wt=wt,
                 round_input_dir=inp,
-                codex_out_part=out_part,
+                seat_tmp_dir=seat_tmp,
             )
             self.assertIn("(deny file-write*)", profile)
-            self.assertIn(str(wt.resolve()), profile)
-            self.assertIn(str(inp.resolve()), profile)
-            self.assertIn(str(out_part.resolve()), profile)
+            self.assertNotIn('"/private/var/folders"', profile)
+            self.assertNotIn('"/private/tmp"', profile)
+            self.assertIn(str(seat_tmp.resolve()), profile)
+            self.assertIn(".minimax-code/bin", profile)
 
             with self.assertRaises(ValueError):
                 build_true_cli_command(
@@ -185,51 +204,77 @@ class TestMcodeSeat(unittest.TestCase):
         os.uname().sysname == "Darwin" and Path("/usr/bin/sandbox-exec").is_file(),
         "macOS sandbox-exec only",
     )
-    def test_macos_seatbelt_blocks_writes_to_snapshot_and_input_but_allows_output_file(self) -> None:
+    def test_macos_seatbelt_isolates_repo_sibling_stage_and_cli_bin_even_under_tmpdir(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             wt = root / "snap"
             inp = root / "input"
-            stage = root / "stage"
-            wt.mkdir()
-            inp.mkdir()
-            stage.mkdir()
+            main_repo = root / "main-repo"
+            other_stage = root / "other-seat-stage"
+            own_stage = root / "own-stage"
+            seat_tmp = own_stage / ".mcode-tmp"
+            fake_home = root / "home"
+            cli_bin_dir = fake_home / ".minimax-code/bin"
+            for d in (wt, inp, main_repo, other_stage, seat_tmp, cli_bin_dir):
+                d.mkdir(parents=True)
             (wt / "source.py").write_text("print('ok')\n", encoding="utf-8")
-            out_part = stage / "seat-01.codex-last.part"
+            (cli_bin_dir / "mcode").write_text("#!/bin/sh\n", encoding="utf-8")
 
             profile = build_mcode_seatbelt_profile(
                 snapshot_wt=wt,
                 round_input_dir=inp,
-                codex_out_part=out_part,
+                seat_tmp_dir=seat_tmp,
+                home_dir=fake_home,
             )
             probe = (
                 "import os, pathlib, sys\n"
-                "wt, inp, out = map(pathlib.Path, sys.argv[1:4])\n"
+                "wt, inp, main_repo, other_stage, own_stage, seat_tmp, cli_bin = map(pathlib.Path, sys.argv[1:8])\n"
                 "assert wt.joinpath('source.py').read_text() == \"print('ok')\\n\"\n"
                 "try:\n"
                 "    os.chmod(wt / 'source.py', 0o644)\n"
                 "    raise SystemExit('chmod on snapshot unexpectedly succeeded')\n"
                 "except PermissionError:\n"
                 "    pass\n"
-                "for forbidden in (wt / 'hacked.txt', inp / 'tamper.md', pathlib.Path.home() / '.rb-sandbox-probe-forbidden'):\n"
+                "for forbidden in (\n"
+                "    wt / 'hacked.txt',\n"
+                "    inp / 'tamper.md',\n"
+                "    main_repo / 'dirty.txt',\n"
+                "    other_stage / 'peer.md',\n"
+                "    own_stage / '.redact.json',\n"
+                "    cli_bin / 'mcode',\n"
+                "):\n"
                 "    try:\n"
                 "        forbidden.write_text('bad')\n"
                 "        raise SystemExit(f'write unexpectedly succeeded: {forbidden}')\n"
                 "    except PermissionError:\n"
                 "        pass\n"
-                "out.write_text('## 结论: 通过\\n## 快照: snap-1\\n', encoding='utf-8')\n"
+                "(seat_tmp / 'ok.tmp').write_text('allowed', encoding='utf-8')\n"
+                "print('## 结论: 通过\\n## 快照: snap-1')\n"
             )
             res = subprocess.run(
-                ["/usr/bin/sandbox-exec", "-p", profile, sys.executable, "-c", probe, str(wt), str(inp), str(out_part)],
+                [
+                    "/usr/bin/sandbox-exec",
+                    "-p",
+                    profile,
+                    sys.executable,
+                    "-c",
+                    probe,
+                    str(wt),
+                    str(inp),
+                    str(main_repo),
+                    str(other_stage),
+                    str(own_stage),
+                    str(seat_tmp),
+                    str(cli_bin_dir),
+                ],
                 capture_output=True,
                 text=True,
             )
             self.assertEqual(res.returncode, 0, res.stderr)
-            self.assertFalse((wt / "hacked.txt").exists())
-            self.assertFalse((inp / "tamper.md").exists())
-            self.assertIn("## 结论: 通过", out_part.read_text(encoding="utf-8"))
+            self.assertIn("## 结论: 通过", res.stdout)
+            self.assertEqual((seat_tmp / "ok.tmp").read_text(encoding="utf-8"), "allowed")
 
-    def test_spawn_and_finalize_mcode_seat_strips_proxy_and_parses_output_file(self) -> None:
+    def test_spawn_and_finalize_mcode_seat_strips_proxy_and_parses_stdout(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             wt = root / "wt"
@@ -249,11 +294,11 @@ class TestMcodeSeat(unittest.TestCase):
                 "    if k in os.environ:\n"
                 "        sys.stderr.write(f'unexpected proxy env {k}\\n')\n"
                 "        raise SystemExit(2)\n"
-                "out_idx = sys.argv.index('-o') + 1\n"
-                "out_path = sys.argv[out_idx]\n"
+                "if not os.environ.get('TMPDIR', '').endswith('.mcode-tmp'):\n"
+                "    sys.stderr.write(f'unexpected TMPDIR={os.environ.get(\"TMPDIR\")}\\n')\n"
+                "    raise SystemExit(3)\n"
                 "snap = re.search(r'snapshot_id:\\s*(\\S+)', sys.stdin.read()).group(1)\n"
-                "with open(out_path, 'w', encoding='utf-8') as f:\n"
-                "    f.write(f'## 结论: 通过\\n## 快照: {snap}\\n')\n",
+                "print(f'## 结论: 通过\\n## 快照: {snap}')\n",
                 encoding="utf-8",
             )
             fake_mcode.chmod(stat.S_IRWXU)
@@ -280,7 +325,10 @@ class TestMcodeSeat(unittest.TestCase):
                 egress="none",
                 delivered="full",
             )
-            with mock.patch.dict(os.environ, {"HTTP_PROXY": "http://127.0.0.1:7897", "https_proxy": "http://127.0.0.1:7897"}):
+            with mock.patch.dict(
+                os.environ,
+                {"HTTP_PROXY": "http://127.0.0.1:7897", "https_proxy": "http://127.0.0.1:7897"},
+            ):
                 running = spawn_seat(
                     seat_meta=seat_meta,
                     seat_cfg=seat_cfg,

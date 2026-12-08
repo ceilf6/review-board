@@ -22,7 +22,7 @@
 
 ### 住宅出口前置校验配置（`egress`）
 
-默认海外席位（`codex`、`claude`、`agy`、`dsh`）均启用 `egress: "run_with_proxy"`，通过 `/bin/bash --noprofile --norc` + `TRANSPARENT_SHELL_BODIES` 透传启动评审器并校验出口环境。国内直连席位 `mcode`（MiniMax Code）默认设为 `egress: "none"` 并自动剥离继承的代理环境变量（在 macOS 下叠加 `/usr/bin/sandbox-exec` 只读沙箱限制写入快照与主工作树），无需配置代理包装脚本；若对直连暴露本机出口 IP 有顾虑，可在 `~/.review-board/reviewers.json` 中显式移除或覆盖。脚本按以下顺序查找 `run-with-proxy.sh`：
+默认海外席位（`codex`、`claude`、`agy`）均启用 `egress: "run_with_proxy"`，通过 `/bin/bash --noprofile --norc` + `TRANSPARENT_SHELL_BODIES` 透传启动评审器并校验出口环境。国内直连席位 `mcode`（MiniMax Code）与 `dsh`（DeepSeek）默认设为 `egress: "none"` 并自动剥离继承的代理环境变量（`mcode` 在 macOS 下叠加 `/usr/bin/sandbox-exec` 每席位独立 `TMPDIR` 只读沙箱，限制写入快照、主工作树、其他席位目录与 CLI 安装目录），无需配置代理包装脚本；若对直连暴露本机出口 IP 有顾虑，可在 `~/.review-board/reviewers.json` 中显式移除或覆盖。脚本按以下顺序查找 `run-with-proxy.sh`：
 
 1. 环境变量 `REVIEW_BOARD_RWP_SCRIPT`
 2. `~/.review-board/reviewers.json` 中的席位级或顶层 `"rwp_script"` 字段
