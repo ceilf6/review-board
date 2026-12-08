@@ -23,6 +23,7 @@ from rb_lib.cli_specs import (
 )
 from rb_lib.runners import build_seat_record, compute_independence, finalize_finished_seat, spawn_seat
 from rb_lib.scheduling import derive_vendor, is_seat_supported_on_platform, select_round_seats
+from rb_lib.snapshots import state_root_tracked_worktree
 
 
 class TestMcodeSeat(unittest.TestCase):
@@ -55,8 +56,20 @@ class TestMcodeSeat(unittest.TestCase):
                 )
 
     def test_derive_vendor_minimax_prefixes(self) -> None:
-        for model in ("minimax/MiniMax-M4", "MiniMax-M4", "minimax-text-01", "abab6.5s"):
+        for model in ("minimax/MiniMax-M4", "MiniMax-M4", "minimax-text-01", "abab", "abab6.5s", "abab7"):
             self.assertEqual(derive_vendor(model), "minimax", model)
+
+    def test_state_root_probe_rejects_unignored_mcode_tmp_negation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve()
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+            state_root = repo / ".rb-state"
+            state_root.mkdir()
+            (repo / ".gitignore").write_text(
+                ".rb-state/\n!.rb-state/inflight/**/.mcode-tmp/**\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(state_root_tracked_worktree(state_root), repo)
 
     def test_direct_seats_strip_proxy_only_when_egress_none_and_do_not_leak_path(self) -> None:
         base_env = {

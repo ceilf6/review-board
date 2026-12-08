@@ -80,6 +80,8 @@ INFLIGHT_SEAT_ARTIFACT_NAMES = (
     "seat-01.dsh-dump.yml",
     "seat-01.dsh-probe.rc",
     "seat-01.dsh-model-patch.yml",
+    ".mcode-tmp",
+    ".mcode-tmp/probe.tmp",
 )
 
 
