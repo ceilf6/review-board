@@ -85,7 +85,7 @@ def resolve_rwp_script(seat_cfg: dict[str, Any], global_rwp_script: str | None =
     )
 
 
-def resolve_cli_binary(cli_name: str) -> str | None:
+def resolve_cli_binary(cli_name: str, *, extra_dirs: tuple[Path, ...] = ()) -> str | None:
     if os.path.sep in cli_name:
         p = Path(cli_name).expanduser()
         return str(p) if p.is_file() and os.access(p, os.X_OK) else None
@@ -94,7 +94,7 @@ def resolve_cli_binary(cli_name: str) -> str | None:
         return found
     for fallback_dir in (
         Path.home() / ".local/bin",
-        Path.home() / ".minimax-code/bin",
+        *extra_dirs,
         Path("/opt/homebrew/bin"),
         Path("/usr/local/bin"),
     ):
@@ -119,10 +119,11 @@ def build_sanitized_seat_env(
 
     extra_paths = [
         str(Path.home() / ".local/bin"),
-        str(Path.home() / ".minimax-code/bin"),
         "/opt/homebrew/bin",
         "/usr/local/bin",
     ]
+    if seat_cfg.get("kind") == "mcode":
+        extra_paths.insert(1, str(Path.home() / ".minimax-code/bin"))
     cur_path = src.get("PATH", "/usr/bin:/bin")
     path_parts = cur_path.split(":")
     for ep in reversed(extra_paths):
@@ -149,6 +150,45 @@ def build_sanitized_seat_env(
                     src["DEEPSEEK_API_KEY"] = key_val
 
     return src
+
+
+def _seatbelt_escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def build_mcode_seatbelt_profile(
+    *,
+    snapshot_wt: Path,
+    round_input_dir: Path,
+    codex_out_part: Path,
+    home_dir: Path | None = None,
+) -> str:
+    """Build a macOS Seatbelt profile that blocks all writes except mcode state, temp dirs, and output file."""
+    home = (home_dir or Path.home()).resolve()
+    snap = snapshot_wt.resolve()
+    inp = round_input_dir.resolve()
+    out_file = codex_out_part.resolve()
+    allow_subpaths = [
+        "/private/tmp",
+        "/tmp",
+        "/private/var/folders",
+        str(home / ".minimax-code"),
+        str(home / ".mcode"),
+        str(home / ".config/mcode"),
+    ]
+    allow_clauses = ['(literal "/dev/null")']
+    allow_clauses.extend(f'(subpath "{_seatbelt_escape(p)}")' for p in allow_subpaths)
+    # Seatbelt uses last-match-wins: deny all writes first, allow runtime dirs, then
+    # explicitly deny snapshot/input subtrees (even if under /private/var/folders), and
+    # finally allow the exact output file literal.
+    return (
+        "(version 1)\n"
+        "(allow default)\n"
+        "(deny file-write*)\n"
+        f"(allow file-write* {' '.join(allow_clauses)})\n"
+        f'(deny file-write* (subpath "{_seatbelt_escape(str(snap))}") (subpath "{_seatbelt_escape(str(inp))}"))\n'
+        f'(allow file-write* (literal "{_seatbelt_escape(str(out_file))}"))\n'
+    )
 
 
 def build_true_cli_command(
@@ -259,7 +299,10 @@ def build_true_cli_command(
         return argv, True
 
     if kind == "mcode":
-        exe = resolve_cli_binary(seat_cfg.get("cli", "mcode"))
+        exe = resolve_cli_binary(
+            seat_cfg.get("cli", "mcode"),
+            extra_dirs=(Path.home() / ".minimax-code/bin",),
+        )
         if not exe:
             raise FileNotFoundError("未找到 mcode 可执行文件")
         if not model:
@@ -287,6 +330,14 @@ def build_true_cli_command(
             "--append-system-prompt",
             readonly_guard,
         ]
+        sandbox_exec = Path("/usr/bin/sandbox-exec")
+        if os.uname().sysname == "Darwin" and sandbox_exec.is_file() and os.access(sandbox_exec, os.X_OK):
+            profile = build_mcode_seatbelt_profile(
+                snapshot_wt=snapshot_wt,
+                round_input_dir=round_input_dir,
+                codex_out_part=codex_out_part,
+            )
+            argv = [str(sandbox_exec), "-p", profile, *argv]
         return argv, True
 
     if kind == "claude":

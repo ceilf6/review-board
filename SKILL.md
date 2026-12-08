@@ -68,7 +68,7 @@ rb dispatch <board_id_or_alias>
 ```
 
 - 派发期间你可继续做其他不冲突的工作，或结束当前回合静待后台进程退出自动回调唤醒（等待期间 **0 Token 消耗**）。
-- 未传 `--seats` 时按 `candidate_seats`（默认 `codex, claude, agy, dsh`）自动选出 2 个与作者**不同 CLI、不同厂商**的主席位：作者 `claude` → `codex + agy`；作者 `agy` → `codex + claude`；作者 `codex` → `claude + agy`；作者 `dsh` → `codex + claude`。替补默认 `dsh`（作者为 `dsh` 时改为 `agy`）。显式 `--seats` 保留同 CLI 席位时一律记为 `peer`，不计入 `code` 模式的跨厂商独立票。
+- 未传 `--seats` 时按 `candidate_seats`（默认 `codex, claude, agy, mcode, dsh`）自动选出 2 个与作者**不同 CLI、不同厂商**的主席位：作者 `claude` → `codex + agy`；作者 `agy` → `codex + claude`；作者 `codex` → `claude + agy`；作者 `mcode` → `codex + claude`；作者 `dsh` → `codex + claude`。替补默认 `dsh`（作者为 `dsh` 时改为 `agy`、`mcode`）。显式 `--seats` 保留同 CLI 席位时一律记为 `peer`，不计入 `code` 模式的跨厂商独立票。
 - **每个席位有自己的时限**（`seats.<key>.timeout_sec`，缺省 `default_seat_timeout_sec`=900s；`agy` 默认 1800s）。席位超时只终止该席位并记 `failure_reason: seat_timeout`。主席位超时、异常退出或出口探测瞬时网络错误（`curl=28/35` 等）后，先退避 `retry_backoff_sec`（默认 15s）**自动重试**同一席位（`default_max_retries`=1，可按席位配 `max_retries`，替补不重试）；重试用尽、启动即失败（缺 CLI/可执行文件/配置）或出口被策略拒绝时，只要整轮剩余时间够替补跑完就补位一次，否则记 `retry_skipped`/`fallback_skipped`。每次尝试都记入席位的 `attempts`。
 - 不传 `--timeout` 时整轮预算按「最慢主席位 × (1 + 重试次数) + 退避 + 首个替补时限 + 60s」自动推导（默认作者 `claude` 最坏约 76 分钟；常态全部交稿即封轮）。显式 `--timeout` 是整轮硬上限，小于席位时限时会输出 `timeout_warnings`。
 - 宿主后台任务若有自身超时，请设得不低于整轮预算（`open` 输出的 `round_budget_sec`）。dispatch 中途退出后直接重跑 `dispatch` 会沿用原截止时间与各席位起点继续（含退避与重试计数）；`--retry-failed` 开启新窗口并重置各席位的自动重试次数。
