@@ -5,7 +5,7 @@ description: "跨 CLI 多厂商方案（plan）与代码（code）协作评审�
 
 # review-board：跨 CLI 方案与代码协作评审讨论区
 
-通过本地只读快照工作树、稳定意见编号、留痕裁决账本与后台进程栅栏回调，让不同厂商模型 CLI（`codex`、`agy`、`dsh`、`claude` 等）围绕同一份方案（`plan`）或代码变更（`code`）自动完成独立评审、唤醒回执与收敛判定，消除人工复制粘贴搬运。
+通过本地只读快照工作树、稳定意见编号、留痕裁决账本与后台进程栅栏回调，让不同厂商模型 CLI（`codex`、`agy`、`mcode`、`dsh`、`claude` 等）围绕同一份方案（`plan`）或代码变更（`code`）自动完成独立评审、唤醒回执与收敛判定，消除人工复制粘贴搬运。
 
 完整架构与安全规范见同目录 [DESIGN.md](DESIGN.md)。
 
@@ -23,7 +23,7 @@ rb() {
 }
 ```
 
-> **出口校验前置说明**：默认席位要求存在住宅出口校验脚本（按 `REVIEW_BOARD_RWP_SCRIPT` → `~/.review-board/reviewers.json` 的 `rwp_script` → `~/.local/share/run-with-proxy/run-with-proxy.sh` 查找）；未配置时席位会安全阻断为 `blocked:egress`。
+> **出口校验前置说明**：默认海外席位（`codex`、`claude`、`agy`、`dsh`）要求存在住宅出口校验脚本（按 `REVIEW_BOARD_RWP_SCRIPT` → `~/.review-board/reviewers.json` 的 `rwp_script` → `~/.local/share/run-with-proxy/run-with-proxy.sh` 查找）；未配置时席位会安全阻断为 `blocked:egress`。`mcode`（MiniMax Code）默认配置 `egress: "none"` 并自动剥离继承的代理环境变量，直接连接无需代理包装脚本。
 
 ---
 

@@ -92,7 +92,12 @@ def resolve_cli_binary(cli_name: str) -> str | None:
     found = shutil.which(cli_name)
     if found:
         return found
-    for fallback_dir in (Path.home() / ".local/bin", Path("/opt/homebrew/bin"), Path("/usr/local/bin")):
+    for fallback_dir in (
+        Path.home() / ".local/bin",
+        Path.home() / ".minimax-code/bin",
+        Path("/opt/homebrew/bin"),
+        Path("/usr/local/bin"),
+    ):
         cand = fallback_dir / cli_name
         if cand.is_file() and os.access(cand, os.X_OK):
             return str(cand)
@@ -112,13 +117,22 @@ def build_sanitized_seat_env(
     for k in keys_to_remove:
         src.pop(k, None)
 
-    extra_paths = [str(Path.home() / ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin"]
+    extra_paths = [
+        str(Path.home() / ".local/bin"),
+        str(Path.home() / ".minimax-code/bin"),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+    ]
     cur_path = src.get("PATH", "/usr/bin:/bin")
     path_parts = cur_path.split(":")
     for ep in reversed(extra_paths):
         if ep not in path_parts:
             path_parts.insert(0, ep)
     src["PATH"] = ":".join(path_parts)
+
+    if seat_cfg.get("kind") == "mcode" and str(seat_cfg.get("egress") or "none") == "none":
+        for proxy_key in ("http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+            src.pop(proxy_key, None)
 
     for ek, ev in (seat_cfg.get("env") or {}).items():
         if ek in STRIPPED_SEAT_ENV_KEYS or ek == "DSH_PERMISSION_MODE" or str(ek).startswith("BASH_FUNC_"):
@@ -242,6 +256,37 @@ def build_true_cli_command(
         if dsh_patch_file is not None:
             argv.extend(["--patch", str(dsh_patch_file)])
         argv.extend(["--approval-policy", "never", "-"])
+        return argv, True
+
+    if kind == "mcode":
+        exe = resolve_cli_binary(seat_cfg.get("cli", "mcode"))
+        if not exe:
+            raise FileNotFoundError("未找到 mcode 可执行文件")
+        if not model:
+            raise ValueError("mcode 席位必须显式配置 model (--model)")
+        readonly_guard = (
+            f"只读评审模式：工作目录 {snapshot_wt} 为只读快照，"
+            "严禁修改、创建或删除任何文件，严禁执行写操作命令，仅阅读文件并按提示词契约直接输出评审正文"
+            "（首行必须以 `## 结论: ` 开头，紧接 `## 快照: <snapshot_id>`，不要加开场白或外层代码块围栏）。"
+        )
+        argv = [
+            exe,
+            "exec",
+            "--input",
+            "-",
+            "--cwd",
+            str(snapshot_wt),
+            "--model",
+            model,
+            "--permission",
+            "off",
+            "--output-format",
+            "text",
+            "-o",
+            str(codex_out_part),
+            "--append-system-prompt",
+            readonly_guard,
+        ]
         return argv, True
 
     if kind == "claude":

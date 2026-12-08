@@ -1,5 +1,5 @@
 {
-  "candidate_seats": ["codex", "claude", "agy", "dsh"],
+  "candidate_seats": ["codex", "claude", "agy", "mcode", "dsh"],
   "default_seat_count": 2,
   "fallback_seats": ["dsh"],
   "default_seat_timeout_sec": 900,
@@ -29,6 +29,13 @@
       "egress": "run_with_proxy",
       "format": "agy-json",
       "timeout_sec": 1800
+    },
+    "mcode": {
+      "kind": "mcode",
+      "cli": "mcode",
+      "model": "minimax/MiniMax-M4",
+      "egress": "none",
+      "format": "markdown"
     },
     "dsh": {
       "kind": "dsh",

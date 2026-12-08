@@ -61,7 +61,8 @@ class SchedulingPureFunctionTests(unittest.TestCase):
             ("agy", "google"): (["codex", "claude"], ["dsh"]),
             ("claude", "anthropic"): (["codex", "agy"], ["dsh"]),
             ("codex", "openai"): (["claude", "agy"], ["dsh"]),
-            ("dsh", "deepseek"): (["codex", "claude"], ["agy"]),
+            ("dsh", "deepseek"): (["codex", "claude"], ["agy", "mcode"]),
+            ("mcode", "minimax"): (["codex", "claude"], ["dsh"]),
         }
         for (cli, vendor), (want_primary, want_fb) in cases.items():
             with self.subTest(author=cli):
