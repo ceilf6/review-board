@@ -41,7 +41,7 @@ def derive_vendor(model: str | None) -> str:
         return "google"
     if m.startswith("deepseek-"):
         return "deepseek"
-    if m.startswith(("minimax/", "minimax-", "abab")):
+    if m.startswith(("minimax/", "minimax-", "abab5", "abab6")):
         return "minimax"
     return "unknown"
 

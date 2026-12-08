@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sys
 from typing import Any
 
 TRANSPARENT_BODY = 'exec "$@" >&3 2>&4 3>&- 4>&-'
@@ -132,8 +133,21 @@ def build_sanitized_seat_env(
     src["PATH"] = ":".join(path_parts)
 
     if seat_cfg.get("kind") in ("mcode", "dsh") and str(seat_cfg.get("egress") or "run_with_proxy") == "none":
-        for proxy_key in ("http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+        for proxy_key in (
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "no_proxy",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+        ):
             src.pop(proxy_key, None)
+
+    if seat_cfg.get("kind") == "mcode":
+        # Prevent read-only git commands inside Seatbelt from trying to create .git/index.lock.
+        src["GIT_OPTIONAL_LOCKS"] = "0"
 
     for ek, ev in (seat_cfg.get("env") or {}).items():
         if ek in STRIPPED_SEAT_ENV_KEYS or ek == "DSH_PERMISSION_MODE" or str(ek).startswith("BASH_FUNC_"):
@@ -180,7 +194,10 @@ def build_mcode_seatbelt_profile(
         str(home / ".minimax-code/releases"),
         *(str(Path(p).resolve()) for p in protected_roots),
     ]
-    allow_state_clauses = ['(literal "/dev/null")']
+    allow_state_clauses = [
+        '(literal "/dev/null")',
+        f'(literal "{_seatbelt_escape(str(home / ".minimax-code/.mcode-update.lock"))}")',
+    ]
     allow_state_clauses.extend(f'(subpath "{_seatbelt_escape(p)}")' for p in state_allow)
     deny_clauses = [f'(subpath "{_seatbelt_escape(p)}")' for p in dict.fromkeys(deny_subpaths)]
     deny_clauses.append(f'(literal "{_seatbelt_escape(str(home / ".minimax-code/current"))}")')
@@ -337,7 +354,7 @@ def build_true_cli_command(
             readonly_guard,
         ]
         sandbox_exec = Path("/usr/bin/sandbox-exec")
-        if os.uname().sysname == "Darwin" and sandbox_exec.is_file() and os.access(sandbox_exec, os.X_OK):
+        if sys.platform == "darwin" and sandbox_exec.is_file() and os.access(sandbox_exec, os.X_OK):
             seat_tmp = mcode_tmp_dir or (codex_out_part.parent / ".mcode-tmp")
             seat_tmp.mkdir(parents=True, exist_ok=True, mode=0o700)
             profile = build_mcode_seatbelt_profile(

@@ -160,8 +160,7 @@ class TestMcodeSeat(unittest.TestCase):
             self.assertNotIn("-o", argv)
 
             # Fail-closed on non-Darwin platforms without explicit opt-in
-            fake_uname = mock.Mock(sysname="Linux")
-            with mock.patch("rb_lib.cli_specs.os.uname", return_value=fake_uname):
+            with mock.patch("rb_lib.cli_specs.sys.platform", "linux"):
                 with self.assertRaises(RuntimeError):
                     build_true_cli_command(
                         seat_cfg={
@@ -314,10 +313,13 @@ class TestMcodeSeat(unittest.TestCase):
             fake_mcode.write_text(
                 f"#!{sys.executable}\n"
                 "import os, re, sys\n"
-                "for k in ('http_proxy', 'https_proxy', 'all_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY'):\n"
+                "for k in ('http_proxy', 'https_proxy', 'all_proxy', 'no_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY'):\n"
                 "    if k in os.environ:\n"
                 "        sys.stderr.write(f'unexpected proxy env {k}\\n')\n"
                 "        raise SystemExit(2)\n"
+                "if os.environ.get('GIT_OPTIONAL_LOCKS') != '0':\n"
+                "    sys.stderr.write('missing GIT_OPTIONAL_LOCKS=0\\n')\n"
+                "    raise SystemExit(4)\n"
                 "if not os.environ.get('TMPDIR', '').endswith('.mcode-tmp'):\n"
                 "    sys.stderr.write(f'unexpected TMPDIR={os.environ.get(\"TMPDIR\")}\\n')\n"
                 "    raise SystemExit(3)\n"
@@ -348,7 +350,11 @@ class TestMcodeSeat(unittest.TestCase):
             )
             with mock.patch.dict(
                 os.environ,
-                {"HTTP_PROXY": "http://127.0.0.1:7897", "https_proxy": "http://127.0.0.1:7897"},
+                {
+                    "HTTP_PROXY": "http://127.0.0.1:7897",
+                    "https_proxy": "http://127.0.0.1:7897",
+                    "NO_PROXY": "localhost",
+                },
             ):
                 running = spawn_seat(
                     seat_meta=seat_meta,
@@ -359,6 +365,7 @@ class TestMcodeSeat(unittest.TestCase):
                     round_num=1,
                     round_dir=round_dir,
                     snapshot_wt=wt,
+                    protected_roots=(root,),
                 )
             rc = running.proc.wait(timeout=15)
             final = finalize_finished_seat(

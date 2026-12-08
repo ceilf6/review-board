@@ -381,6 +381,7 @@ def spawn_seat(
     stage_dir: Path | None = None,
     attempt_mono: float | None = None,
     seat_deadline_mono: float | None = None,
+    protected_roots: tuple[Path, ...] = (),
 ) -> RunningSeat:
     """Spawn a seat in a disk-persisted staging directory outside <board> until seal.
 
@@ -455,7 +456,7 @@ def spawn_seat(
         seat_id=seat_id,
         dsh_patch_file=dsh_patch_file,
         mcode_tmp_dir=mcode_tmp_dir,
-        protected_roots=(state_root, round_dir.parent),
+        protected_roots=(state_root, round_dir.parent, *protected_roots),
         search_path=child_env.get("PATH"),
     )
 

@@ -213,6 +213,11 @@ def _run_dispatch_locked(
     snapshot_wt = canonical_snapshot_worktree(state_root, board_id, round_num)
     author_vendor = str(board_meta.get("author_vendor") or "unknown")
     author_cli = str(board_meta.get("author_cli") or "")
+    board_protected_roots = tuple(
+        Path(p)
+        for p in (board_meta.get("repo_root"), board_meta.get("source_worktree"))
+        if isinstance(p, str) and p.strip()
+    )
     poll_interval = float(args.poll_interval or 1.0)
     rev_cfg: dict[str, Any] = {}
     global_rwp: Any = None
@@ -294,6 +299,12 @@ def _run_dispatch_locked(
         if persist_rdata is not None:
             atomic_write_json(round_file, persist_rdata)
         try:
+            round_src_wt = (persist_rdata or {}).get("source_worktree")
+            seat_protected = (
+                (*board_protected_roots, Path(round_src_wt))
+                if isinstance(round_src_wt, str) and round_src_wt.strip()
+                else board_protected_roots
+            )
             running = spawn_seat(
                 seat_meta=srec,
                 seat_cfg=scfg,
@@ -307,6 +318,7 @@ def _run_dispatch_locked(
                 stage_dir=stage_dir,
                 attempt_mono=attempt_mono,
                 seat_deadline_mono=(attempt_mono + seat_limit) if seat_limit is not None else None,
+                protected_roots=seat_protected,
             )
             active_procs[srec["seat_id"]] = running
         except EgressScriptMissingError as exc:
