@@ -161,6 +161,7 @@ def build_mcode_seatbelt_profile(
     snapshot_wt: Path,
     round_input_dir: Path,
     seat_tmp_dir: Path,
+    protected_roots: tuple[Path, ...] = (),
     home_dir: Path | None = None,
 ) -> str:
     """Build a macOS Seatbelt profile restricting writes to per-seat TMPDIR and mcode runtime state only."""
@@ -168,8 +169,7 @@ def build_mcode_seatbelt_profile(
     snap = snapshot_wt.resolve()
     inp = round_input_dir.resolve()
     stmp = seat_tmp_dir.resolve()
-    allow_subpaths = [
-        str(stmp),
+    state_allow = [
         str(home / ".minimax"),
         str(home / ".minimax-code/.mcode-active"),
     ]
@@ -178,20 +178,22 @@ def build_mcode_seatbelt_profile(
         str(inp),
         str(home / ".minimax-code/bin"),
         str(home / ".minimax-code/releases"),
+        *(str(Path(p).resolve()) for p in protected_roots),
     ]
-    allow_clauses = ['(literal "/dev/null")']
-    allow_clauses.extend(f'(subpath "{_seatbelt_escape(p)}")' for p in allow_subpaths)
-    deny_clauses = [f'(subpath "{_seatbelt_escape(p)}")' for p in deny_subpaths]
+    allow_state_clauses = ['(literal "/dev/null")']
+    allow_state_clauses.extend(f'(subpath "{_seatbelt_escape(p)}")' for p in state_allow)
+    deny_clauses = [f'(subpath "{_seatbelt_escape(p)}")' for p in dict.fromkeys(deny_subpaths)]
     deny_clauses.append(f'(literal "{_seatbelt_escape(str(home / ".minimax-code/current"))}")')
     deny_clauses.append(f'(literal "{_seatbelt_escape(str(home / ".minimax-code/install.json"))}")')
-    # Seatbelt uses last-match-wins: deny all writes first, allow only per-seat TMPDIR and
-    # mcode runtime state dirs (never shared /tmp, /private/var/folders, repo, stage, or CLI bin).
+    # Seatbelt uses last-match-wins: deny all -> allow mcode runtime state -> deny all protected
+    # roots (snapshot, input, board, state_root, CLI bin) -> finally allow only per-seat TMPDIR.
     return (
         "(version 1)\n"
         "(allow default)\n"
         "(deny file-write*)\n"
-        f"(allow file-write* {' '.join(allow_clauses)})\n"
+        f"(allow file-write* {' '.join(allow_state_clauses)})\n"
         f"(deny file-write* {' '.join(deny_clauses)})\n"
+        f'(allow file-write* (subpath "{_seatbelt_escape(str(stmp))}"))\n'
     )
 
 
@@ -205,6 +207,7 @@ def build_true_cli_command(
     seat_id: str,
     dsh_patch_file: Path | None = None,
     mcode_tmp_dir: Path | None = None,
+    protected_roots: tuple[Path, ...] = (),
     search_path: str | None = None,
 ) -> tuple[list[str], bool]:
     kind = seat_cfg.get("kind", "command")
@@ -341,6 +344,7 @@ def build_true_cli_command(
                 snapshot_wt=snapshot_wt,
                 round_input_dir=round_input_dir,
                 seat_tmp_dir=seat_tmp,
+                protected_roots=protected_roots,
             )
             argv = [str(sandbox_exec), "-p", profile, *argv]
         elif not seat_cfg.get("allow_unsandboxed"):

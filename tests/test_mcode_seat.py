@@ -22,7 +22,7 @@ from rb_lib.cli_specs import (
     resolve_cli_binary,
 )
 from rb_lib.runners import build_seat_record, compute_independence, finalize_finished_seat, spawn_seat
-from rb_lib.scheduling import derive_vendor, select_round_seats
+from rb_lib.scheduling import derive_vendor, is_seat_supported_on_platform, select_round_seats
 
 
 class TestMcodeSeat(unittest.TestCase):
@@ -129,7 +129,7 @@ class TestMcodeSeat(unittest.TestCase):
                 "model": "minimax/MiniMax-M4",
                 "egress": "none",
             }
-            if os.uname().sysname != "Darwin":
+            if not is_seat_supported_on_platform(seat_cfg):
                 with self.assertRaises(RuntimeError):
                     build_true_cli_command(
                         seat_cfg=seat_cfg,
@@ -230,15 +230,25 @@ class TestMcodeSeat(unittest.TestCase):
             (wt / "source.py").write_text("print('ok')\n", encoding="utf-8")
             (cli_bin_dir / "mcode").write_text("#!/bin/sh\n", encoding="utf-8")
 
+            # Even if protected roots (main_repo, state_root) live INSIDE ~/.minimax,
+            # Seatbelt must still deny writes to them while allowing only per-seat TMPDIR.
+            overlap_root = fake_home / ".minimax" / "rb-overlap"
+            overlap_repo = overlap_root / "repo"
+            overlap_stage = overlap_root / "inflight" / "seat-02"
+            overlap_own_tmp = overlap_root / "inflight" / "seat-01" / ".mcode-tmp"
+            for d in (overlap_repo, overlap_stage, overlap_own_tmp):
+                d.mkdir(parents=True)
+
             profile = build_mcode_seatbelt_profile(
                 snapshot_wt=wt,
                 round_input_dir=inp,
-                seat_tmp_dir=seat_tmp,
+                seat_tmp_dir=overlap_own_tmp,
+                protected_roots=(overlap_root, main_repo, other_stage, own_stage),
                 home_dir=fake_home,
             )
             probe = (
                 "import os, pathlib, sys\n"
-                "wt, inp, main_repo, other_stage, own_stage, seat_tmp, cli_bin = map(pathlib.Path, sys.argv[1:8])\n"
+                "wt, inp, main_repo, other_stage, own_stage, seat_tmp, cli_bin, ov_repo, ov_stage = map(pathlib.Path, sys.argv[1:10])\n"
                 "assert wt.joinpath('source.py').read_text() == \"print('ok')\\n\"\n"
                 "try:\n"
                 "    os.chmod(wt / 'source.py', 0o644)\n"
@@ -252,6 +262,8 @@ class TestMcodeSeat(unittest.TestCase):
                 "    other_stage / 'peer.md',\n"
                 "    own_stage / '.redact.json',\n"
                 "    cli_bin / 'mcode',\n"
+                "    ov_repo / 'dirty.txt',\n"
+                "    ov_stage / 'peer.md',\n"
                 "):\n"
                 "    try:\n"
                 "        forbidden.write_text('bad')\n"
@@ -274,15 +286,17 @@ class TestMcodeSeat(unittest.TestCase):
                     str(main_repo),
                     str(other_stage),
                     str(own_stage),
-                    str(seat_tmp),
+                    str(overlap_own_tmp),
                     str(cli_bin_dir),
+                    str(overlap_repo),
+                    str(overlap_stage),
                 ],
                 capture_output=True,
                 text=True,
             )
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertIn("## 结论: 通过", res.stdout)
-            self.assertEqual((seat_tmp / "ok.tmp").read_text(encoding="utf-8"), "allowed")
+            self.assertEqual((overlap_own_tmp / "ok.tmp").read_text(encoding="utf-8"), "allowed")
 
     def test_spawn_and_finalize_mcode_seat_strips_proxy_and_parses_stdout(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -319,12 +333,9 @@ class TestMcodeSeat(unittest.TestCase):
                 "model": "minimax/MiniMax-M4",
                 "egress": "none",
                 "format": "markdown",
-                **(
-                    {"allow_unsandboxed": True}
-                    if os.uname().sysname != "Darwin"
-                    else {}
-                ),
             }
+            if not is_seat_supported_on_platform(seat_cfg):
+                seat_cfg["allow_unsandboxed"] = True
             seat_meta = build_seat_record(
                 seat_id="seat-01",
                 seat_key="mcode",

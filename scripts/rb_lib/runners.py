@@ -455,6 +455,7 @@ def spawn_seat(
         seat_id=seat_id,
         dsh_patch_file=dsh_patch_file,
         mcode_tmp_dir=mcode_tmp_dir,
+        protected_roots=(state_root, round_dir.parent),
         search_path=child_env.get("PATH"),
     )
 
