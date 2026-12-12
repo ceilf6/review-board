@@ -25,7 +25,7 @@ from .cli_specs import (
     resolve_cli_binary,
 )
 from .locks import atomic_write_json, atomic_write_text, utc_now_iso
-from .retry import is_transient_egress_failure
+from .retry import is_model_unsupported_failure, is_transient_egress_failure
 from .parser import (
     FAILURE_SEAT_STATUSES,
     RETRYABLE_FAILURE_STATUSES,
@@ -691,6 +691,9 @@ def _finalize_finished_seat_with_literals(
         seat["egress_verified"] = None
 
     if rc != 0:
+        if is_model_unsupported_failure(seat["stderr_tail"]):
+            # Same binary would fail again: skip auto-retry and surface a "please upgrade the CLI" hint instead.
+            seat["model_unsupported"] = True
         if running.proc is None and not running.exit_rc_file.is_file():
             return _fail_seat(seat, running, "failed", f"missing_exit_receipt (rc={rc}): {seat['stderr_tail']}")
         return _fail_seat(seat, running, "failed", f"exit_code={rc}: {seat['stderr_tail']}")

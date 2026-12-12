@@ -58,6 +58,27 @@ def _sanitize_attempts(attempts_raw: Any, *, seat_origin: Any) -> list[dict[str,
     return out
 
 
+def build_cli_upgrade_hints(alias: str, final_rdata: dict[str, Any]) -> list[dict[str, Any]]:
+    """Human-facing reminders for seats whose CLI rejected the requested model (likely an outdated CLI)."""
+    hints: list[dict[str, Any]] = []
+    for s in final_rdata.get("seats", []):
+        if not s.get("model_unsupported"):
+            continue
+        name = s.get("display_name") or s.get("seat_key") or s.get("seat_id")
+        model = s.get("model") or "<未指定>"
+        hints.append({
+            "seat_id": s.get("seat_id"),
+            "display_name": name,
+            "model": model,
+            "message": (
+                f"席位 {name} 报告模型 `{model}` 不受支持，可能是本机 `{name}` CLI 版本过旧。"
+                f"请升级该 CLI 后执行 `review-board dispatch {alias} --retry-failed`；"
+                "若已是最新版，请确认账号有该模型的使用权限。"
+            ),
+        })
+    return hints
+
+
 def build_dispatch_summary(
     board_id: str,
     alias: str,
@@ -89,6 +110,7 @@ def build_dispatch_summary(
                 redaction_verified=s.get("redaction_verified"),
             ),
             "retry_skipped": s.get("retry_skipped"),
+            "model_unsupported": bool(s.get("model_unsupported")),
             "attempts": _sanitize_attempts(s.get("attempts"), seat_origin=s.get("origin")),
         })
     return {
@@ -100,6 +122,7 @@ def build_dispatch_summary(
         "timeout_mode": final_rdata.get("timeout_mode"),
         "round_budget_sec": round_budget_sec,
         "fallback_skipped": copy.deepcopy(final_rdata.get("fallback_skipped")),
+        "cli_upgrade_hints": build_cli_upgrade_hints(alias, final_rdata),
         "seats": seats_out,
         "wakeup": copy.deepcopy(wake_info),
     }

@@ -17,10 +17,21 @@ EGRESS_DETERMINISTIC_MARKERS = ("[纯净度不达标]", "[机房", "[非目标�
 _TRANSIENT_EGRESS_RE = re.compile(
     r"\bcurl=(?:7|16|28|35|52|55|56)\b|curl:\s*\((?:7|16|28|35|52|55|56)\)|SSL connection timeout|SSL_ERROR_SYSCALL"
 )
+# CLI 不认识所请求模型的报错特征（常见于本机 CLI 版本过旧）。命中时只提醒用户升级，不自动升级。
+_MODEL_UNSUPPORTED_RE = re.compile(
+    r"model\b[^\n]{0,120}?\bis not supported"
+    r"|\bunsupported model\b"
+    r"|\bunknown model\b"
+    r"|\bmodel_not_found\b"
+    r"|model[^\n]{0,120}?\bdoes not exist"
+    r"|may not exist or you may not have access",
+    re.IGNORECASE,
+)
 ARCHIVED_ATTEMPT_FIELDS = (
     "attempt_id",
     "status",
     "failure_reason",
+    "model_unsupported",
     "exit_code",
     "duration_sec",
     "finished_at",
@@ -36,8 +47,18 @@ def is_transient_egress_failure(egress_log_text: str) -> bool:
     return bool(_TRANSIENT_EGRESS_RE.search(egress_log_text))
 
 
+def is_model_unsupported_failure(output_text: str) -> bool:
+    """CLI output says the requested model is unknown/unsupported: retrying the same binary cannot help."""
+    return bool(_MODEL_UNSUPPORTED_RE.search(output_text or ""))
+
+
 def is_retryable_failure(srec: dict[str, Any]) -> bool:
-    if srec.get("origin") != "headless" or srec.get("is_fallback") or srec.get("non_retryable"):
+    if (
+        srec.get("origin") != "headless"
+        or srec.get("is_fallback")
+        or srec.get("non_retryable")
+        or srec.get("model_unsupported")
+    ):
         return False
     status = str(srec.get("status") or "")
     reason = str(srec.get("failure_reason") or "")

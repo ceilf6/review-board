@@ -85,6 +85,7 @@ STALE_ATTEMPT_FIELDS = (
     "retry_skipped",
     "last_failure",
     "non_retryable",
+    "model_unsupported",
     "exit_code",
     "failure_reason",
     "finished_at",
@@ -637,4 +638,7 @@ def _print_dispatch_summary(
     final_rdata: dict[str, Any],
     wake_info: dict[str, Any],
 ) -> None:
-    print(json.dumps(build_dispatch_summary(board_id, alias, round_num, final_rdata, wake_info), ensure_ascii=False, indent=2))
+    summary = build_dispatch_summary(board_id, alias, round_num, final_rdata, wake_info)
+    for hint in summary["cli_upgrade_hints"]:
+        print(f"⚠ 需要升级 CLI: {hint['message']}", file=sys.stderr)
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
