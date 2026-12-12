@@ -132,11 +132,11 @@ class Round10RegressionTests(unittest.TestCase):
         cfg.write_text(json.dumps({
             "default_seats": ["codex_s"],
             "fallback_seats": [],
-            "seats": {"codex_s": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(passer)]}},
+            "seats": {"codex_s": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(passer)]}},
         }), encoding="utf-8")
 
         op = json.loads(run_board(
-            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "wake-retry", "--author-cli", "codex", "--author-session", "th-retry-1", "--author-model", "gpt-6.2-astra", "--seats", "codex_s", "--reviewers-config", str(cfg)],
+            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "wake-retry", "--author-cli", "codex", "--author-session", "th-retry-1", "--author-model", "gpt-6.3-astra", "--seats", "codex_s", "--reviewers-config", str(cfg)],
             state_home=self.state_home,
             cwd=self.repo,
         ).stdout)
@@ -170,7 +170,7 @@ class Round10RegressionTests(unittest.TestCase):
         cfg.write_text(json.dumps({
             "default_seats": ["s1"],
             "fallback_seats": [],
-            "seats": {"s1": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(blocker_seat)]}},
+            "seats": {"s1": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(blocker_seat)]}},
         }), encoding="utf-8")
 
         op1 = json.loads(run_board(

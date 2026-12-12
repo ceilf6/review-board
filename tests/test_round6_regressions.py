@@ -83,7 +83,7 @@ class Round6RegressionTests(unittest.TestCase):
         cfg = self.base / "cfg_fd.json"
         seat_cfg = {
             "kind": "command",
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "egress": "run_with_proxy",
             "argv": [sys.executable, str(sleeper)],
         }
@@ -145,7 +145,7 @@ class Round6RegressionTests(unittest.TestCase):
         )
         seat_cfg_ok = {
             "kind": "command",
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "egress": "run_with_proxy",
             "argv": [sys.executable, str(fast_seat)],
         }
@@ -230,7 +230,7 @@ class Round6RegressionTests(unittest.TestCase):
         prev_umask = os.umask(0o022)
         try:
             op = json.loads(run_board(
-                ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "perm-check", "--author-cli", "codex", "--author-model", "gpt-6.2-astra", "--author-session", "secret-author-sess"],
+                ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "perm-check", "--author-cli", "codex", "--author-model", "gpt-6.3-astra", "--author-session", "secret-author-sess"],
                 state_home=self.state_home,
                 cwd=self.repo,
             ).stdout)
@@ -295,7 +295,7 @@ class Round6RegressionTests(unittest.TestCase):
         rfile = rdir / "round.json"
 
         jn = json.loads(run_board(
-            ["join", bid, "--as", "ext-peer", "--model", "gpt-6.2-astra"],
+            ["join", bid, "--as", "ext-peer", "--model", "gpt-6.3-astra"],
             state_home=self.state_home,
             cwd=self.repo,
         ).stdout)
@@ -421,7 +421,7 @@ class Round6RegressionTests(unittest.TestCase):
         outside_dir = self.base / "neutral_cwd"
         outside_dir.mkdir(parents=True, exist_ok=True)
         jn_wt = run_board(
-            ["join", "dup-alias", "--repo", str(linked_wt_a), "--as", "wt-reviewer", "--model", "gpt-6.2-astra"],
+            ["join", "dup-alias", "--repo", str(linked_wt_a), "--as", "wt-reviewer", "--model", "gpt-6.3-astra"],
             state_home=self.state_home,
             cwd=outside_dir,
         )
@@ -447,7 +447,7 @@ class Round6RegressionTests(unittest.TestCase):
         ob_rdir = ob_dir / "round-01"
         ob_rfile = ob_rdir / "round.json"
         jn_b = json.loads(run_board(
-            ["join", ob["board_id"], "--as", "ext-only", "--model", "gpt-6.2-astra"],
+            ["join", ob["board_id"], "--as", "ext-only", "--model", "gpt-6.3-astra"],
             state_home=self.state_home,
             cwd=repo_b,
         ).stdout)

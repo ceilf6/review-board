@@ -48,7 +48,7 @@ class Round7RegressionTests(unittest.TestCase):
         )
         seat_cfg = {
             "kind": "command",
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "egress": "none",
             "argv": [sys.executable, str(victim)],
         }
@@ -145,7 +145,7 @@ class Round7RegressionTests(unittest.TestCase):
             "seats": {
                 "codex": {
                     "kind": "command",
-                    "model": "gpt-6.2-astra",
+                    "model": "gpt-6.3-astra",
                     "egress": "run_with_proxy",
                     "argv": [sys.executable, str(slow_passer)],
                 }

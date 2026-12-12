@@ -9,7 +9,7 @@
     "codex": {
       "kind": "codex",
       "cli": "codex",
-      "model": "gpt-6.2-astra",
+      "model": "gpt-6.3-astra",
       "egress": "run_with_proxy",
       "format": "markdown"
     },

@@ -89,7 +89,7 @@ class Round12RegressionTests(unittest.TestCase):
         }), encoding="utf-8")
 
         op = json.loads(run_board(
-            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "retry-wake-gen", "--author-cli", "codex", "--author-session", "th-gen-77", "--author-model", "gpt-6.2-astra", "--seats", "s1", "--reviewers-config", str(cfg)],
+            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "retry-wake-gen", "--author-cli", "codex", "--author-session", "th-gen-77", "--author-model", "gpt-6.3-astra", "--seats", "s1", "--reviewers-config", str(cfg)],
             state_home=self.state_home,
             cwd=self.repo,
         ).stdout)

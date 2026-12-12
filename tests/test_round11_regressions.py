@@ -93,7 +93,7 @@ class Round11RegressionTests(unittest.TestCase):
             "default_seats": ["s1"],
             "default_max_retries": 0,
             "fallback_seats": [],
-            "seats": {"s1": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(passer)]}},
+            "seats": {"s1": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(passer)]}},
         }), encoding="utf-8")
 
         op = json.loads(run_board(
@@ -148,7 +148,7 @@ class Round11RegressionTests(unittest.TestCase):
             "default_seats": ["s1"],
             "default_max_retries": 0,
             "fallback_seats": [],
-            "seats": {"s1": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(two_issues)]}},
+            "seats": {"s1": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(two_issues)]}},
         }), encoding="utf-8")
 
         op = json.loads(run_board(
@@ -227,7 +227,7 @@ class Round11RegressionTests(unittest.TestCase):
             "default_seats": ["s1"],
             "default_max_retries": 0,
             "fallback_seats": [],
-            "seats": {"s1": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(retry_seat)]}},
+            "seats": {"s1": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(retry_seat)]}},
         }), encoding="utf-8")
 
         op = json.loads(run_board(

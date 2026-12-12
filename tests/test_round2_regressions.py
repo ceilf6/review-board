@@ -146,7 +146,7 @@ class Round2RegressionTests(unittest.TestCase):
         cfg.write_text(json.dumps({
             "default_seats": ["codex"],
             "fallback_seats": [],
-            "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(passer)]}},
+            "seats": {"codex": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(passer)]}},
         }), encoding="utf-8")
 
         o = json.loads(run_board(
@@ -194,7 +194,7 @@ class Round2RegressionTests(unittest.TestCase):
         cfg.write_text(json.dumps({
             "default_seats": ["codex"],
             "fallback_seats": [],
-            "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(passer)]}},
+            "seats": {"codex": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(passer)]}},
         }), encoding="utf-8")
 
         o = json.loads(run_board(
@@ -230,7 +230,7 @@ class Round2RegressionTests(unittest.TestCase):
         cfg_open.write_text(json.dumps({
             "default_seats": ["s1"],
             "fallback_seats": [],
-            "seats": {"s1": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(passer)]}},
+            "seats": {"s1": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(passer)]}},
         }), encoding="utf-8")
         cfg_same_vendor = self.base / "cfg_same.json"
         cfg_same_vendor.write_text(json.dumps({
@@ -308,7 +308,7 @@ class Round2RegressionTests(unittest.TestCase):
             "default_seats": ["jit", "hang"],
             "fallback_seats": [],
             "seats": {
-                "jit": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(jit_seat)]},
+                "jit": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(jit_seat)]},
                 "hang": {"kind": "command", "model": "gemini-4-carbon-high", "egress": "none", "argv": [sys.executable, str(hang_seat)]},
             },
         }), encoding="utf-8")

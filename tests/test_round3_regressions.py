@@ -47,7 +47,7 @@ class Round3RegressionTests(unittest.TestCase):
             "default_seats": ["ok_s", "bad_s"],
             "fallback_seats": [],
             "seats": {
-                "ok_s": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(passer)]},
+                "ok_s": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(passer)]},
                 "bad_s": {"kind": "command", "model": "deepseek-flash", "egress": "none", "argv": [sys.executable, str(failer)]},
             },
         }), encoding="utf-8")
@@ -81,7 +81,7 @@ class Round3RegressionTests(unittest.TestCase):
         cfg.write_text(json.dumps({
             "default_seats": ["codex"],
             "fallback_seats": [],
-            "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "run_with_proxy", "argv": [sys.executable, str(passer)]}},
+            "seats": {"codex": {"kind": "command", "model": "gpt-6.3-astra", "egress": "run_with_proxy", "argv": [sys.executable, str(passer)]}},
         }), encoding="utf-8")
 
         o = json.loads(run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)], state_home=self.state_home, cwd=self.repo).stdout)
@@ -104,7 +104,7 @@ class Round3RegressionTests(unittest.TestCase):
         cfg.write_text(json.dumps({
             "default_seats": ["codex"],
             "fallback_seats": [],
-            "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(passer)]}},
+            "seats": {"codex": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(passer)]}},
         }), encoding="utf-8")
 
         o = json.loads(run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)], state_home=self.state_home, cwd=self.repo).stdout)
@@ -177,7 +177,7 @@ class Round3RegressionTests(unittest.TestCase):
         cfg.write_text(json.dumps({
             "default_seats": ["codex"],
             "fallback_seats": [],
-            "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(passer)]}},
+            "seats": {"codex": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(passer)]}},
         }), encoding="utf-8")
 
         # R3 + R7: Open with small max-inline-bytes (512) on unignored repo -> succeeds (only warns about gitignore), and interactive join inherits `truncated:512`!
@@ -226,7 +226,7 @@ class Round3RegressionTests(unittest.TestCase):
         cfg_blk.write_text(json.dumps({
             "default_seats": ["codex"],
             "fallback_seats": [],
-            "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(blocker_s)]}},
+            "seats": {"codex": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(blocker_s)]}},
         }), encoding="utf-8")
         run_board(["open", "--code", "--base", "main", "--head", "HEAD", "--id", "pr-unig", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_blk)], state_home=self.state_home, cwd=clean_repo)
         run_board(["dispatch", bid_u, "--poll-interval", "0.05"], state_home=self.state_home, cwd=clean_repo)

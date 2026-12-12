@@ -120,7 +120,7 @@ class TestMcodeSeat(unittest.TestCase):
 
         # Sibling seats must not gain ~/.minimax-code/bin in PATH or binary discovery.
         codex_env = build_sanitized_seat_env(
-            {"kind": "codex", "egress": "run_with_proxy", "model": "gpt-6.2-astra"},
+            {"kind": "codex", "egress": "run_with_proxy", "model": "gpt-6.3-astra"},
             base_env=base_env,
         )
         self.assertNotIn(minimax_bin, codex_env["PATH"].split(":"))

@@ -59,7 +59,7 @@ class CrashWindowHardeningTests(unittest.TestCase):
         path.write_text(json.dumps(payload), encoding="utf-8")
         return path
 
-    def _cmd(self, script: Path, model: str = "gpt-6.2-astra", timeout: float = 10.0, **extra) -> dict:  # type: ignore[no-untyped-def]
+    def _cmd(self, script: Path, model: str = "gpt-6.3-astra", timeout: float = 10.0, **extra) -> dict:  # type: ignore[no-untyped-def]
         seat = {"kind": "command", "model": model, "egress": "none", "argv": [sys.executable, str(script)], "timeout_sec": timeout}
         seat.update(extra)
         return seat
@@ -90,7 +90,7 @@ class CrashWindowHardeningTests(unittest.TestCase):
         slow = write_fake_reviewer_script(self.base / "slow_10.py", "time.sleep(10)\n" + PASS_BODY)
         fast_ok = write_fake_reviewer_script(self.base / "fast_14.py", "time.sleep(1.3)\n" + PASS_BODY)
         cfg = self._cfg({"default_seats": ["fast", "slow"], "fallback_seats": [], "seats": {
-            "fast": self._cmd(fast_ok, "gpt-6.2-astra", 30),
+            "fast": self._cmd(fast_ok, "gpt-6.3-astra", 30),
             "slow": self._cmd(slow, "gemini-4-carbon-high", 30),
         }})
         op = self._open(cfg)
@@ -166,7 +166,7 @@ class CrashWindowHardeningTests(unittest.TestCase):
 
         # `r03-seat01-R1`: immediately run `dispatch --retry-failed` -> preserves old headless `timed_out.md` and publishes new `reviews/seat-01.md`!
         cfg_fast = self._cfg({"default_seats": ["fast", "slow"], "fallback_seats": [], "seats": {
-            "fast": self._cmd(self.passer, "gpt-6.2-astra", 10),
+            "fast": self._cmd(self.passer, "gpt-6.3-astra", 10),
             "slow": self._cmd(self.passer, "gemini-4-carbon-high", 10),
         }}, name="cfg_fast.json")
         res_rf = run_board(
@@ -206,7 +206,7 @@ class CrashWindowHardeningTests(unittest.TestCase):
         cfg = self._cfg({
             "default_seats": ["h1"],
             "fallback_seats": [],
-            "seats": {"h1": self._cmd(echo_passer, "gpt-6.2-astra", 20, env={"BACKEND_LABEL": env_lit})},
+            "seats": {"h1": self._cmd(echo_passer, "gpt-6.3-astra", 20, env={"BACKEND_LABEL": env_lit})},
         })
         op = self._open(cfg, "--expect", "2")
         bid = op["board_id"]
@@ -269,7 +269,7 @@ class CrashWindowHardeningTests(unittest.TestCase):
             "time.sleep(1.3)\nsnap = re.search(r'snapshot_id:\\s*(\\S+)', sys.stdin.read()).group(1)\n"
             "print(f'## 结论: 通过\\n## 快照: {snap}\\nroute=' + os.environ['BACKEND_LABEL'])\n",
         )
-        cfg2 = self._cfg({"default_seats": ["h1"], "fallback_seats": [], "seats": {"h1": self._cmd(slow_echo, "gpt-6.2-astra", 20, env={"BACKEND_LABEL": env_lit})}}, name="cfg2.json")
+        cfg2 = self._cfg({"default_seats": ["h1"], "fallback_seats": [], "seats": {"h1": self._cmd(slow_echo, "gpt-6.3-astra", 20, env={"BACKEND_LABEL": env_lit})}}, name="cfg2.json")
         with patch("rb_lib.staging.publish_persisted_staged_seats", side_effect=pub_then_crash):
             with self.assertRaises(KeyboardInterrupt):
                 self._dispatch_inproc([bid2, "--reviewers-config", str(cfg2), "--timeout", "3", "--poll-interval", "0.05"])
@@ -318,7 +318,7 @@ class CrashWindowHardeningTests(unittest.TestCase):
             "default_seats": ["s1", "s2", "s3", "s4"],
             "fallback_seats": [],
             "seats": {
-                "s1": self._cmd(p1, "gpt-6.2-astra", 10),
+                "s1": self._cmd(p1, "gpt-6.3-astra", 10),
                 "s2": self._cmd(p2, "claude-opus-5-5", 10),
                 "s3": self._cmd(p3, "deepseek-flash", 10),
                 "s4": self._cmd(p4, "gemini-4-carbon-high", 10),
@@ -333,7 +333,7 @@ class CrashWindowHardeningTests(unittest.TestCase):
         # Spawn a real live sleeper on s1 whose W1 deadline already expired (`r01-seat01-R3`)!
         h_s1 = spawn_seat(
             seat_meta=rdata["seats"][0],
-            seat_cfg={"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(self.sleeper)]},
+            seat_cfg={"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(self.sleeper)]},
             skill_root=SCRIPTS_DIR.parent,
             state_root=self.state_home,
             board_id=bid,
@@ -407,7 +407,7 @@ class CrashWindowHardeningTests(unittest.TestCase):
             "default_max_retries": 1,
             "default_seats": ["s1"],
             "fallback_seats": [],
-            "seats": {"s1": self._cmd(live_fail, "gpt-6.2-astra", 20)},
+            "seats": {"s1": self._cmd(live_fail, "gpt-6.3-astra", 20)},
         }, name="adopt.json")
         op = self._open(cfg_adopt)
         bid = op["board_id"]
@@ -417,7 +417,7 @@ class CrashWindowHardeningTests(unittest.TestCase):
         now = time.time()
         h = spawn_seat(
             seat_meta=rdata["seats"][0],
-            seat_cfg={"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(live_fail)]},
+            seat_cfg={"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(live_fail)]},
             skill_root=SCRIPTS_DIR.parent,
             state_root=self.state_home,
             board_id=bid,
@@ -441,7 +441,7 @@ class CrashWindowHardeningTests(unittest.TestCase):
             "default_max_retries": 1,
             "default_seats": ["s1"],
             "fallback_seats": [],
-            "seats": {"s1": self._cmd(self.passer, "gpt-6.2-astra", 20)},
+            "seats": {"s1": self._cmd(self.passer, "gpt-6.3-astra", 20)},
         }, name="adopt_pass.json")
         res = run_board(
             ["dispatch", bid, "--retry-failed", "--reviewers-config", str(cfg_pass), "--poll-interval", "0.05"],
@@ -504,7 +504,7 @@ class CrashWindowHardeningTests(unittest.TestCase):
 
     def test_05_legacy_round_plain_adopt_vs_retry_failed_mid_batch_resume(self) -> None:
         slow_pass = write_fake_reviewer_script(self.base / "leg_live.py", "time.sleep(1.0)\n" + PASS_BODY)
-        cfg = self._cfg({"default_seats": ["s1"], "fallback_seats": [], "seats": {"s1": self._cmd(slow_pass, "gpt-6.2-astra", 10)}})
+        cfg = self._cfg({"default_seats": ["s1"], "fallback_seats": [], "seats": {"s1": self._cmd(slow_pass, "gpt-6.3-astra", 10)}})
         op = self._open(cfg)
         bid = op["board_id"]
         rdir = Path(op["board_dir"]) / "round-01"
@@ -512,7 +512,7 @@ class CrashWindowHardeningTests(unittest.TestCase):
         rdata = json.loads(rfile.read_text(encoding="utf-8"))
         h = spawn_seat(
             seat_meta=rdata["seats"][0],
-            seat_cfg={"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(slow_pass)]},
+            seat_cfg={"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(slow_pass)]},
             skill_root=SCRIPTS_DIR.parent,
             state_root=self.state_home,
             board_id=bid,
@@ -540,7 +540,7 @@ class CrashWindowHardeningTests(unittest.TestCase):
         cfg3 = self._cfg({
             "default_seats": ["a", "b", "c"],
             "fallback_seats": [],
-            "seats": {k: self._cmd(self.passer, "gpt-6.2-astra", 10) for k in ("a", "b", "c")},
+            "seats": {k: self._cmd(self.passer, "gpt-6.3-astra", 10) for k in ("a", "b", "c")},
         }, name="leg3.json")
         op3 = self._open(cfg3, "--id", "leg-3")
         bid3 = op3["board_id"]
@@ -592,7 +592,7 @@ class CrashWindowHardeningTests(unittest.TestCase):
 
     def test_06_dual_deadlines_joined_seal_offline_retrying_and_due_retry_per_seat_recheck(self) -> None:
         # 1. `joined` interactive seat forced seal
-        cfg = self._cfg({"default_seats": ["fast"], "fallback_seats": [], "seats": {"fast": self._cmd(self.passer, "gpt-6.2-astra", 10)}})
+        cfg = self._cfg({"default_seats": ["fast"], "fallback_seats": [], "seats": {"fast": self._cmd(self.passer, "gpt-6.3-astra", 10)}})
         op = self._open(cfg, "--expect", "1", "--timeout", "1")
         bid = op["board_id"]
         run_board(["join", bid, "--as", "ghost-ext", "--model", "deepseek-flash"], state_home=self.state_home, cwd=self.repo)
@@ -634,7 +634,7 @@ class CrashWindowHardeningTests(unittest.TestCase):
             "default_seats": ["s1", "s2"],
             "fallback_seats": [],
             "seats": {
-                "s1": self._cmd(self.passer, "gpt-6.2-astra", 2),
+                "s1": self._cmd(self.passer, "gpt-6.3-astra", 2),
                 "s2": self._cmd(self.passer, "claude-opus-5-5", 10),
             },
         }, name="due_pair.json")
@@ -678,7 +678,7 @@ class CrashWindowHardeningTests(unittest.TestCase):
         self.assertEqual(len(s2_due["attempts"]), 1)
 
         # 4. Online dual-deadline jump (`r02-seat01-R6`): window earlier vs seat earlier
-        cfg_dual = self._cfg({"default_seats": ["s"], "fallback_seats": [], "seats": {"s": self._cmd(self.sleeper, "gpt-6.2-astra", 2)}}, name="dual.json")
+        cfg_dual = self._cfg({"default_seats": ["s"], "fallback_seats": [], "seats": {"s": self._cmd(self.sleeper, "gpt-6.3-astra", 2)}}, name="dual.json")
         op_d = self._open(cfg_dual, "--id", "dual-dl", "--timeout", "1")
         real_sleep = time.sleep
         overshot = {"done": False}
@@ -695,7 +695,7 @@ class CrashWindowHardeningTests(unittest.TestCase):
         self.assertEqual(self._round(op_d)["seats"][0]["failure_reason"], "deadline_timeout")
         self.assertEqual(self._round(op_d)["seal_reason"], "deadline")
 
-        cfg_sf = self._cfg({"default_seats": ["s"], "fallback_seats": [], "seats": {"s": self._cmd(self.sleeper, "gpt-6.2-astra", 1)}}, name="dual_sf.json")
+        cfg_sf = self._cfg({"default_seats": ["s"], "fallback_seats": [], "seats": {"s": self._cmd(self.sleeper, "gpt-6.3-astra", 1)}}, name="dual_sf.json")
         op_sf = self._open(cfg_sf, "--id", "dual-sf", "--timeout", "2")
         overshot["done"] = False
         with patch("rb_lib.cmd_round.time.sleep", side_effect=overshoot_once):

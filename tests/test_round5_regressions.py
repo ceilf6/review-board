@@ -61,7 +61,7 @@ class Round5RegressionTests(unittest.TestCase):
             "seats": {
                 "codex": {
                     "kind": "command",
-                    "model": "gpt-6.2-astra",
+                    "model": "gpt-6.3-astra",
                     "egress": "run_with_proxy",
                     "argv": [sys.executable, str(slow_seat)],
                 }
@@ -134,7 +134,7 @@ class Round5RegressionTests(unittest.TestCase):
         cfg.write_text(json.dumps({
             "default_seats": ["codex"],
             "fallback_seats": [],
-            "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(passer)]}},
+            "seats": {"codex": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(passer)]}},
         }), encoding="utf-8")
 
         # 1. Simulate interrupted first open: `board.pending.json` + `round-01/round.json` exist, `board.json` missing
@@ -174,7 +174,7 @@ class Round5RegressionTests(unittest.TestCase):
         cfg_wt.write_text(json.dumps({
             "default_seats": ["codex"],
             "fallback_seats": [],
-            "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(blocker)]}},
+            "seats": {"codex": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(blocker)]}},
         }), encoding="utf-8")
         o_wt = json.loads(run_board(["open", "--code", "--snapshot", "worktree", "--base", "HEAD", "--id", "wt-unconv", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_wt)], state_home=self.state_home, cwd=self.repo).stdout)
         bid_wt = o_wt["board_id"]
@@ -199,8 +199,8 @@ class Round5RegressionTests(unittest.TestCase):
         o_r = json.loads(run_board(["open", str(p_root), "--expect", "1", "--author-model", "claude-opus-5-5-high"], state_home=self.state_home, cwd=self.repo).stdout)
         self.assertNotEqual(o_s["alias"], o_r["alias"])
         # Both aliases resolve unambiguously via `join`!
-        js = run_board(["join", o_s["alias"], "--as", "b1", "--model", "gpt-6.2-astra"], state_home=self.state_home, cwd=self.repo)
-        jr = run_board(["join", o_r["alias"], "--as", "b2", "--model", "gpt-6.2-astra"], state_home=self.state_home, cwd=self.repo)
+        js = run_board(["join", o_s["alias"], "--as", "b1", "--model", "gpt-6.3-astra"], state_home=self.state_home, cwd=self.repo)
+        jr = run_board(["join", o_r["alias"], "--as", "b2", "--model", "gpt-6.3-astra"], state_home=self.state_home, cwd=self.repo)
         self.assertEqual(js.returncode, 0, js.stderr)
         self.assertEqual(jr.returncode, 0, jr.stderr)
 
@@ -323,7 +323,7 @@ class Round5RegressionTests(unittest.TestCase):
         cfg_jb.write_text(json.dumps({
             "default_seats": ["codex"],
             "fallback_seats": [],
-            "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(jb_script)]}},
+            "seats": {"codex": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(jb_script)]}},
         }), encoding="utf-8")
         o_jb = json.loads(run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "jb-both", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_jb)], state_home=self.state_home, cwd=self.repo).stdout)
         bid_jb = o_jb["board_id"]
@@ -352,7 +352,7 @@ class Round5RegressionTests(unittest.TestCase):
             "seats": {"claude": {"kind": "command", "model": "claude-opus-5-5-high", "egress": "none", "argv": [sys.executable, str(peer_pass)]}},
         }), encoding="utf-8")
         o_pr = json.loads(run_board(["open", "--code", "--base", "main", "--head", "HEAD", "--id", "self-rep-code", "--expect", "1", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_peer)], state_home=self.state_home, cwd=self.repo).stdout)
-        j_self = json.loads(run_board(["join", o_pr["board_id"], "--as", "fake-gpt", "--model", "gpt-6.2-astra"], state_home=self.state_home, cwd=self.repo).stdout)
+        j_self = json.loads(run_board(["join", o_pr["board_id"], "--as", "fake-gpt", "--model", "gpt-6.3-astra"], state_home=self.state_home, cwd=self.repo).stdout)
         run_board(["submit", "--ticket", j_self["ticket"]], state_home=self.state_home, input_text=f"## 结论: 通过\n## 快照: {o_pr['snapshot_id']}\n")
         run_board(["dispatch", o_pr["board_id"], "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
         chk_pr = json.loads(run_board(["check", o_pr["board_id"]], state_home=self.state_home, cwd=self.repo).stdout)
@@ -415,7 +415,7 @@ class Round5RegressionTests(unittest.TestCase):
             "default_seats": ["codex", "bad"],
             "fallback_seats": [],
             "seats": {
-                "codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(judger)]},
+                "codex": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(judger)]},
                 "bad": {"kind": "command", "model": "deepseek-flash", "egress": "none", "argv": [sys.executable, str(bad_md)]},
             },
         }), encoding="utf-8")

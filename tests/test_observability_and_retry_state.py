@@ -54,7 +54,7 @@ class ObservabilityAndRetryStateTests(unittest.TestCase):
         path.write_text(json.dumps(payload), encoding="utf-8")
         return path
 
-    def _cmd(self, script: Path, model: str = "gpt-6.2-astra", timeout: float = 10.0, **extra) -> dict:  # type: ignore[no-untyped-def]
+    def _cmd(self, script: Path, model: str = "gpt-6.3-astra", timeout: float = 10.0, **extra) -> dict:  # type: ignore[no-untyped-def]
         seat = {
             "kind": "command",
             "model": model,
@@ -108,7 +108,7 @@ class ObservabilityAndRetryStateTests(unittest.TestCase):
             "default_seats": ["flaky", "always_fail"],
             "fallback_seats": ["fb"],
             "seats": {
-                "flaky": self._cmd(flaky, "gpt-6.2-astra", 0.5),
+                "flaky": self._cmd(flaky, "gpt-6.3-astra", 0.5),
                 "always_fail": self._cmd(self.failer, "gemini-4-carbon-high", 4.0, max_retries=0),
                 "fb": self._cmd(self.passer, "deepseek-reasoner", 10.0),
             },
@@ -272,7 +272,7 @@ class ObservabilityAndRetryStateTests(unittest.TestCase):
             "default_seats": ["pri"],
             "fallback_seats": ["fb"],
             "seats": {
-                "pri": self._cmd(self.failer, "gpt-6.2-astra", 20.0),
+                "pri": self._cmd(self.failer, "gpt-6.3-astra", 20.0),
                 "fb": self._cmd(self.passer, "deepseek-reasoner", 2.0),
             },
         }, name="cfg_a.json")
@@ -349,7 +349,7 @@ class ObservabilityAndRetryStateTests(unittest.TestCase):
             "retry_backoff_sec": 0.2,
             "default_seats": ["s"],
             "fallback_seats": [],
-            "seats": {"s": self._cmd(flaky_orphan, "gpt-6.2-astra", 0.5)},
+            "seats": {"s": self._cmd(flaky_orphan, "gpt-6.3-astra", 0.5)},
         })
         op = self._open(cfg)
 

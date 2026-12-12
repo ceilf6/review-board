@@ -69,7 +69,7 @@ class Round8RegressionTests(unittest.TestCase):
             "fallback_seats": [],
             "rwp_script": str(rwp),
             "seats": {
-                "s1": {"kind": "command", "model": "gpt-6.2-astra", "egress": "run_with_proxy", "argv": [sys.executable, str(seat1_script)]},
+                "s1": {"kind": "command", "model": "gpt-6.3-astra", "egress": "run_with_proxy", "argv": [sys.executable, str(seat1_script)]},
                 "s2": {"kind": "command", "model": "gemini-4-carbon-high", "egress": "run_with_proxy", "argv": [sys.executable, str(seat2_script)]},
             },
         }), encoding="utf-8")
@@ -126,7 +126,7 @@ class Round8RegressionTests(unittest.TestCase):
             "fallback_seats": [],
             "rwp_script": str(rwp),
             "seats": {
-                "s1": {"kind": "command", "model": "gpt-6.2-astra", "egress": "run_with_proxy", "argv": [sys.executable, str(flaky_seat)]},
+                "s1": {"kind": "command", "model": "gpt-6.3-astra", "egress": "run_with_proxy", "argv": [sys.executable, str(flaky_seat)]},
             },
         }), encoding="utf-8")
         op2 = json.loads(run_board(

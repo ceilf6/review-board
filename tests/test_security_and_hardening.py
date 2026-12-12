@@ -55,7 +55,7 @@ class SecurityAndHardeningTests(unittest.TestCase):
         path.write_text(json.dumps(payload), encoding="utf-8")
         return path
 
-    def _cmd(self, script: Path, model: str = "gpt-6.2-astra", timeout: float = 10.0, **extra) -> dict:  # type: ignore[no-untyped-def]
+    def _cmd(self, script: Path, model: str = "gpt-6.3-astra", timeout: float = 10.0, **extra) -> dict:  # type: ignore[no-untyped-def]
         seat = {"kind": "command", "model": model, "egress": "none", "argv": [sys.executable, str(script)], "timeout_sec": timeout}
         seat.update(extra)
         return seat
@@ -113,7 +113,7 @@ class SecurityAndHardeningTests(unittest.TestCase):
             "seats": {
                 "badbin": {
                     "kind": "command",
-                    "model": "gpt-6.2-astra",
+                    "model": "gpt-6.3-astra",
                     "egress": "none",
                     "argv": [str(self.base / f"missing-{secret_val}-bin")],
                     "env": {"APP_PASSWORD": secret_val},
@@ -140,7 +140,7 @@ class SecurityAndHardeningTests(unittest.TestCase):
         cfg_dl = self._cfg({
             "default_seats": ["s"],
             "fallback_seats": [],
-            "seats": {"s": self._cmd(corrupt_hang, "gpt-6.2-astra", 30, env={"APP_PASSWORD": secret_val, "STAGE_ROOT": str(self.state_home)})},
+            "seats": {"s": self._cmd(corrupt_hang, "gpt-6.3-astra", 30, env={"APP_PASSWORD": secret_val, "STAGE_ROOT": str(self.state_home)})},
         }, name="dl_corrupt.json")
         op_dl = self._open(cfg_dl, "--id", "dl-corrupt", "--timeout", "1")
         run_board(["dispatch", op_dl["board_id"], "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
@@ -167,7 +167,7 @@ class SecurityAndHardeningTests(unittest.TestCase):
             "default_max_retries": 1,
             "default_seats": ["s"],
             "fallback_seats": [],
-            "seats": {"s": self._cmd(part_corrupt, "gpt-6.2-astra", 10, env={"APP_PASSWORD": secret_val, "STAGE_ROOT": str(self.state_home)})},
+            "seats": {"s": self._cmd(part_corrupt, "gpt-6.3-astra", 10, env={"APP_PASSWORD": secret_val, "STAGE_ROOT": str(self.state_home)})},
         }, name="part_corrupt.json")
         op_p = self._open(cfg_part, "--id", "part-keep")
         run_board(["dispatch", op_p["board_id"], "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
@@ -179,7 +179,7 @@ class SecurityAndHardeningTests(unittest.TestCase):
         self.assertNotIn(secret_val, (Path(op_p["board_dir"]) / "round-01/round.json").read_text(encoding="utf-8"))
 
         # `r04-seat01-R4` & `r03-seat01-R5`: `.quarantined` while `round.json` still `running` + restored `.redact.json` never re-consumes `.part`
-        cfg_q = self._cfg({"default_seats": ["s"], "fallback_seats": [], "seats": {"s": self._cmd(self.passer, "gpt-6.2-astra", 10)}}, name="q.json")
+        cfg_q = self._cfg({"default_seats": ["s"], "fallback_seats": [], "seats": {"s": self._cmd(self.passer, "gpt-6.3-astra", 10)}}, name="q.json")
         op_q = self._open(cfg_q, "--id", "quar-idem")
         bid_q = op_q["board_id"]
         rdir_q = Path(op_q["board_dir"]) / "round-01"
@@ -253,7 +253,7 @@ class SecurityAndHardeningTests(unittest.TestCase):
         (ignored_sub / "secret.txt").unlink()
 
         # Raw integer `alive_lock_fd` (`os.fstat -> EBADF`) AND `f_egress` closed when `open(request.md)` or lock fails
-        cfg = self._cfg({"default_seats": ["s"], "fallback_seats": [], "seats": {"s": self._cmd(self.passer, "gpt-6.2-astra", 5)}})
+        cfg = self._cfg({"default_seats": ["s"], "fallback_seats": [], "seats": {"s": self._cmd(self.passer, "gpt-6.3-astra", 5)}})
         op = self._open(cfg)
         bid = op["board_id"]
         rdir = Path(op["board_dir"]) / "round-01"
@@ -285,7 +285,7 @@ class SecurityAndHardeningTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 spawn_seat(
                     seat_meta=dict(rdata["seats"][0]),
-                    seat_cfg={"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(self.passer)]},
+                    seat_cfg={"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(self.passer)]},
                     skill_root=SCRIPTS_DIR.parent,
                     state_root=self.state_home,
                     board_id=bid,
@@ -307,7 +307,7 @@ class SecurityAndHardeningTests(unittest.TestCase):
             with self.assertRaises(OSError) as cm2:
                 spawn_seat(
                     seat_meta=dict(rdata["seats"][0]),
-                    seat_cfg={"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(self.passer)]},
+                    seat_cfg={"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(self.passer)]},
                     skill_root=SCRIPTS_DIR.parent,
                     state_root=self.state_home,
                     board_id=bid,

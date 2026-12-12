@@ -85,7 +85,7 @@ subprocess.run([{sys.executable!r}, {str(BOARD_PY)!r}, 'collect', bid], env=env,
                 "open",
                 "site/sessions/plans/2026-11-28-theme-switching.md",
                 "--author-cli", "codex",
-                "--author-model", "gpt-6.2-astra",
+                "--author-model", "gpt-6.3-astra",
                 "--author-session", session_uuid,
                 "--reviewers-config", str(cfg),
             ],
@@ -142,7 +142,7 @@ subprocess.run([{sys.executable!r}, {str(BOARD_PY)!r}, 'collect', bid], env=env,
             "seats": {
                 "codex": {
                     "kind": "command",
-                    "model": "gpt-6.2-astra",
+                    "model": "gpt-6.3-astra",
                     "egress": "run_with_proxy",
                     "argv": [sys.executable, str(never_cli)],
                 }
@@ -191,7 +191,7 @@ subprocess.run([{sys.executable!r}, {str(BOARD_PY)!r}, 'collect', bid], env=env,
             "default_seats": ["codex"],
             "default_max_retries": 0,
             "fallback_seats": [],
-            "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "run_with_proxy", "argv": [sys.executable, str(never_cli)]}},
+            "seats": {"codex": {"kind": "command", "model": "gpt-6.3-astra", "egress": "run_with_proxy", "argv": [sys.executable, str(never_cli)]}},
         }), encoding="utf-8")
 
         mmdb_bytes = mod.build_test_mmdb([("198.51.100.0/24", 16509, "Amazon.com, Inc. Datacenter")])
@@ -286,7 +286,7 @@ open(out_file, 'w', encoding='utf-8').write(f'## 结论: 通过\\n## 快照: {{s
             "default_seats": ["codex"],
             "default_max_retries": 0,
             "fallback_seats": [],
-            "seats": {"codex": {"kind": "codex", "cli": str(fake_codex), "model": "gpt-6.2-astra", "egress": "run_with_proxy"}},
+            "seats": {"codex": {"kind": "codex", "cli": str(fake_codex), "model": "gpt-6.3-astra", "egress": "run_with_proxy"}},
         }), encoding="utf-8")
 
         o = json.loads(run_board(
@@ -386,7 +386,7 @@ print(json.dumps({{'status': 'SUCCESS', 'structured_output': {{'verdict': '通�
             "default_max_retries": 0,
             "fallback_seats": [],
             "seats": {
-                "codex_s": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(codex_first)]},
+                "codex_s": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(codex_first)]},
                 "agy_s": {"kind": "agy", "cli": str(agy_inspector), "model": "gemini-4-carbon-high", "egress": "none", "format": "agy-json"},
             },
         }), encoding="utf-8")
@@ -450,7 +450,7 @@ print(f'## 结论: 通过\\n## 快照: {snap}')
             "default_max_retries": 0,
             "fallback_seats": ["dsh"],
             "seats": {
-                "codex_429": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(rate_limited)]},
+                "codex_429": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(rate_limited)]},
                 "dsh": {"kind": "dsh", "cli": str(dsh_fallback), "model": "deepseek-flash", "egress": "none"},
             },
         }), encoding="utf-8")

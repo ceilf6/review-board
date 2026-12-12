@@ -115,7 +115,7 @@ class AutoRetryDispatchTests(unittest.TestCase):
             "default_seats": ["slow", "fast"],
             "fallback_seats": ["fb"],
             "seats": {
-                "slow": self._cmd(once_slow, "gpt-6.2-astra", 1),
+                "slow": self._cmd(once_slow, "gpt-6.3-astra", 1),
                 "fast": self._cmd(self.passer, "gemini-4-carbon-high", 5),
                 "fb": self._cmd(self.passer, "deepseek-flash", 5),
             },
@@ -137,7 +137,7 @@ class AutoRetryDispatchTests(unittest.TestCase):
             "default_max_retries": 1,
             "default_seats": ["bad"],
             "fallback_seats": ["fb"],
-            "seats": {"bad": self._cmd(self.failer, "gpt-6.2-astra", 5), "fb": self._cmd(self.passer, "deepseek-flash", 5)},
+            "seats": {"bad": self._cmd(self.failer, "gpt-6.3-astra", 5), "fb": self._cmd(self.passer, "deepseek-flash", 5)},
         })
         op = self._open(cfg)
         self._dispatch(op["board_id"])
@@ -151,7 +151,7 @@ class AutoRetryDispatchTests(unittest.TestCase):
             "default_max_retries": 1,
             "default_seats": ["bad"],
             "fallback_seats": [],
-            "seats": {"bad": self._cmd(self.failer, "gpt-6.2-astra", 5)},
+            "seats": {"bad": self._cmd(self.failer, "gpt-6.3-astra", 5)},
         }, name="nofb.json")
         op2 = json.loads(run_board(
             ["open", PLAN, "--id", "all-failed", "--author-cli", "claude", "--author-model", "claude-opus-5-5", "--reviewers-config", str(cfg_nofb)],
@@ -169,7 +169,7 @@ class AutoRetryDispatchTests(unittest.TestCase):
             "default_max_retries": 1,
             "default_seats": ["slow"],
             "fallback_seats": ["fb"],
-            "seats": {"slow": self._cmd(self.sleeper, "gpt-6.2-astra", 2), "fb": self._cmd(self.passer, "deepseek-flash", 5)},
+            "seats": {"slow": self._cmd(self.sleeper, "gpt-6.3-astra", 2), "fb": self._cmd(self.passer, "deepseek-flash", 5)},
         })
         op = self._open(cfg, "--timeout", "3")
         self._dispatch(op["board_id"])
@@ -191,7 +191,7 @@ class AutoRetryDispatchTests(unittest.TestCase):
             "default_max_retries": 0,
             "default_seats": ["bad"],
             "fallback_seats": ["fb"],
-            "seats": {"bad": self._cmd(self.failer, "gpt-6.2-astra", 1), "fb": self._cmd(self.passer, "deepseek-flash", 5)},
+            "seats": {"bad": self._cmd(self.failer, "gpt-6.3-astra", 1), "fb": self._cmd(self.passer, "deepseek-flash", 5)},
         })
         op = self._open(cfg, "--timeout", "3")
         self._dispatch(op["board_id"])
@@ -227,7 +227,7 @@ class AutoRetryDispatchTests(unittest.TestCase):
             "default_seats": ["jittery"],
             "fallback_seats": ["fb"],
             "seats": {
-                "jittery": {**self._cmd(self.passer, "gpt-6.2-astra", 5), "egress": "run_with_proxy"},
+                "jittery": {**self._cmd(self.passer, "gpt-6.3-astra", 5), "egress": "run_with_proxy"},
                 "fb": self._cmd(self.passer, "deepseek-flash", 5),
             },
         })
@@ -261,7 +261,7 @@ class AutoRetryDispatchTests(unittest.TestCase):
             "default_seats": ["rejected"],
             "fallback_seats": ["fb"],
             "seats": {
-                "rejected": {**self._cmd(self.passer, "gpt-6.2-astra", 5), "egress": "run_with_proxy"},
+                "rejected": {**self._cmd(self.passer, "gpt-6.3-astra", 5), "egress": "run_with_proxy"},
                 "fb": self._cmd(self.passer, "deepseek-flash", 5),
             },
         })
@@ -286,7 +286,7 @@ class AutoRetryDispatchTests(unittest.TestCase):
             "default_seats": ["bad"],
             "fallback_seats": ["fb_slow", "fb_quick"],
             "seats": {
-                "bad": self._cmd(self.failer, "gpt-6.2-astra", 1),
+                "bad": self._cmd(self.failer, "gpt-6.3-astra", 1),
                 "fb_slow": self._cmd(self.passer, "deepseek-flash", 60),
                 "fb_quick": self._cmd(self.passer, "gemini-4-carbon-high", 1),
             },
@@ -320,7 +320,7 @@ class AutoRetryDispatchTests(unittest.TestCase):
             "default_max_retries": 0,
             "default_seats": ["slow"],
             "fallback_seats": [],
-            "seats": {"slow": self._cmd(self.sleeper, "gpt-6.2-astra", 30)},
+            "seats": {"slow": self._cmd(self.sleeper, "gpt-6.3-astra", 30)},
         })
         op = self._open(cfg, "--timeout", "1")
         self._dispatch(op["board_id"])
@@ -342,7 +342,7 @@ class AutoRetryDispatchTests(unittest.TestCase):
             "seats": {
                 "s": {
                     "kind": "command",
-                    "model": "gpt-6.2-astra",
+                    "model": "gpt-6.3-astra",
                     "egress": "none",
                     "argv": ["rb-fake-reviewer"],
                     "env": {"PATH": f"{bindir}:{os.environ.get('PATH', '')}"},
@@ -357,7 +357,7 @@ class AutoRetryDispatchTests(unittest.TestCase):
         self.assertNotIn("non_retryable", seat)
 
     def test_retry_failed_clears_stale_non_retryable(self) -> None:
-        ghost = {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [str(self.base / "no-such-binary")], "timeout_sec": 5}
+        ghost = {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [str(self.base / "no-such-binary")], "timeout_sec": 5}
         cfg = self._cfg({"default_max_retries": 1, "default_seats": ["s"], "fallback_seats": [], "seats": {"s": ghost}})
         op = self._open(cfg)
         self._dispatch(op["board_id"])
@@ -372,7 +372,7 @@ class AutoRetryDispatchTests(unittest.TestCase):
             "default_max_retries": 1,
             "default_seats": ["s"],
             "fallback_seats": [],
-            "seats": {"s": self._cmd(once_slow, "gpt-6.2-astra", 1)},
+            "seats": {"s": self._cmd(once_slow, "gpt-6.3-astra", 1)},
         }, name="recovered.json")
         self._dispatch(op["board_id"], "--retry-failed", "--reviewers-config", str(cfg_b))
         seat = self._round(op)["seats"][0]
@@ -385,7 +385,7 @@ class AutoRetryDispatchTests(unittest.TestCase):
             "default_seats": ["ghost"],
             "fallback_seats": ["fb"],
             "seats": {
-                "ghost": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [str(self.base / "no-such-binary")], "timeout_sec": 5},
+                "ghost": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [str(self.base / "no-such-binary")], "timeout_sec": 5},
                 "fb": self._cmd(self.passer, "deepseek-flash", 5),
             },
         })
@@ -399,7 +399,7 @@ class AutoRetryDispatchTests(unittest.TestCase):
         self.assertEqual(rdata["seats"][1]["status"], "done")
 
     def test_missing_seat_config_records_cfgerr_attempt_and_falls_back_once(self) -> None:
-        seats = {"gone": self._cmd(self.passer, "gpt-6.2-astra", 5), "fb": self._cmd(self.passer, "deepseek-flash", 5)}
+        seats = {"gone": self._cmd(self.passer, "gpt-6.3-astra", 5), "fb": self._cmd(self.passer, "deepseek-flash", 5)}
         cfg = self._cfg({"default_max_retries": 1, "default_seats": ["gone"], "fallback_seats": ["fb"], "seats": seats})
         cfg_b = self._cfg({"default_max_retries": 1, "default_seats": ["fb"], "fallback_seats": ["fb"], "seats": {"fb": seats["fb"]}}, name="b.json")
         op = self._open(cfg)
@@ -412,7 +412,7 @@ class AutoRetryDispatchTests(unittest.TestCase):
         self.assertEqual(rdata["seats"][1]["status"], "done")
 
     def test_persisted_backoff_is_honoured_after_crash(self) -> None:
-        cfg = self._cfg({"default_max_retries": 1, "default_seats": ["s"], "fallback_seats": [], "seats": {"s": self._cmd(self.passer, "gpt-6.2-astra", 5)}})
+        cfg = self._cfg({"default_max_retries": 1, "default_seats": ["s"], "fallback_seats": [], "seats": {"s": self._cmd(self.passer, "gpt-6.3-astra", 5)}})
         op = self._open(cfg)
         rfile = Path(op["board_dir"]) / "round-01/round.json"
         rdata = json.loads(rfile.read_text(encoding="utf-8"))
@@ -436,7 +436,7 @@ class AutoRetryDispatchTests(unittest.TestCase):
         self.assertEqual(seat["auto_retries_used"], 1)
 
     def test_retry_failed_resets_auto_retry_budget(self) -> None:
-        cfg = self._cfg({"default_max_retries": 1, "default_seats": ["bad"], "fallback_seats": [], "seats": {"bad": self._cmd(self.failer, "gpt-6.2-astra", 5)}})
+        cfg = self._cfg({"default_max_retries": 1, "default_seats": ["bad"], "fallback_seats": [], "seats": {"bad": self._cmd(self.failer, "gpt-6.3-astra", 5)}})
         op = self._open(cfg)
         self._dispatch(op["board_id"])
         self.assertEqual(len(self._round(op)["seats"][0]["attempts"]), 2)
@@ -446,7 +446,7 @@ class AutoRetryDispatchTests(unittest.TestCase):
         self.assertEqual(seat["auto_retries_used"], 1)
 
     def test_interrupt_before_fork_with_empty_alive_lock_is_relaunched_not_counted(self) -> None:
-        cfg = self._cfg({"default_max_retries": 0, "default_seats": ["s"], "fallback_seats": [], "seats": {"s": self._cmd(self.passer, "gpt-6.2-astra", 5)}})
+        cfg = self._cfg({"default_max_retries": 0, "default_seats": ["s"], "fallback_seats": [], "seats": {"s": self._cmd(self.passer, "gpt-6.3-astra", 5)}})
         op = self._open(cfg)
 
         def lock_then_crash(path):  # type: ignore[no-untyped-def]

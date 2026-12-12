@@ -94,7 +94,7 @@ class ReviewBoardCoreAcceptanceTests(unittest.TestCase):
             "default_max_retries": 0,
             "fallback_seats": [],
             "seats": {
-                "s1": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(sleeper)]},
+                "s1": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(sleeper)]},
                 "s2": {"kind": "command", "model": "gemini-4-carbon-high", "egress": "none", "argv": [sys.executable, str(sleeper)]},
             },
         }), encoding="utf-8")
@@ -149,7 +149,7 @@ print(f"## 结论: 通过\\n## 快照: {snap}\\n")
             "default_max_retries": 0,
             "fallback_seats": [],
             "seats": {
-                "s1": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(fast_pass)]},
+                "s1": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(fast_pass)]},
             },
         }), encoding="utf-8")
 
@@ -225,8 +225,8 @@ print(f"## 结论: 通过\\n## 快照: {snap}\\n")
         self.assertIn(o_b["board_id"], ambig.stderr)
 
         # Joining from third_dir via each board_id (or repo_name:alias) hits each exact board
-        j_a = json.loads(run_board(["join", o_a["board_id"], "--as", "rev-a", "--model", "gpt-6.2-astra"], state_home=self.state_home, cwd=third_dir).stdout)
-        j_b = json.loads(run_board(["join", "repo_b:pr-65", "--as", "rev-b", "--model", "gpt-6.2-astra"], state_home=self.state_home, cwd=third_dir).stdout)
+        j_a = json.loads(run_board(["join", o_a["board_id"], "--as", "rev-a", "--model", "gpt-6.3-astra"], state_home=self.state_home, cwd=third_dir).stdout)
+        j_b = json.loads(run_board(["join", "repo_b:pr-65", "--as", "rev-b", "--model", "gpt-6.3-astra"], state_home=self.state_home, cwd=third_dir).stdout)
         self.assertEqual(j_a["snapshot_id"], o_a["snapshot_id"])
         self.assertEqual(j_b["snapshot_id"], o_b["snapshot_id"])
 
@@ -250,7 +250,7 @@ print(f"## 结论: 通过\\n## 快照: {snap}\\n")
             "default_seats": ["codex"],
             "default_max_retries": 0,
             "fallback_seats": [],
-            "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(passer)]}},
+            "seats": {"codex": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(passer)]}},
         }), encoding="utf-8")
 
         o = json.loads(run_board(["open", "--code", "--base", "main", "--head", "HEAD", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)], state_home=self.state_home, cwd=self.repo).stdout)
@@ -283,7 +283,7 @@ print(f"## 结论: 请求修改\\n## 快照: {snap}\\n\\n### [R1] 缺少边界�
             "default_seats": ["codex"],
             "default_max_retries": 0,
             "fallback_seats": [],
-            "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(passer)]}},
+            "seats": {"codex": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(passer)]}},
         }), encoding="utf-8")
 
         o1 = json.loads(run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg), "--expect", "1", "--timeout", "1"], state_home=self.state_home, cwd=self.repo).stdout)
@@ -338,7 +338,7 @@ print(f"## 结论: 请求修改\\n## 快照: {snap}\\n\\n### [R1] 极端旧浏�
             "default_seats": ["codex"],
             "default_max_retries": 0,
             "fallback_seats": [],
-            "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(reviewer)]}},
+            "seats": {"codex": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(reviewer)]}},
         }), encoding="utf-8")
 
         o = json.loads(run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)], state_home=self.state_home, cwd=self.repo).stdout)
@@ -427,7 +427,7 @@ print(f"## 结论: 请求修改\\n## 快照: {snap}\\n\\n### [R1] 极端旧浏�
             "default_max_retries": 0,
             "fallback_seats": [],
             "seats": {
-                "killed": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(crash_seat)]},
+                "killed": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(crash_seat)]},
                 "empty": {"kind": "command", "model": "deepseek-flash", "egress": "none", "argv": [sys.executable, str(empty_seat)]},
                 "clean": {"kind": "command", "model": "gemini-4-carbon-high", "egress": "none", "argv": [sys.executable, str(clean_seat)]},
             },
@@ -536,7 +536,7 @@ print(json.dumps(env, ensure_ascii=False))
             "default_seats": ["codex"],
             "default_max_retries": 0,
             "fallback_seats": [],
-            "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(passer)]}},
+            "seats": {"codex": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(passer)]}},
         }), encoding="utf-8")
 
         o = json.loads(run_board(
@@ -659,14 +659,14 @@ print("\\n".join(lines))
             "default_seats": ["codex"],
             "default_max_retries": 0,
             "fallback_seats": [],
-            "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(r1_script)]}},
+            "seats": {"codex": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(r1_script)]}},
         }), encoding="utf-8")
         cfg2 = self.base / "cfg17_2.json"
         cfg2.write_text(json.dumps({
             "default_seats": ["codex"],
             "default_max_retries": 0,
             "fallback_seats": [],
-            "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(r2_script)]}},
+            "seats": {"codex": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(r2_script)]}},
         }), encoding="utf-8")
 
         # Round 1: mark item as 不触达 -> freezes as D1

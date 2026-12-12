@@ -48,7 +48,7 @@ class Round4RegressionTests(unittest.TestCase):
             "default_seats": ["codex"],
             "default_max_retries": 0,
             "fallback_seats": [],
-            "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(passer)]}},
+            "seats": {"codex": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(passer)]}},
         }), encoding="utf-8")
 
         # 1. Round 1 with nonexistent base -> fails and leaves no orphan board dir or registry entry
@@ -143,7 +143,7 @@ class Round4RegressionTests(unittest.TestCase):
             "default_seats": ["codex"],
             "default_max_retries": 0,
             "fallback_seats": [],
-            "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(passer)]}},
+            "seats": {"codex": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(passer)]}},
         }), encoding="utf-8")
 
         o = json.loads(run_board(["open", "--code", "--base", "main", "--head", "HEAD", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)], state_home=self.state_home, cwd=self.repo).stdout)
@@ -174,7 +174,7 @@ class Round4RegressionTests(unittest.TestCase):
         override_f.write_text(json.dumps({"seats": {"codex": {"rwp_script": "/custom/rwp.sh"}}}), encoding="utf-8")
         merged = load_reviewers_config(BOARD_PY.parent.parent, self.state_home, override_f)
         self.assertEqual(merged["seats"]["codex"]["kind"], "codex")
-        self.assertEqual(merged["seats"]["codex"]["model"], "gpt-6.2-astra")
+        self.assertEqual(merged["seats"]["codex"]["model"], "gpt-6.3-astra")
         self.assertEqual(merged["seats"]["codex"]["rwp_script"], "/custom/rwp.sh")
 
         # IPv6 public literal caught; exempt IPv6s pass
@@ -203,7 +203,7 @@ class Round4RegressionTests(unittest.TestCase):
             "default_seats": ["codex"],
             "default_max_retries": 0,
             "fallback_seats": [],
-            "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(blocker)]}},
+            "seats": {"codex": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(blocker)]}},
         }), encoding="utf-8")
         o1 = json.loads(run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "j-guard", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_r1)], state_home=self.state_home, cwd=self.repo).stdout)
         bid = o1["board_id"]
@@ -225,7 +225,7 @@ class Round4RegressionTests(unittest.TestCase):
             "default_seats": ["codex"],
             "default_max_retries": 0,
             "fallback_seats": [],
-            "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(judger)]}},
+            "seats": {"codex": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(judger)]}},
         }), encoding="utf-8")
         run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "j-guard", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_r2)], state_home=self.state_home, cwd=self.repo)
         run_board(["dispatch", bid, "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
@@ -256,7 +256,7 @@ class Round4RegressionTests(unittest.TestCase):
         }), encoding="utf-8")
 
         o = json.loads(run_board(
-            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "crash-rec", "--expect", "1", "--author-cli", "codex", "--author-session", "th-1", "--author-model", "gpt-6.2-astra", "--reviewers-config", str(cfg)],
+            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "crash-rec", "--expect", "1", "--author-cli", "codex", "--author-session", "th-1", "--author-model", "gpt-6.3-astra", "--reviewers-config", str(cfg)],
             state_home=self.state_home,
             cwd=self.repo,
         ).stdout)
@@ -349,7 +349,7 @@ class Round4RegressionTests(unittest.TestCase):
                 "default_seats": ["codex"],
                 "default_max_retries": 0,
                 "fallback_seats": [],
-                "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(passer)]}},
+                "seats": {"codex": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(passer)]}},
             }), encoding="utf-8")
 
             o = json.loads(run_board(
@@ -409,7 +409,7 @@ class Round4RegressionTests(unittest.TestCase):
             "default_seats": ["codex"],
             "default_max_retries": 0,
             "fallback_seats": [],
-            "seats": {"codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(stubborn)]}},
+            "seats": {"codex": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(stubborn)]}},
         }), encoding="utf-8")
         o_st = json.loads(run_board(
             ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "stubborn-b", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_stub)],
@@ -453,7 +453,7 @@ class Round4RegressionTests(unittest.TestCase):
             "default_max_retries": 0,
             "fallback_seats": ["dsh"],
             "seats": {
-                "codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(noisy_passer)]},
+                "codex": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(noisy_passer)]},
                 "dsh": {"kind": "command", "model": "deepseek-flash", "egress": "none", "argv": [sys.executable, str(fb_passer)]},
             },
         }), encoding="utf-8")

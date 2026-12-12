@@ -98,7 +98,7 @@ class SchedulingPureFunctionTests(unittest.TestCase):
         agy_cfg = {"kind": "command", "cli": "/opt/tools/agy", "model": "claude-opus-5-5"}
         self.assertTrue(is_same_origin_seat("x", agy_cfg, author_cli="agy", author_vendor="google"))
         self.assertTrue(is_same_origin_seat("x", {"model": "gemini-4-carbon-high"}, author_cli="", author_vendor="google"))
-        self.assertFalse(is_same_origin_seat("x", {"kind": "command", "model": "gpt-6.2-astra"}, author_cli="command", author_vendor="unknown"))
+        self.assertFalse(is_same_origin_seat("x", {"kind": "command", "model": "gpt-6.3-astra"}, author_cli="command", author_vendor="unknown"))
 
     def test_auto_round_budget_default_config(self) -> None:
         prim, fb, _ = select_round_seats(self.default_cfg, explicit_seats=None, no_fallback=False, author_cli="claude", author_vendor="anthropic")
@@ -241,7 +241,7 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
             "default_seats": ["slow", "fast"],
             "fallback_seats": ["fb"],
             "seats": {
-                "slow": self._cmd(self.sleeper, "gpt-6.2-astra", 1),
+                "slow": self._cmd(self.sleeper, "gpt-6.3-astra", 1),
                 "fast": self._cmd(self.passer, "gemini-4-carbon-high", 5),
                 "fb": self._cmd(self.passer, "deepseek-flash", 5),
             },
@@ -270,7 +270,7 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
             "default_seats": ["slow", "fast"],
             "fallback_seats": ["fb"],
             "seats": {
-                "slow": self._cmd(self.sleeper, "gpt-6.2-astra", 1),
+                "slow": self._cmd(self.sleeper, "gpt-6.3-astra", 1),
                 "fast": self._cmd(self.passer, "gemini-4-carbon-high", 900),
                 "fb": self._cmd(self.passer, "deepseek-flash", 30),
             },
@@ -293,7 +293,7 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
         self.assertEqual(rdata["seal_reason"], "all_seats_terminal")
 
     def test_missing_expected_external_seals_with_deadline_reason(self) -> None:
-        cfg = self._cfg("cfg.json", {"default_seats": ["fast"], "fallback_seats": [], "seats": {"fast": self._cmd(self.passer, "gpt-6.2-astra", 5)}})
+        cfg = self._cfg("cfg.json", {"default_seats": ["fast"], "fallback_seats": [], "seats": {"fast": self._cmd(self.passer, "gpt-6.3-astra", 5)}})
         op = self._open(cfg, "--expect", "1", "--timeout", "1")
         res = run_board(["dispatch", op["board_id"], "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
         self.assertEqual(res.returncode, 0, res.stderr)
@@ -343,12 +343,12 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
         key_file = self.base / "dsh_key"
         key_file.write_text(dsh_secret + "\n", encoding="utf-8")
         seats_a = {
-            "echo": self._cmd(echo_env, "gpt-6.2-astra", 30, env={"SEAT_FIXTURE_VALUE": cfg_secret}),
+            "echo": self._cmd(echo_env, "gpt-6.3-astra", 30, env={"SEAT_FIXTURE_VALUE": cfg_secret}),
             "dsh": {"kind": "dsh", "cli": str(dsh_echo), "model": "deepseek-flash", "egress": "none", "timeout_sec": 30},
         }
         cfg_a = self._cfg("cfg_a.json", {"default_seats": ["echo", "dsh"], "fallback_seats": [], "seats": seats_a})
         seats_b = dict(seats_a)
-        seats_b["echo"] = self._cmd(echo_env, "gpt-6.2-astra", 30)
+        seats_b["echo"] = self._cmd(echo_env, "gpt-6.3-astra", 30)
         cfg_b = self._cfg("cfg_b.json", {"default_seats": ["echo", "dsh"], "fallback_seats": [], "seats": seats_b})
         op = self._open(cfg_a)
         env_patch = {"RB_FIXTURE_TOKEN": inherited_secret, "REVIEW_BOARD_DSH_KEY_FILE": str(key_file)}
@@ -374,7 +374,7 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
         self.assertIn("<REDACTED>", rdata["seats"][1]["stderr_tail"])
 
     def test_live_orphan_reentry_past_seat_deadline_times_out_from_original_start(self) -> None:
-        cfg = self._cfg("cfg.json", {"default_seats": ["slow"], "fallback_seats": [], "seats": {"slow": self._cmd(self.sleeper, "gpt-6.2-astra", 1)}})
+        cfg = self._cfg("cfg.json", {"default_seats": ["slow"], "fallback_seats": [], "seats": {"slow": self._cmd(self.sleeper, "gpt-6.3-astra", 1)}})
         op = self._open(cfg)
         self._dispatch_crash_after_spawn(op["board_id"], cfg)
         time.sleep(2.0)
@@ -395,7 +395,7 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
             "    open(m, 'w').write('1'); time.sleep(30)\n"
             + PASS_BODY,
         )
-        cfg = self._cfg("cfg.json", {"default_seats": ["s"], "fallback_seats": [], "seats": {"s": self._cmd(once_slow, "gpt-6.2-astra", 30)}})
+        cfg = self._cfg("cfg.json", {"default_seats": ["s"], "fallback_seats": [], "seats": {"s": self._cmd(once_slow, "gpt-6.3-astra", 30)}})
         op = self._open(cfg, "--timeout", "4")
         self._dispatch_crash_after_spawn(op["board_id"], cfg)
         time.sleep(4.3)
@@ -408,7 +408,7 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
 
     def test_retry_failed_rebinds_unexpired_live_orphan_to_new_window(self) -> None:
         slow_pass = write_fake_reviewer_script(self.base / "slow_pass.py", "time.sleep(1.5)\n" + PASS_BODY)
-        cfg = self._cfg("cfg.json", {"default_seats": ["s"], "fallback_seats": [], "seats": {"s": self._cmd(slow_pass, "gpt-6.2-astra", 30)}})
+        cfg = self._cfg("cfg.json", {"default_seats": ["s"], "fallback_seats": [], "seats": {"s": self._cmd(slow_pass, "gpt-6.3-astra", 30)}})
         op = self._open(cfg)
         self._dispatch_crash_after_spawn(op["board_id"], cfg)
         before = self._round(op)["seats"][0]["attempt_round_deadline_epoch"]
@@ -422,9 +422,9 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
         self.assertGreater(seat["attempt_round_deadline_epoch"], before)
 
     def test_offline_expired_window_routes_join_and_submit_to_late(self) -> None:
-        cfg = self._cfg("cfg.json", {"default_seats": ["fast"], "fallback_seats": [], "seats": {"fast": self._cmd(self.passer, "gpt-6.2-astra", 5)}})
+        cfg = self._cfg("cfg.json", {"default_seats": ["fast"], "fallback_seats": [], "seats": {"fast": self._cmd(self.passer, "gpt-6.3-astra", 5)}})
         op = self._open(cfg, "--expect", "1")
-        j1 = run_board(["join", op["board_id"], "--as", "early", "--model", "gpt-6.2-astra"], state_home=self.state_home, cwd=self.repo)
+        j1 = run_board(["join", op["board_id"], "--as", "early", "--model", "gpt-6.3-astra"], state_home=self.state_home, cwd=self.repo)
         self.assertEqual(json.loads(j1.stdout)["mode"], "active_round")
         rdata = self._round(op)
         now = time.time()
@@ -444,7 +444,7 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
         cfg = self._cfg("cfg.json", {
             "default_seats": ["bad"],
             "fallback_seats": ["fb"],
-            "seats": {"bad": self._cmd(failer, "gpt-6.2-astra", 5), "fb": self._cmd(self.passer, "deepseek-flash", 900)},
+            "seats": {"bad": self._cmd(failer, "gpt-6.3-astra", 5), "fb": self._cmd(self.passer, "deepseek-flash", 900)},
         })
         op = self._open(cfg)
         rdata = self._round(op)
@@ -469,7 +469,7 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
 
     def test_reentry_with_larger_timeout_accepts_orphan_finishing_between_deadlines(self) -> None:
         slow_pass = write_fake_reviewer_script(self.base / "slow_pass.py", "time.sleep(3)\n" + PASS_BODY)
-        cfg = self._cfg("cfg.json", {"default_seats": ["s"], "fallback_seats": [], "seats": {"s": self._cmd(slow_pass, "gpt-6.2-astra", 30)}})
+        cfg = self._cfg("cfg.json", {"default_seats": ["s"], "fallback_seats": [], "seats": {"s": self._cmd(slow_pass, "gpt-6.3-astra", 30)}})
         op = self._open(cfg, "--timeout", "2")
         self._dispatch_crash_after_spawn(op["board_id"], cfg)
         res = run_board(["dispatch", op["board_id"], "--timeout", "10", "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
@@ -485,7 +485,7 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
             "default_seats": ["a", "b"],
             "fallback_seats": ["fb"],
             "seats": {
-                "a": self._cmd(self.sleeper, "gpt-6.2-astra", 30),
+                "a": self._cmd(self.sleeper, "gpt-6.3-astra", 30),
                 "b": self._cmd(self.passer, "gemini-4-carbon-high", 30),
                 "fb": self._cmd(self.passer, "deepseek-flash", 1),
             },
@@ -503,7 +503,7 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
         self.assertNotIn("fallback_skipped", rdata)
 
     def test_retry_failed_relaunch_failure_still_triggers_fallback(self) -> None:
-        seats = {"s": self._cmd(self.sleeper, "gpt-6.2-astra", 1), "fb": self._cmd(self.passer, "deepseek-flash", 5)}
+        seats = {"s": self._cmd(self.sleeper, "gpt-6.3-astra", 1), "fb": self._cmd(self.passer, "deepseek-flash", 5)}
         cfg = self._cfg("cfg.json", {"default_seats": ["s"], "fallback_seats": ["fb"], "seats": seats})
         cfg_without_primary = self._cfg("cfg_b.json", {"default_seats": ["fb"], "fallback_seats": ["fb"], "seats": {"fb": seats["fb"]}})
         op = self._open(cfg)
@@ -522,7 +522,7 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
 
     def test_stdout_only_failure_diagnostics_reach_stderr_tail(self) -> None:
         stdout_fail = write_fake_reviewer_script(self.base / "stdout_fail.py", "print('Error: max turns reached'); sys.exit(1)\n")
-        cfg = self._cfg("cfg.json", {"default_seats": ["c"], "fallback_seats": [], "seats": {"c": self._cmd(stdout_fail, "gpt-6.2-astra", 5)}})
+        cfg = self._cfg("cfg.json", {"default_seats": ["c"], "fallback_seats": [], "seats": {"c": self._cmd(stdout_fail, "gpt-6.3-astra", 5)}})
         op = self._open(cfg)
         run_board(["dispatch", op["board_id"], "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
         seat = self._round(op)["seats"][0]
@@ -544,7 +544,7 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
         cfg = self._cfg("cfg.json", {
             "default_seats": ["bad", "good"],
             "fallback_seats": [],
-            "seats": {"bad": self._cmd(bad_snapshot, "gpt-6.2-astra", 5, env=env), "good": self._cmd(good_echo, "gemini-4-carbon-high", 5, env=env)},
+            "seats": {"bad": self._cmd(bad_snapshot, "gpt-6.3-astra", 5, env=env), "good": self._cmd(good_echo, "gemini-4-carbon-high", 5, env=env)},
         })
         op = self._open(cfg)
         res = run_board(["dispatch", op["board_id"], "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
@@ -559,7 +559,7 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
         self.assertIn("<REDACTED>", (rdir / "reviews/seat-02.md").read_text(encoding="utf-8"))
 
     def test_state_root_inside_unignored_worktree_is_refused(self) -> None:
-        cfg = self._cfg("cfg.json", {"default_seats": ["fast"], "fallback_seats": [], "seats": {"fast": self._cmd(self.passer, "gpt-6.2-astra", 5)}})
+        cfg = self._cfg("cfg.json", {"default_seats": ["fast"], "fallback_seats": [], "seats": {"fast": self._cmd(self.passer, "gpt-6.3-astra", 5)}})
         res = run_board(
             ["open", PLAN, "--author-cli", "claude", "--author-model", "claude-opus-5-5", "--reviewers-config", str(cfg)],
             state_home=self.repo / ".rb-state",
@@ -570,7 +570,7 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
         self.assertFalse((self.repo / ".rb-state/configs").exists())
 
     def test_dispatch_on_closed_round_does_not_recreate_config_snapshot(self) -> None:
-        cfg = self._cfg("cfg.json", {"default_seats": ["fast"], "fallback_seats": [], "seats": {"fast": self._cmd(self.passer, "gpt-6.2-astra", 5)}})
+        cfg = self._cfg("cfg.json", {"default_seats": ["fast"], "fallback_seats": [], "seats": {"fast": self._cmd(self.passer, "gpt-6.3-astra", 5)}})
         op = self._open(cfg)
         bid = op["board_id"]
         run_board(["dispatch", bid, "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
@@ -584,7 +584,7 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
 
     def test_legacy_exited_orphan_judged_against_previous_iso_deadline(self) -> None:
         quick_pass = write_fake_reviewer_script(self.base / "quick_pass.py", "time.sleep(0.5)\n" + PASS_BODY)
-        cfg = self._cfg("cfg.json", {"default_seats": ["s"], "fallback_seats": [], "seats": {"s": self._cmd(quick_pass, "gpt-6.2-astra", 30)}})
+        cfg = self._cfg("cfg.json", {"default_seats": ["s"], "fallback_seats": [], "seats": {"s": self._cmd(quick_pass, "gpt-6.3-astra", 30)}})
         op = self._open(cfg)
         self._dispatch_crash_after_spawn(op["board_id"], cfg)
         rdata = self._round(op)
@@ -616,7 +616,7 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
         cfg = self._cfg("cfg.json", {
             "default_seats": ["q"],
             "fallback_seats": [],
-            "seats": {"q": self._cmd(quoting, "gpt-6.2-astra", 5, env={"RB_EFFORT_LEVEL": "highest"})},
+            "seats": {"q": self._cmd(quoting, "gpt-6.3-astra", 5, env={"RB_EFFORT_LEVEL": "highest"})},
         })
         op = self._open(cfg)
         run_board(["dispatch", op["board_id"], "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
@@ -626,8 +626,8 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
 
     def test_retry_failed_with_larger_timeout_config_applies_new_seat_limit(self) -> None:
         two_sec = write_fake_reviewer_script(self.base / "two_sec.py", "time.sleep(2)\n" + PASS_BODY)
-        cfg_short = self._cfg("short.json", {"default_seats": ["s"], "fallback_seats": [], "seats": {"s": self._cmd(two_sec, "gpt-6.2-astra", 1)}})
-        cfg_long = self._cfg("long.json", {"default_seats": ["s"], "fallback_seats": [], "seats": {"s": self._cmd(two_sec, "gpt-6.2-astra", 6)}})
+        cfg_short = self._cfg("short.json", {"default_seats": ["s"], "fallback_seats": [], "seats": {"s": self._cmd(two_sec, "gpt-6.3-astra", 1)}})
+        cfg_long = self._cfg("long.json", {"default_seats": ["s"], "fallback_seats": [], "seats": {"s": self._cmd(two_sec, "gpt-6.3-astra", 6)}})
         op = self._open(cfg_short, "--timeout", "20")
         run_board(["dispatch", op["board_id"], "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
         self.assertEqual(self._round(op)["seats"][0]["failure_reason"], "seat_timeout")
@@ -648,7 +648,7 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
             "default_seats": ["bad"],
             "fallback_seats": ["fb_slow", "fb_quick"],
             "seats": {
-                "bad": self._cmd(failer, "gpt-6.2-astra", 2),
+                "bad": self._cmd(failer, "gpt-6.3-astra", 2),
                 "fb_slow": self._cmd(self.passer, "deepseek-flash", 60),
                 "fb_quick": self._cmd(self.passer, "gemini-4-carbon-high", 1),
             },
@@ -663,8 +663,8 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
 
     def test_retry_failed_recomputes_auto_budget_from_new_config(self) -> None:
         two_sec = write_fake_reviewer_script(self.base / "two_sec.py", "time.sleep(2)\n" + PASS_BODY)
-        cfg_short = self._cfg("short.json", {"default_seats": ["s"], "fallback_seats": [], "seats": {"s": self._cmd(two_sec, "gpt-6.2-astra", 1)}})
-        cfg_long = self._cfg("long.json", {"default_seats": ["s"], "fallback_seats": [], "seats": {"s": self._cmd(two_sec, "gpt-6.2-astra", 70)}})
+        cfg_short = self._cfg("short.json", {"default_seats": ["s"], "fallback_seats": [], "seats": {"s": self._cmd(two_sec, "gpt-6.3-astra", 1)}})
+        cfg_long = self._cfg("long.json", {"default_seats": ["s"], "fallback_seats": [], "seats": {"s": self._cmd(two_sec, "gpt-6.3-astra", 70)}})
         op = self._open(cfg_short)
         self.assertEqual(op["round_budget_sec"], 1 + 60)
         run_board(["dispatch", op["board_id"], "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
@@ -681,7 +681,7 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
 
     def test_state_root_under_dotfile_only_ignore_rule_is_still_refused(self) -> None:
         (self.repo / ".gitignore").write_text(".*\n", encoding="utf-8")
-        cfg = self._cfg("cfg.json", {"default_seats": ["fast"], "fallback_seats": [], "seats": {"fast": self._cmd(self.passer, "gpt-6.2-astra", 5)}})
+        cfg = self._cfg("cfg.json", {"default_seats": ["fast"], "fallback_seats": [], "seats": {"fast": self._cmd(self.passer, "gpt-6.3-astra", 5)}})
         args = ["open", PLAN, "--author-cli", "claude", "--author-model", "claude-opus-5-5", "--reviewers-config", str(cfg)]
         refused = run_board(args, state_home=self.repo / "rbstate", cwd=self.repo)
         self.assertEqual(refused.returncode, 2)
@@ -696,7 +696,7 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
             "fallback_seats": ["fb"],
             "seats": {
                 "broken": {"kind": "agy", "cli": str(self.base / "missing-agy"), "model": "gemini-4-carbon-high", "egress": "none", "timeout_sec": 30},
-                "ok": self._cmd(self.passer, "gpt-6.2-astra", 30),
+                "ok": self._cmd(self.passer, "gpt-6.3-astra", 30),
                 "fb": self._cmd(self.passer, "deepseek-flash", 30),
             },
         })
@@ -728,7 +728,7 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
 
     def test_reentry_with_smaller_timeout_retroactively_caps_finished_orphan(self) -> None:
         quick = write_fake_reviewer_script(self.base / "quick.py", "time.sleep(1.5)\n" + PASS_BODY)
-        cfg = self._cfg("cfg.json", {"default_seats": ["s"], "fallback_seats": [], "seats": {"s": self._cmd(quick, "gpt-6.2-astra", 30)}})
+        cfg = self._cfg("cfg.json", {"default_seats": ["s"], "fallback_seats": [], "seats": {"s": self._cmd(quick, "gpt-6.3-astra", 30)}})
         op = self._open(cfg)
         self._dispatch_crash_after_spawn(op["board_id"], cfg)
         time.sleep(2.5)
@@ -743,7 +743,7 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
         cfg = self._cfg("cfg.json", {
             "default_seats": ["odd"],
             "fallback_seats": [],
-            "seats": {"odd": {"kind": "command", "model": "gpt-6.2-astra", "egress": token_like, "argv": [sys.executable, str(self.passer)], "timeout_sec": 5}},
+            "seats": {"odd": {"kind": "command", "model": "gpt-6.3-astra", "egress": token_like, "argv": [sys.executable, str(self.passer)], "timeout_sec": 5}},
         })
         op = self._open(cfg)
         run_board(["dispatch", op["board_id"], "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
@@ -773,7 +773,7 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
             "default_seats": ["fast", "slow"],
             "fallback_seats": [],
             "seats": {
-                "fast": self._cmd(fast, "gpt-6.2-astra", 30),
+                "fast": self._cmd(fast, "gpt-6.3-astra", 30),
                 "slow": self._cmd(slow, "gemini-4-carbon-high", 30),
             },
         })
@@ -821,7 +821,7 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
             "fallback_seats": [],
             "seats": {
                 "external_agy": {"kind": "command", "model": "claude-opus-5-5", "egress": "none", "argv": ["/usr/local/bin/agy", "-p=x"]},
-                "codex_alt": self._cmd(self.passer, "gpt-6.2-astra", 5),
+                "codex_alt": self._cmd(self.passer, "gpt-6.3-astra", 5),
             },
         })
         prim, _, _ = select_round_seats(
@@ -885,7 +885,7 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
 
     def test_tightened_timeout_preserves_interactive_submission_into_late_dir(self) -> None:
         slow = write_fake_reviewer_script(self.base / "slow_int.py", "time.sleep(10)\n" + PASS_BODY)
-        cfg = self._cfg("cfg_int.json", {"default_seats": ["slow"], "fallback_seats": [], "seats": {"slow": self._cmd(slow, "gpt-6.2-astra", 30)}})
+        cfg = self._cfg("cfg_int.json", {"default_seats": ["slow"], "fallback_seats": [], "seats": {"slow": self._cmd(slow, "gpt-6.3-astra", 30)}})
         op = self._open(cfg)
         bid = op["board_id"]
         jn = json.loads(run_board(["join", bid, "--as", "human", "--model", "claude-opus-5-5"], state_home=self.state_home, cwd=self.repo).stdout)

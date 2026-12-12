@@ -69,7 +69,7 @@ class Round9RegressionTests(unittest.TestCase):
             "default_max_retries": 0,
             "fallback_seats": ["dsh"],
             "seats": {
-                "codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(fail_primary)]},
+                "codex": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(fail_primary)]},
                 "dsh": {"kind": "dsh", "cli": str(slow_dsh), "model": "deepseek-reasoner", "egress": "none"},
             },
         }), encoding="utf-8")
@@ -132,7 +132,7 @@ class Round9RegressionTests(unittest.TestCase):
             "default_max_retries": 0,
             "fallback_seats": [],
             "seats": {
-                "codex": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(stubborn)]},
+                "codex": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(stubborn)]},
             },
         }), encoding="utf-8")
 
@@ -232,7 +232,7 @@ class Round9RegressionTests(unittest.TestCase):
             "default_max_retries": 0,
             "fallback_seats": [],
             "seats": {
-                "codex_s": {"kind": "command", "model": "gpt-6.2-astra", "egress": "none", "argv": [sys.executable, str(passer)]},
+                "codex_s": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(passer)]},
             },
         }), encoding="utf-8")
 
@@ -247,7 +247,7 @@ class Round9RegressionTests(unittest.TestCase):
                 "--author-session",
                 "thread-uuid-999",
                 "--author-model",
-                "gpt-6.2-astra",
+                "gpt-6.3-astra",
                 "--seats",
                 "codex_s",
                 "--reviewers-config",
