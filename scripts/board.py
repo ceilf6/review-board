@@ -39,6 +39,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_open.add_argument("--force-extra-round", action="store_true", help="达轮次上限后经人工确认继续开启新一轮")
     p_open.add_argument("--author-cli", help="作者会话 CLI 标识 (claude|codex|agy)")
     p_open.add_argument("--author-model", help="作者会话生效模型（用于推导厂商独立性）")
+    p_open.add_argument("--wakeup", choices=("queue", "wait"), default="queue",
+                        help="Codex 封轮通知：主动等待用 wait，后台唤醒用 queue（默认）")
     p_open.add_argument("--author-session", help="作者原生会话 ID（用于 codex queue 唤醒与消费回执）")
     p_open.add_argument("--skip-scan", action="store_true", help="跳过隐私扫描拦截（记入 round.json）")
     p_open.add_argument("--i-know", action="store_true", help="code 模式配合 --skip-scan 的二次确认")
@@ -54,6 +56,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_disp.add_argument("--poll-interval", type=float, default=1.0, help="名册轮询间隔秒数（默认 1.0）")
     p_disp.add_argument("--retry-failed", action="store_true", help="重试之前失败或超时的无头席位")
     p_disp.add_argument("--reviewers-config", help="覆盖 reviewers.json 路径")
+    p_disp.add_argument("--wakeup", choices=("queue", "wait"),
+                        help="覆盖本轮通知方式。指定 --round 和 --wakeup queue 可在后台等待接管派发")
     p_disp.set_defaults(func=cmd_dispatch)
 
     p_join = sub.add_parser("join", help="交互式评审 Agent 报名占席并获取提交凭据")
@@ -76,6 +80,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_col.add_argument("--round", type=int, help="指定轮次")
     p_col.add_argument("--author-cli", help="当前消费作者 CLI")
     p_col.add_argument("--author-session", help="当前消费作者原生会话 ID")
+    p_col.add_argument("--if-generation", type=int, help="与 --round 一起使用，仅消费本轮指定封轮代次的有效通知")
     p_col.set_defaults(func=cmd_collect)
 
     p_chk = sub.add_parser("check", help="校验阻塞项裁决完整性、法定票数与收敛状态")

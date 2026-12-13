@@ -59,28 +59,36 @@ rb() {
 
 `open` 会自动执行隐私扫描并输出 `board_id`、`request_md` 与 `snapshot_worktree`。若首次使用或需核对上下文，可先阅读 `request_md` 确认派发内容。
 
-### 2. 后台派发并等待唤醒（`dispatch`）
+### 2. 选择主动等待或后台唤醒（`dispatch`）
 
-将 `dispatch` **放入后台任务运行**（Claude Code 使用 `run_in_background: true`；Antigravity 设置 `WaitMsBeforeAsync` 后台化；Codex 会话传入 `--author-session <CODEX_THREAD_ID>` 由 `codex queue --resume` 自动唤醒）：
+**Codex 默认按主动等待操作。** 只要本回合会等待进程并主动汇总，每次 `open` 和每次 `dispatch` 都显式加 `--wakeup wait`，包括复审、恢复和 `--retry-failed`。即使工具返回后台进程 ID，只要本回合会继续等它，也用 wait。保留作者会话 ID。
 
 ```bash
-rb dispatch <board_id_or_alias>
+rb open "$plan" --author-cli codex --author-model "$model" --wakeup wait
+rb dispatch "$board" --wakeup wait
+# 仅需重试时执行以下命令
+# rb dispatch "$board" --retry-failed --wakeup wait
 ```
 
-- 派发期间你可继续做其他不冲突的工作，或结束当前回合静待后台进程退出自动回调唤醒（等待期间 **0 Token 消耗**）。
+**仅当要结束回合并由通知唤醒时**，Codex 在 open 时选择 `--wakeup queue`，登记 `--author-session "$CODEX_THREAD_ID"`（可从环境自动获取），把 `rb dispatch "$board"` 交给能持续运行的宿主后台任务。不要同时主动 collect。Claude Code 与 Antigravity 继续使用宿主后台退出通知。为兼容旧调用，CLI 的 open 缺省值仍为 queue，每次 dispatch 未指定时沿用本轮上次保存的模式。
+
+**等待中断**时，可继续使用 wait 主动恢复，或在该轮关闭前把 open 输出的 `resume_command` 交给独立的宿主后台任务。命令为 `rb dispatch "$board" --round "$n" --wakeup queue`，需有已登记的 Codex 作者会话，勿附加重试、时限或配置覆盖。它会等待原派发释放锁，再恢复监管或为已封轮补送通知。不要在前台阻塞等待接力。后台进程须能存活到整轮结束及通知发送完成。切换到 wait 不能撤回已排队消息。
+
 - 未传 `--seats` 时按 `candidate_seats`（默认 `codex, claude, agy, mcode, dsh`；非 macOS 自动跳过 `mcode`）自动选出 2 个与作者**不同 CLI、不同厂商**的主席位：作者 `claude` → `codex + agy`；作者 `agy` → `codex + claude`；作者 `codex` → `claude + agy`；作者 `mcode` → `codex + claude`；作者 `dsh` → `codex + claude`。替补默认 `dsh`（作者为 `dsh` 时在 macOS 改为 `agy`、`mcode`，非 macOS 为 `agy`）。显式 `--seats` 保留同 CLI 席位时一律记为 `peer`，不计入 `code` 模式的跨厂商独立票。
 - **每个席位有自己的时限**（`seats.<key>.timeout_sec`，缺省 `default_seat_timeout_sec`=900s；`agy` 默认 1800s）。席位超时只终止该席位并记 `failure_reason: seat_timeout`。主席位超时、异常退出或出口探测瞬时网络错误（`curl=28/35` 等）后，先退避 `retry_backoff_sec`（默认 15s）**自动重试**同一席位（`default_max_retries`=1，可按席位配 `max_retries`，替补不重试）；重试用尽、启动即失败（缺 CLI/可执行文件/配置）或出口被策略拒绝时，只要整轮剩余时间够替补跑完就补位一次，否则记 `retry_skipped`/`fallback_skipped`。每次尝试都记入席位的 `attempts`。
 - 不传 `--timeout` 时整轮预算按「最慢主席位 × (1 + 重试次数) + 退避 + 首个替补时限 + 60s」自动推导（默认作者 `claude` 最坏约 76 分钟；常态全部交稿即封轮）。显式 `--timeout` 是整轮硬上限，小于席位时限时会输出 `timeout_warnings`。
 - 宿主后台任务若有自身超时，请设得不低于整轮预算（`open` 输出的 `round_budget_sec`）。dispatch 中途退出后直接重跑 `dispatch` 会沿用原截止时间与各席位起点继续（含退避与重试计数）；`--retry-failed` 开启新窗口并重置各席位的自动重试次数。
 - `dispatch` 结束输出的 JSON 摘要包含轮级 `timeout_mode`、`round_budget_sec`、`fallback_skipped`、`cli_upgrade_hints`，以及每席位的 `duration_sec`、`timeout_sec`、`auto_retries_used`、`failure_reason`、`retry_skipped`、`model_unsupported`、`attempts`（历史尝试轨迹）。
-- **CLI 版本过旧提醒**：席位非零退出且输出命中「模型不支持」特征（如 `The 'X' model is not supported`、`Unknown model`、`model_not_found`）时，记 `model_unsupported: true`、不做同席位自动重试（同一个旧二进制必然再失败），直接走补位判定；摘要顶层 `cli_upgrade_hints` 逐条给出提醒，stderr 同步打印 `⚠ 需要升级 CLI: ...`。**review-board 不会自动升级任何 CLI**：作者 agent 看到非空 `cli_upgrade_hints` 时，须把提醒原样转告用户并停下等待，由用户升级后再执行 `dispatch <board> --retry-failed`。
+- **CLI 版本过旧提醒**：席位非零退出且输出命中「模型不支持」特征（如 `The 'X' model is not supported`、`Unknown model`、`model_not_found`）时，记 `model_unsupported: true`、不做同席位自动重试（同一个旧二进制必然再失败），直接走补位判定；摘要顶层 `cli_upgrade_hints` 逐条给出提醒，stderr 同步打印 `⚠ 需要升级 CLI: ...`。**review-board 不会自动升级任何 CLI**：作者 agent 看到非空 `cli_upgrade_hints` 时，须把提醒原样转告用户并停下等待，由用户升级后再执行 `dispatch <board> --retry-failed --wakeup wait`。
 
 ### 3. 唤醒后汇总与逐条裁决（`collect` → 编辑 `verdict.md`）
 
-被唤醒后执行：
+**收到队列通知**时，无论新旧正文怎样写，以 `[review-board:wakeup:<id>:rNN:gG]` 为准，取出讨论区 ID、正整数轮次 NN 和代次 G。只先单独执行 `rb collect <id> --round NN --if-generation G`，禁止照旧通知执行裸 collect 或并行预读文件。若 `skipped: true`，立即静默结束，不读取、不裁决、不汇报。若退出码非零，处理错误，禁止退回普通 collect。只有成功且未跳过时才读取本次返回的 `inbox_md`。
+
+**主动等待**时，确认已封轮后执行 `rb collect "$board" --round "$n"`。未封轮用 `rb status "$board"`。更换会话后优先恢复原会话。只需手工查看时可在无会话终端执行下列命令，不冒用作者身份、不登记消费回执。已关闭轮次只读历史文件。
 
 ```bash
-rb collect <board_id_or_alias>
+env -u REVIEW_BOARD_AUTHOR_SESSION -u CODEX_THREAD_ID -u CLAUDE_SESSION_ID -u ANTIGRAVITY_CONVERSATION_ID review-board collect "$board" --round "$n"
 ```
 
 1. 阅读输出的 `inbox.md`（已按 `blocker > major > minor > nit` 排序截断，并附稳定编号如 `r01-seat01-R1` 及疑似重复提示）。

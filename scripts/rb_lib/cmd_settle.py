@@ -10,6 +10,7 @@ import sys
 from typing import Any
 
 from .cmd_round import detect_author_defaults
+from .wakeup import is_closed, privacy_blocked, skip_reason
 from .locks import (
     BoardResolutionError,
     atomic_write_json,
@@ -163,6 +164,13 @@ def build_or_refresh_inbox(
 
 
 def cmd_collect(args: argparse.Namespace) -> int:
+    generation = getattr(args, "if_generation", None)
+    if args.round is not None and args.round < 1:
+        print("错误: --round 必须为正整数", file=sys.stderr)
+        return 2
+    if generation is not None and (generation < 1 or args.round is None):
+        print("错误: --if-generation 必须为正整数并显式指定 --round", file=sys.stderr)
+        return 2
     state_root = get_state_root()
     repo_hint: Path | None = None
     try:
@@ -187,15 +195,39 @@ def cmd_collect(args: argparse.Namespace) -> int:
             return 2
 
         round_meta = read_json(round_file)
-        prev_consumed = round_meta.get("consumed_by")
-        eff_cli = author_cli or board_meta.get("author_cli") or "cli"
-        eff_session = author_session or board_meta.get("author_session") or ""
-        if prev_consumed and prev_consumed.get("session") and eff_session and prev_consumed["session"] != eff_session:
-            print(
-                f"错误: 第 {round_num:02d} 轮已被另一作者会话消费 ({prev_consumed})，禁止两个作者会话争抢同一轮。",
-                file=sys.stderr,
-            )
+        def skip(reason: str) -> int:
+            print(json.dumps({"board_id": board_id, "round": round_num, "skipped": True, "reason": reason}))
+            return 0
+
+        if generation is not None:
+            reason = skip_reason(board_meta, round_dir, round_meta, round_num, generation)
+            if reason:
+                return skip(reason)
+        if privacy_blocked(round_meta) or not round_meta.get("sealed"):
+            print("错误: 该轮尚未封轮或未通过隐私检查，请使用 status 查看进度", file=sys.stderr)
             return 2
+
+        if is_closed(round_dir, round_meta):
+            # History belongs to the original round, not the current board owner.
+            if not all((round_dir / name).is_file() for name in ("inbox.json", "inbox.md", "verdict.md")):
+                print("错误: 已关闭轮次缺少存档文件", file=sys.stderr)
+                return 2
+            return _print_collection(board_id, round_num, round_dir, round_meta, read_json(round_dir / "inbox.json"))
+
+        cur_seal_gen = int(round_meta.get("seal_generation") or 1)
+        previous = round_meta.get("consumed_by") or {}
+        if int(previous.get("seal_generation") or 1) != cur_seal_gen:
+            previous = {}
+        owner = board_meta.get("author_session") if board_meta["current_round"] == round_num else None
+        if generation is not None and not author_session:
+            print("错误: 通知消费需要作者会话", file=sys.stderr)
+            return 2
+        if author_session and any(s and s != author_session for s in (owner, previous.get("session"))):
+            print(f"错误: 第 {round_num:02d} 轮属于另一作者会话，禁止争抢。", file=sys.stderr)
+            return 2
+        confirmed = previous.get("source") == "session" and previous.get("session") == author_session
+        if generation is not None and confirmed:
+            return skip("already_consumed")
 
         inbox_data, existing_verdicts = build_or_refresh_inbox(board_dir, board_meta, round_dir, round_meta)
         inbox_md = render_inbox_markdown(
@@ -212,22 +244,25 @@ def cmd_collect(args: argparse.Namespace) -> int:
             existing_verdicts=existing_verdicts,
         )
 
-        cur_seal_gen = int(round_meta.get("seal_generation") or 1)
-        round_meta["consumed_by"] = {
-            "cli": eff_cli,
-            "session": eff_session,
-            "seal_generation": cur_seal_gen,
-            "at": (
-                prev_consumed["at"]
-                if (prev_consumed and int(prev_consumed.get("seal_generation") or 1) == cur_seal_gen)
-                else utc_now_iso()
-            ),
-        }
+        # A manual view without a session must never stand in for the registered author.
+        if author_session and not confirmed:
+            round_meta["consumed_by"] = {
+                "cli": author_cli or board_meta.get("author_cli") or "cli",
+                "session": author_session,
+                "source": "session",
+                "seal_generation": cur_seal_gen,
+                "at": utc_now_iso(),
+            }
         atomic_write_json(round_dir / "inbox.json", inbox_data, mode=0o600)
         atomic_write_text(round_dir / "inbox.md", inbox_md, mode=0o600)
         atomic_write_text(round_dir / "verdict.md", verdict_md, mode=0o600)
         atomic_write_json(round_file, round_meta, mode=0o600)
 
+    return _print_collection(board_id, round_num, round_dir, round_meta, inbox_data)
+
+
+def _print_collection(board_id: str, round_num: int, round_dir: Path,
+                      round_meta: dict[str, Any], inbox_data: dict[str, Any]) -> int:
     print(json.dumps({
         "board_id": board_id,
         "round": round_num,
@@ -236,7 +271,8 @@ def cmd_collect(args: argparse.Namespace) -> int:
         "blocking_count": len(inbox_data["blocking_entries"]),
         "non_blocking_count": len(inbox_data["non_blocking_items"]),
         "overflow_count": len(inbox_data["overflow_items"]),
-        "consumed_by": round_meta["consumed_by"],
+        "consumed_by": round_meta.get("consumed_by"),
+        "skipped": False,
     }, ensure_ascii=False, indent=2))
     return 0
 

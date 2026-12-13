@@ -14,6 +14,7 @@ import subprocess
 import sys
 from typing import Any
 
+from .wakeup import mode_summary
 from .locks import (
     allocate_board_id,
     atomic_write_json,
@@ -645,6 +646,7 @@ def cmd_open(args: argparse.Namespace) -> int:
                 "dispatch_started_epoch": None,
                 "deadline_epoch": None,
                 "sealed": blocked_by_privacy,
+                "wakeup_mode": getattr(args, "wakeup", "queue"),
                 "seal_generation": 1,
                 "sealed_at": utc_now_iso() if blocked_by_privacy else None,
                 "consumed_by": None,
@@ -692,6 +694,7 @@ def cmd_open(args: argparse.Namespace) -> int:
         "board_id": board_id,
         "alias": alias,
         "round": next_round,
+        **mode_summary(board_meta, round_meta),
         "kind": kind,
         "snapshot_type": snapshot["snapshot_type"],
         "snapshot_id": snapshot["snapshot_id"],

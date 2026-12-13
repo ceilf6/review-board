@@ -36,6 +36,10 @@
 }
 ```
 
+## Codex 通知
+
+当前回合会主动等结果时，每轮 `open` 和每次 `dispatch`（包括 `--retry-failed`）都加 `--wakeup wait`，等封轮后手动 collect。只有需要离开会话等待唤醒时才用 `--wakeup queue`。为兼容旧版本，open 默认 queue，dispatch 默认沿用本轮设置。已登记作者会话的 wait 轮可在后台运行 open 输出的 `resume_command` 接管。详见 [操作说明](SKILL.md)。
+
 ## 快速使用
 
 ```bash

@@ -14,6 +14,7 @@ from .locks import (
     BoardResolutionError,
     atomic_write_json,
     board_lock,
+    file_lock,
     get_state_root,
     read_json,
     resolve_board,
@@ -22,6 +23,7 @@ from .locks import (
     utc_now_iso,
 )
 from .observability import build_dispatch_summary
+from .wakeup import is_closed, mode_summary, privacy_blocked, skip_reason
 from .privacy import redact_text
 from .recovery import (
     cleanup_unspawned_stage_dir,
@@ -130,21 +132,39 @@ def _deliver_wakeup_once(
     round_file: Path,
     round_num: int,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
-    """Idempotently deliver or retry author wakeup for the current `seal_generation` and persist receipt."""
-    board_meta_latest = read_json(board_dir / "board.json")
-    final_rdata = read_json(round_file)
-    if _needs_author_wakeup_retry(board_meta_latest, final_rdata):
-        wake_info = trigger_author_wakeup(board_meta_latest, round_num, board_dir, round_meta=final_rdata)
-        with board_lock(board_dir):
-            final_rdata = read_json(round_file)
-            if _needs_author_wakeup_retry(board_meta_latest, final_rdata):
-                final_rdata["wakeup"] = wake_info
-                atomic_write_json(round_file, final_rdata)
-            else:
-                wake_info = final_rdata["wakeup"]
-    else:
-        wake_info = final_rdata["wakeup"]
-    return board_meta_latest, final_rdata, wake_info
+    """The dispatcher owns .dispatch.lock. Never hold board_lock across queue --resume."""
+    with board_lock(board_dir):
+        board = read_json(board_dir / "board.json")
+        data = read_json(round_file)
+        generation = int(data.get("seal_generation") or 1)
+        reason = skip_reason(board, round_file.parent, data, round_num, generation)
+        prior = data.get("wakeup") or {}
+        if reason:
+            return board, data, prior or {"triggered": False, "skipped": True, "reason": reason}
+        # A successful send cannot be undone. Keep it even if wait is later selected.
+        if prior.get("triggered"):
+            return board, data, prior
+        if data.get("wakeup_mode") == "wait":
+            receipt = {"triggered": False, "skipped": True, "reason": "wait",
+                       "mode": "wait", "seal_generation": generation}
+            if prior != receipt:
+                data["wakeup"] = receipt
+                atomic_write_json(round_file, data)
+            return board, data, receipt
+        if prior and prior.get("reason") != "wait" and not (
+            board.get("author_cli") == "codex" and board.get("author_session")
+        ):
+            return board, data, prior
+
+    receipt = trigger_author_wakeup(board, round_num, board_dir, round_meta=data)
+    receipt.update(mode="queue", seal_generation=generation)
+    with board_lock(board_dir):
+        board = read_json(board_dir / "board.json")
+        data = read_json(round_file)
+        if not skip_reason(board, round_file.parent, data, round_num, generation):
+            data["wakeup"] = receipt
+            atomic_write_json(round_file, data)
+        return board, data, receipt
 
 
 def cmd_dispatch(args: argparse.Namespace) -> int:
@@ -162,6 +182,9 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         return 2
 
     board_meta = read_json(board_dir / "board.json")
+    if args.round is not None and args.round < 1:
+        print("错误: --round 必须为正整数", file=sys.stderr)
+        return 2
     round_num = int(args.round or board_meta["current_round"])
     round_dir = board_dir / f"round-{round_num:02d}"
     round_file = round_dir / "round.json"
@@ -170,7 +193,10 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         return 2
 
     round_meta = read_json(round_file)
-    if (round_dir / ".closed").is_file() or round_meta.get("closed_at"):
+    # Only an explicit background handoff may wait behind the current dispatcher.
+    handoff = (getattr(args, "wakeup", None) == "queue" and args.round is not None
+               and not args.retry_failed and args.timeout is None and not args.reviewers_config)
+    if not handoff and is_closed(round_dir, round_meta):
         print(f"错误: 第 {round_num:02d} 轮已结算关闭 (.closed)，禁止重新派发或解封；请通过 open 开启新一轮。", file=sys.stderr)
         return 2
     tracked_wt = state_root_tracked_worktree(state_root)
@@ -178,21 +204,23 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         print(f"错误: 状态目录 {state_root} 位于 Git 工作树 {tracked_wt} 内且未被忽略，拒绝派发（会落盘含凭据的配置快照）。", file=sys.stderr)
         return 2
     pscan = round_meta.get("privacy_scan") or {}
-    if not pscan.get("passed") and not pscan.get("bypassed"):
+    if privacy_blocked(round_meta):
         print(f"隐私闸门拦截: 第 {round_num:02d} 轮未通过隐私扫描，拒绝派发。", file=sys.stderr)
         for h in (pscan.get("hits") or [])[:20]:
             print(f"  - {h['source']}:{h['line']} [{h['rule']}]: {h['excerpt']}", file=sys.stderr)
         return 2
 
     try:
-        dispatch_lock_ctx = try_file_lock(round_dir / ".dispatch.lock")
+        lock = file_lock if handoff else try_file_lock
+        dispatch_lock_ctx = lock(round_dir / ".dispatch.lock")
     except OSError as exc:
         print(f"错误: 无法打开派发锁: {exc}", file=sys.stderr)
         return 2
 
     try:
         with dispatch_lock_ctx:
-            return _run_dispatch_locked(args, state_root, board_id, board_dir, board_meta, round_num, round_dir, round_file)
+            return _run_dispatch_locked(args, state_root, board_id, board_dir, board_meta,
+                                        round_num, round_dir, round_file, handoff)
     except BlockingIOError:
         print(f"错误: 第 {round_num:02d} 轮已有另一个 dispatch 进程正在运行，请等待其完成。", file=sys.stderr)
         return 2
@@ -207,6 +235,7 @@ def _run_dispatch_locked(
     round_num: int,
     round_dir: Path,
     round_file: Path,
+    handoff: bool = False,
 ) -> int:
     if args.timeout is not None and int(args.timeout) <= 0:
         print("错误: --timeout 必须为正整数秒", file=sys.stderr)
@@ -417,9 +446,24 @@ def _run_dispatch_locked(
     window_deadline_epoch = now_epoch
     with seal_and_board_lock(round_dir, board_dir):
         round_meta = read_json(round_file)
-        if (round_dir / ".closed").is_file() or round_meta.get("closed_at"):
-            print(f"错误: 第 {round_num:02d} 轮已结算关闭 (.closed)，禁止重新派发或解封；请通过 open 开启新一轮。", file=sys.stderr)
+        current = read_json(board_dir / "board.json")
+        if current["current_round"] != round_num or is_closed(round_dir, round_meta):
+            if handoff:
+                print(json.dumps({"board_id": board_id, "round": round_num, "skipped": True,
+                                  "reason": "closed" if current["current_round"] == round_num else "stale_round"}))
+                return 0
+            print(f"错误: 第 {round_num:02d} 轮已关闭或非当前轮 (.closed)，禁止重新派发", file=sys.stderr)
             return 2
+        if privacy_blocked(round_meta):
+            print("隐私闸门拦截，拒绝派发。", file=sys.stderr)
+            return 2
+        if getattr(args, "wakeup", None):
+            owner = current.get("author_session")
+            _, _, caller = detect_author_defaults(args, preferred_cli=current.get("author_cli", ""))
+            if owner and caller and owner != caller:
+                print("错误: 不能修改另一作者会话的唤醒方式", file=sys.stderr)
+                return 2
+            round_meta["wakeup_mode"] = args.wakeup
 
         expected_snapshot_id = str(round_meta["snapshot_id"])
         v2 = is_scheduling_v2(round_meta)
@@ -523,7 +567,7 @@ def _run_dispatch_locked(
 
     if was_already_sealed:
         board_meta_latest, final_rdata, wake_info = _deliver_wakeup_once(board_dir, round_file, round_num)
-        _print_dispatch_summary(board_id, board_meta_latest["alias"], round_num, final_rdata, wake_info)
+        _print_dispatch_summary(board_meta_latest, round_num, final_rdata, wake_info)
         return 0
 
     dispatch_start = now_mono - (now_epoch - window_start_epoch)
@@ -616,29 +660,18 @@ def _run_dispatch_locked(
         )
 
     board_meta_latest, final_rdata, wake_info = _deliver_wakeup_once(board_dir, round_file, round_num)
-    _print_dispatch_summary(board_id, board_meta_latest["alias"], round_num, final_rdata, wake_info)
+    _print_dispatch_summary(board_meta_latest, round_num, final_rdata, wake_info)
     return 0
 
 
-def _needs_author_wakeup_retry(board_meta: dict[str, Any], rdata: dict[str, Any]) -> bool:
-    if "wakeup" not in rdata:
-        return True
-    existing = rdata.get("wakeup")
-    if isinstance(existing, dict) and existing.get("triggered"):
-        return False
-    author_cli = str(board_meta.get("author_cli") or "").strip().lower()
-    author_session = str(board_meta.get("author_session") or "").strip()
-    return author_cli == "codex" and bool(author_session)
-
-
 def _print_dispatch_summary(
-    board_id: str,
-    alias: str,
+    board: dict[str, Any],
     round_num: int,
     final_rdata: dict[str, Any],
     wake_info: dict[str, Any],
 ) -> None:
-    summary = build_dispatch_summary(board_id, alias, round_num, final_rdata, wake_info)
+    summary = build_dispatch_summary(board["board_id"], board["alias"], round_num, final_rdata, wake_info)
+    summary.update(mode_summary(board, final_rdata))
     for hint in summary["cli_upgrade_hints"]:
         print(f"⚠ 需要升级 CLI: {hint['message']}", file=sys.stderr)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
