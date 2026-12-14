@@ -24,7 +24,6 @@ STRIPPED_SEAT_ENV_KEYS = frozenset({
 })
 
 
-DEFAULT_CLAUDE_MAX_TURNS = 25
 # Whole `_`-delimited name tokens only: `AUTHOR`, `KEYBOARD`, `XAUTHORITY` must not count as credentials.
 SENSITIVE_ENV_KEY_RE = re.compile(r"(?:^|_)(?:API_?KEY|KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|AUTH)(?:_|$)")
 # Credential-adjacent names whose values are paths/sockets, not secrets.
@@ -378,7 +377,6 @@ def build_true_cli_command(
         argv = [exe, "-p"]
         if model:
             argv.extend(["--model", model])
-        max_turns = str(seat_cfg.get("max_turns") or DEFAULT_CLAUDE_MAX_TURNS)
         argv.extend([
             "--permission-mode",
             "plan",
@@ -392,8 +390,6 @@ def build_true_cli_command(
             str(round_input_dir),
             "--add-dir",
             str(snapshot_wt),
-            "--max-turns",
-            max_turns,
             "--output-format",
             "text",
         ])
