@@ -24,6 +24,25 @@ except ModuleNotFoundError:
 
 
 class Round12RegressionTests(unittest.TestCase):
+    def test_claude_command_has_no_turn_limit(self) -> None:
+        root = SCRIPTS_DIR.parent
+        defaults = json.loads((root / "assets/reviewers.default.json").read_text(encoding="utf-8"))
+        claude = defaults["seats"]["claude"]
+        for overrides in ({}, {"max_turns": 25}):
+            with self.subTest(overrides=overrides):
+                argv, _ = build_true_cli_command(
+                    seat_cfg={**claude, **overrides, "cli": sys.executable},
+                    skill_root=root,
+                    round_input_dir=self.base / "input",
+                    snapshot_wt=self.repo,
+                    codex_out_part=self.base / "unused.part",
+                    seat_id="seat-01",
+                )
+                self.assertNotIn("--max-turns", argv)
+                self.assertEqual(argv[argv.index("--model") + 1], claude["model"])
+                self.assertEqual(argv[argv.index("--permission-mode") + 1], "plan")
+        self.assertNotIn("max_turns", claude)
+
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="rb_reg12_")
         self.base = Path(self._tmp.name).resolve()
