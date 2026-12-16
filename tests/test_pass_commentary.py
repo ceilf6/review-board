@@ -7,10 +7,14 @@ import tempfile
 import unittest
 
 from tests.test_board_core import init_temp_git_repo, run_board, write_fake_reviewer_script
-from rb_lib.parser import parse_review_markdown
+from rb_lib.parser import parse_review_markdown, validate_verdicts_and_convergence
 
 
-CHECKS = """我只抽查了几处跟流程冲突有关的源码，没有发现会让方案出错或要返工的冲突，所以本轮不提意见。核对过的地方：
+CHECKS = """本轮不提意见。核对范围：
+- §1：一致
+- `scripts/board.py:22`：验证通过。"""
+
+COMMENTARY = """我只抽查了几处跟流程冲突有关的源码，没有发现会让方案出错或要返工的冲突，所以本轮不提意见。核对过的地方：
 
 - §1 的入口与 `scripts/board.py:22` 一致，前后没有矛盾。
 - §2 中小建议不计入阻塞项（`parser.py:590-657`），和原有的收敛规则一致。
@@ -35,7 +39,13 @@ class PassCommentaryTests(unittest.TestCase):
 
     def test_ambiguous_or_contradictory_body_remains_visible(self):
         for body in (
+            COMMENTARY,
             "未能完成核对。",
+            "无意见。核对说明：\n- 删除操作会覆盖用户数据，其余路径一致。",
+            "无意见。核对范围：\n- §1：并非完全一致。",
+            "无意见。核对范围：\n- §2：尚未能验证通过。",
+            "我检查了重试会覆盖数据，未发现其他问题，所以本轮不提意见。",
+            "本轮不提意见。核对范围：",
             "本轮不提意见。但 src/a.py:1 会覆盖数据。",
             "无修改意见。\n- 严重度: major",
             "不能说本轮不提意见。",
@@ -69,6 +79,33 @@ class PassCommentaryTests(unittest.TestCase):
         self.assertEqual(parse(CHECKS, "请求修改")["seat_state"], "valid-issues")
         self.assertEqual(parse(CHECKS, "需人工判断")["seat_state"], "valid-judgment")
         self.assertEqual(parse(CHECKS + "\n## 结论: 通过")["seat_state"], "incomplete")
+
+    def test_only_explicitly_dismissed_pass_commentary_can_settle(self):
+        def settle(body=COMMENTARY, verdict="通过", decision="驳回", note="逐项核对，均为核对说明。", kind="plan"):
+            parsed = parse(body, verdict)
+            item, = parsed["items"]
+            return validate_verdicts_and_convergence(
+                board_meta={"kind": kind},
+                round_meta={"sealed": True, "round": 1, "seats": [{
+                    "seat_id": "seat-01", "status": "done", "verdict": verdict,
+                    "parse_state": parsed["seat_state"], "independence": "independent", "delivered": "full",
+                }]},
+                inbox_data={"blocking_entries": [item]},
+                verdicts={item["id"]: {"decision": decision, "reason_category": "", "note": note}},
+                deferred_ids=set(),
+            )["status"]
+
+        self.assertEqual(settle(), "converged")
+        self.assertEqual(settle(note=""), "needs_verdict")
+        self.assertEqual(settle(decision="待填写"), "needs_verdict")
+        self.assertEqual(settle(decision="采纳"), "resolved_need_next_round")
+        self.assertEqual(settle(kind="code"), "missing_independent_quorum")
+        self.assertEqual(settle(verdict="请求修改"), "resolved_need_next_round")
+        self.assertEqual(settle("写入会覆盖数据。"), "resolved_need_next_round")
+        self.assertEqual(settle(COMMENTARY + "\n- 严重度: major"), "resolved_need_next_round")
+        self.assertEqual(settle(COMMENTARY + "\n### R1 竞态"), "resolved_need_next_round")
+        self.assertEqual(settle(COMMENTARY + "\n### [UNPARSED] 竞态\n- 严重度: major"),
+                         "resolved_need_next_round")
 
     def test_commentary_alone_does_not_force_another_round(self):
         with tempfile.TemporaryDirectory() as tmp:
