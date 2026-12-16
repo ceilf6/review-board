@@ -2,7 +2,6 @@
 
 import json
 from pathlib import Path
-import sys
 import tempfile
 import unittest
 
@@ -80,7 +79,7 @@ class PassCommentaryTests(unittest.TestCase):
         self.assertEqual(parse(CHECKS, "需人工判断")["seat_state"], "valid-judgment")
         self.assertEqual(parse(CHECKS + "\n## 结论: 通过")["seat_state"], "incomplete")
 
-    def test_only_explicitly_dismissed_pass_commentary_can_settle(self):
+    def test_dismissing_ambiguous_prose_does_not_bypass_review(self):
         def settle(body=COMMENTARY, verdict="通过", decision="驳回", note="逐项核对，均为核对说明。", kind="plan"):
             parsed = parse(body, verdict)
             item, = parsed["items"]
@@ -95,17 +94,49 @@ class PassCommentaryTests(unittest.TestCase):
                 deferred_ids=set(),
             )["status"]
 
-        self.assertEqual(settle(), "converged")
+        self.assertEqual(settle(), "resolved_need_next_round")
+        self.assertEqual(settle("无意见。核对范围：\n- §1：并非完全一致。"), "resolved_need_next_round")
+        self.assertEqual(settle("无意见。核对范围：\n- §2：尚未能验证通过。"), "resolved_need_next_round")
+        self.assertEqual(settle("已知会覆盖数据，所以本轮不提意见。核对范围：\n- §1：一致。"),
+                         "resolved_need_next_round")
         self.assertEqual(settle(note=""), "needs_verdict")
         self.assertEqual(settle(decision="待填写"), "needs_verdict")
         self.assertEqual(settle(decision="采纳"), "resolved_need_next_round")
-        self.assertEqual(settle(kind="code"), "missing_independent_quorum")
+        self.assertEqual(settle(kind="code"), "resolved_need_next_round")
         self.assertEqual(settle(verdict="请求修改"), "resolved_need_next_round")
         self.assertEqual(settle("写入会覆盖数据。"), "resolved_need_next_round")
         self.assertEqual(settle(COMMENTARY + "\n- 严重度: major"), "resolved_need_next_round")
         self.assertEqual(settle(COMMENTARY + "\n### R1 竞态"), "resolved_need_next_round")
         self.assertEqual(settle(COMMENTARY + "\n### [UNPARSED] 竞态\n- 严重度: major"),
                          "resolved_need_next_round")
+
+    def test_claude_structured_summary_and_findings_are_separate(self):
+        from rb_lib.parser import translate_claude_json_to_markdown
+
+        payload = {"verdict": "通过", "snapshot": "docs-r01-test", "summary": COMMENTARY, "findings": []}
+        data = {"type": "result", "subtype": "success", "is_error": False, "structured_output": payload}
+
+        def translate():
+            md = translate_claude_json_to_markdown(json.dumps(data))
+            return parse_review_markdown(md, expected_snapshot_id="docs-r01-test", round_num=1,
+                                         seat_id="seat-01", seat_label="claude")
+
+        result = translate()
+        self.assertEqual(result["seat_state"], "valid-pass")
+        self.assertEqual(result["summary_note"], " ".join(COMMENTARY.split()))
+        payload["findings"].append({"title": "竞态", "severity": "major", "evidence": "a:1",
+                                   "impact": "覆盖数据", "suggestion": "加锁"})
+        self.assertEqual(translate()["seat_state"], "valid-issues")
+        payload["snapshot"] = "other"
+        self.assertEqual(translate()["seat_state"], "incomplete")
+        data["is_error"] = True
+        with self.assertRaises(ValueError):
+            translate()
+        data["is_error"] = False
+        del data["structured_output"]
+        data["result"] = "通过"
+        with self.assertRaises(ValueError):
+            translate()
 
     def test_commentary_alone_does_not_force_another_round(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -114,14 +145,17 @@ class PassCommentaryTests(unittest.TestCase):
             init_temp_git_repo(repo)
             reviewer = write_fake_reviewer_script(root / "pass.py", (
                 "snap = re.search(r'snapshot_id:\\s*(\\S+)', sys.stdin.read()).group(1)\n"
-                "print(f'## 结论: 通过\\n## 快照: {snap}\\n')\n"
-                f"print({CHECKS!r})"
+                "assert sys.argv[sys.argv.index('--output-format') + 1] == 'json'\n"
+                "schema = json.loads(sys.argv[sys.argv.index('--json-schema') + 1])\n"
+                "assert 'findings' in schema['required']\n"
+                "print(json.dumps(dict(type='result', subtype='success', is_error=False, "
+                "structured_output=dict(verdict='通过', snapshot=snap, findings=[], "
+                f"summary={COMMENTARY!r}))))"
             ))
             cfg = root / "reviewers.json"
             cfg.write_text(json.dumps({
-                "default_seats": ["one"], "fallback_seats": [],
-                "seats": {"one": {"kind": "command", "model": "claude-opus-5-5",
-                                  "egress": "none", "argv": [sys.executable, str(reviewer)]}},
+                "default_seats": ["claude"], "fallback_seats": [], "default_max_retries": 0,
+                "seats": {"claude": {"egress": "none", "cli": str(reviewer)}},
             }))
 
             def cli(*args):
@@ -137,4 +171,6 @@ class PassCommentaryTests(unittest.TestCase):
             self.assertEqual(cli("collect", bid)["blocking_count"], 0)
             self.assertTrue(cli("check", bid)["converged"])
             self.assertTrue(cli("close", bid)["converged"])
-            self.assertIn(CHECKS, (Path(board["board_dir"]) / "round-01/reviews/seat-01.md").read_text())
+            round_dir = Path(board["board_dir"]) / "round-01"
+            self.assertIn(" ".join(COMMENTARY.split()), (round_dir / "reviews/seat-01.md").read_text())
+            self.assertFalse(list((round_dir / "logs").glob("*.raw.json")))

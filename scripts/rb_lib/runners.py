@@ -32,6 +32,7 @@ from .parser import (
     TERMINAL_SEAT_STATUSES,
     parse_review_markdown,
     translate_agy_json_to_markdown,
+    translate_claude_json_to_markdown,
 )
 from .privacy import redact_text
 from .scheduling import as_epoch, derive_vendor, is_same_cli_seat
@@ -727,6 +728,12 @@ def _finalize_finished_seat_with_literals(
             _cleanup_parts(running)
         elif invalid_md_path.is_file() and invalid_md_path.stat().st_size > 0 and not running.fd3_part.is_file() and not running.codex_out_part.is_file():
             os.replace(invalid_md_path, running.staged_review)
+            _cleanup_parts(running)
+        elif fmt == "claude-json":
+            # Claude's envelope contains session and account metadata outside the review.
+            raw_json = running.fd3_part.read_text(encoding="utf-8")
+            md_text = translate_claude_json_to_markdown(raw_json)
+            atomic_write_text(running.staged_review, md_text, mode=0o600)
             _cleanup_parts(running)
         elif fmt == "agy-json":
             if running.fd3_part.is_file():

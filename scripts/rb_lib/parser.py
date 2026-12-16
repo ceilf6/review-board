@@ -31,7 +31,7 @@ VERDICT_LINE_RE = re.compile(r"^##\s*结论\s*[:：]\s*(.+?)\s*$", re.MULTILINE)
 SNAPSHOT_LINE_RE = re.compile(r"^##\s*快照\s*[:：]\s*(\S+)\s*$", re.MULTILINE)
 ITEM_HEADING_RE = re.compile(r"^###\s*\[([A-Za-z0-9_-]+)\]\s*(.+?)\s*$", re.MULTILINE)
 REOPEN_TAG_RE = re.compile(r"\[reopen\s*:\s*(D\d+)\]", re.IGNORECASE)
-AGY_SUMMARY_RE = re.compile(r"^<!--\s*agy-summary:\s*(.*?)\s*-->$", re.MULTILINE)
+SUMMARY_RE = re.compile(r"^<!--\s*(?:agy|claude)-summary:\s*(.*?)\s*-->$", re.MULTILINE)
 
 
 def strip_ansi(text: str) -> str:
@@ -61,30 +61,43 @@ def translate_agy_json_to_markdown(raw_json_text: str) -> str:
     else:
         payload = data
 
+    return _structured_review_markdown(payload, "agy")
+
+
+def translate_claude_json_to_markdown(raw_json_text: str) -> str:
+    """Only successful StructuredOutput results carry a validated review."""
+    data = json.loads(raw_json_text)
+    if (not isinstance(data, dict) or data.get("type") != "result"
+            or data.get("subtype") != "success" or data.get("is_error") is not False):
+        raise ValueError("claude 结构化评审未成功完成")
+    return _structured_review_markdown(data.get("structured_output"), "claude")
+
+
+def _structured_review_markdown(payload: Any, provider: str) -> str:
     if not isinstance(payload, dict):
-        raise ValueError("agy structured_output 不是对象")
+        raise ValueError(f"{provider} structured_output 不是对象")
 
     allowed_top_keys = {"verdict", "snapshot", "summary", "findings"}
     extra_top = set(payload.keys()) - allowed_top_keys
     if extra_top:
-        raise ValueError(f"agy 输出包含 schema 未允许的顶层字段: {sorted(extra_top)}")
+        raise ValueError(f"{provider} 输出包含 schema 未允许的顶层字段: {sorted(extra_top)}")
     for req_top in ("verdict", "snapshot", "findings"):
         if req_top not in payload:
-            raise ValueError(f"agy 输出缺少必填顶层字段: {req_top}")
+            raise ValueError(f"{provider} 输出缺少必填顶层字段: {req_top}")
     if "summary" in payload and payload["summary"] is not None and not isinstance(payload["summary"], str):
-        raise ValueError("agy summary 必须为字符串")
+        raise ValueError(f"{provider} summary 必须为字符串")
     if not isinstance(payload["verdict"], str) or not isinstance(payload["snapshot"], str):
-        raise ValueError("agy verdict 与 snapshot 必须为字符串")
+        raise ValueError(f"{provider} verdict 与 snapshot 必须为字符串")
 
     verdict = payload["verdict"].strip()
     snapshot = payload["snapshot"].strip()
     findings = payload["findings"]
     if verdict not in VALID_VERDICTS:
-        raise ValueError(f"agy verdict 非法: {verdict!r}")
+        raise ValueError(f"{provider} verdict 非法: {verdict!r}")
     if not snapshot:
-        raise ValueError("agy snapshot 缺失")
+        raise ValueError(f"{provider} snapshot 缺失")
     if not isinstance(findings, list):
-        raise ValueError("agy findings 不是数组")
+        raise ValueError(f"{provider} findings 不是数组")
 
     lines = [
         f"## 结论: {verdict}",
@@ -94,26 +107,26 @@ def translate_agy_json_to_markdown(raw_json_text: str) -> str:
     summary = str(payload.get("summary") or "").strip()
     if summary:
         safe_one_line = re.sub(r"\s+", " ", summary).replace("-->", "--&gt;")
-        lines.append(f"<!-- agy-summary: {safe_one_line} -->")
+        lines.append(f"<!-- {provider}-summary: {safe_one_line} -->")
         lines.append("")
 
     allowed_item_keys = {"title", "severity", "evidence", "impact", "suggestion"}
     for idx, item in enumerate(findings, start=1):
         if not isinstance(item, dict):
-            raise ValueError(f"agy finding #{idx} 不是对象")
+            raise ValueError(f"{provider} finding #{idx} 不是对象")
         extra_item = set(item.keys()) - allowed_item_keys
         if extra_item:
-            raise ValueError(f"agy finding #{idx} 含额外字段: {sorted(extra_item)}")
+            raise ValueError(f"{provider} finding #{idx} 含额外字段: {sorted(extra_item)}")
         for req_k in allowed_item_keys:
             if req_k not in item or not isinstance(item[req_k], str) or not item[req_k].strip():
-                raise ValueError(f"agy finding #{idx} 缺少非空必填字段: {req_k}")
+                raise ValueError(f"{provider} finding #{idx} 缺少非空必填字段: {req_k}")
         title = item["title"].strip()
         sev = item["severity"].strip().lower()
         evidence = item["evidence"].strip()
         impact = item["impact"].strip()
         suggestion = item["suggestion"].strip()
         if sev not in SEVERITY_ORDER:
-            raise ValueError(f"agy finding #{idx} 非法 severity: {sev!r}")
+            raise ValueError(f"{provider} finding #{idx} 非法 severity: {sev!r}")
         lines.extend([
             f"### [R{idx}] {title}",
             f"- 严重度: {sev}",
@@ -222,20 +235,6 @@ def _is_pass_summary(body: str) -> bool:
     return bool(lines) and all(CHECK_ITEM_RE.fullmatch(line) for line in lines)
 
 
-def _has_no_findings_checklist(body: str) -> bool:
-    """Free prose requires explicit adjudication even if the reviewer claims no findings."""
-    parts = CHECK_LIST_RE.split(body, maxsplit=1)
-    if len(parts) != 2 or not parts[1].strip():
-        return False
-    intro, checks = parts
-    if "\n" in intro.strip() or re.search(r"\[R\d+|(?:严重度|依据|影响|建议)\s*[：:]", body):
-        return False
-    last_clause = re.split(r"[，。！？](?:所以|因此)?", intro.strip().rstrip("。！？"))[-1]
-    return bool(NO_FINDINGS_RE.fullmatch(last_clause.strip())) and all(
-        re.match(CHECK_REFERENCE, line.strip()) for line in checks.splitlines() if line.strip()
-    )
-
-
 def parse_review_markdown(
     text: str,
     *,
@@ -321,10 +320,9 @@ def parse_review_markdown(
     pos += len(all_lines[line_idx])
     after_headers = cleaned[pos:]
 
-    # Extract structured agy summary note (if present) and strip it from body
-    agy_sum_m = AGY_SUMMARY_RE.search(after_headers)
-    agy_summary_note = agy_sum_m.group(1).strip() if agy_sum_m else ""
-    body_text = AGY_SUMMARY_RE.sub("", after_headers)
+    summary_match = SUMMARY_RE.search(after_headers)
+    structured_summary = summary_match.group(1).strip() if summary_match else ""
+    body_text = SUMMARY_RE.sub("", after_headers)
     body_wo_headers = body_text.strip()
 
     has_dup_header, headings, _ = _scan_unfenced_body_structure(body_text)
@@ -343,7 +341,7 @@ def parse_review_markdown(
     seat_compact = seat_id.replace("-", "")
     warnings: list[str] = []
 
-    preamble_note = agy_summary_note
+    preamble_note = structured_summary
     if headings:
         seen_local_codes: set[str] = set()
         for idx, (_h_start, h_end, local_code, title) in enumerate(headings):
@@ -385,7 +383,7 @@ def parse_review_markdown(
                 "original_order": idx,
             })
     elif verdict == "通过" and body_wo_headers and _is_pass_summary(body_wo_headers):
-        preamble_note = "\n".join(filter(None, (agy_summary_note, body_wo_headers)))
+        preamble_note = "\n".join(filter(None, (structured_summary, body_wo_headers)))
     elif body_wo_headers and verdict != "需人工判断":
         # Ambiguous prose may be the only evidence of a finding, even under a passing header.
         stable_id = f"r{round_num:02d}-{seat_compact}-UNPARSED"
@@ -402,7 +400,6 @@ def parse_review_markdown(
             "suggestion": "请人工阅读原文并给出裁决",
             "reopen_ref": None,
             "unparsed": True,
-            "pass_commentary": verdict == "通过" and _has_no_findings_checklist(body_wo_headers),
             "raw_block": body_wo_headers,
             "original_order": 0,
         })
@@ -661,9 +658,8 @@ def validate_verdicts_and_convergence(
                 errors.append(f"{eid}: `重复` 裁决仅允许引用已存在于 deferred.md 的冻结编号 `D<n>`，当前为 `{dup_m.group(1)}`")
             continue
 
-        # Dismissing a parse ambiguity does not grant an independent code approval.
-        if not (entry.get("pass_commentary") and dec == "驳回" and note and note != "待填写"):
-            new_blocking_count += 1
+        # Standard blocker / major finding
+        new_blocking_count += 1
         if dec in ("采纳", "驳回"):
             if not note or note == "待填写":
                 unresolved_ids.append(eid)

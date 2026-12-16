@@ -390,9 +390,18 @@ def build_true_cli_command(
             str(round_input_dir),
             "--add-dir",
             str(snapshot_wt),
-            "--output-format",
-            "text",
         ])
+        if seat_cfg.get("format") == "claude-json":
+            schema = (skill_root / "assets/agy-review.schema.json").read_text(encoding="utf-8")
+            argv.extend([
+                "--output-format", "json", "--json-schema", schema,
+                "--append-system-prompt",
+                "用 StructuredOutput 按 JSON Schema 提交评审，忽略请求中的 Markdown 排版要求。"
+                "snapshot 原样回填 snapshot_id，意见全部写入 findings，无意见时填空数组。"
+                "summary 只写核对说明或需要人工判断的背景。",
+            ])
+        else:
+            argv.extend(["--output-format", "text"])
         return argv, True
 
     if kind == "command":
