@@ -352,6 +352,7 @@
   let conflictLocked = false;
   let pendingPatch = null;
   let noteTimer = null;
+  let consecutiveFetchErrors = 0;
   let lastStateSignature = "";
   const detailOpenState = new Map();
 
@@ -455,6 +456,7 @@
       const next = await resp.json();
       if (saving || dirty || isComposing || conflictLocked) return;
       const nextSig = computeStateSignature(next);
+      consecutiveFetchErrors = 0;
       if (forceRound === null && state && nextSig === lastStateSignature) {
         setAlert("");
         return;
@@ -467,7 +469,12 @@
       setAlert("");
       render();
     } catch (_err) {
-      setAlert("暂时无法连接本地看板服务，页面会自动重试；你也可以直接在原 CLI 会话中继续操作。");
+      consecutiveFetchErrors += 1;
+      if (consecutiveFetchErrors >= 3) {
+        setAlert(`本地看板服务可能已空闲退出或已切换端口；可在终端执行 review-board serve --board ${boardId} 获取最新链接，或直接在原 CLI 会话中继续。`);
+      } else {
+        setAlert("暂时无法连接本地看板服务，页面会自动重试；你也可以直接在原 CLI 会话中继续操作。");
+      }
     } finally {
       loading = false;
     }

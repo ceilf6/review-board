@@ -96,13 +96,15 @@ A 建讨论区 → 拍快照 → 后台派发 codex（GPT）、agy（Gemini）�
 ├─ backlog.md            # minor/nit 沉淀池，不阻塞
 ├─ history.md            # 历轮裁决流水，每段带 board_id + round 标识
 ├─ round-03/
-│  ├─ round.json         # 席位名册、状态、退出码、delivered、出口校验证据
+│  ├─ round.json         # 席位名册、状态、退出码、delivered、出口校验证据、decision_mode 与放行记录
 │  ├─ input/              # 交给评审器的唯一目录：只有 request.md（+ 快照引用）
 │  │  └─ request.md
 │  ├─ reviews/seat-01.md  seat-02.md …          # 文件名由脚本分配，评审器不可见
 │  ├─ logs/seat-01.stderr.log  seat-02.raw.json …   # 评审器不可见
 │  ├─ inbox.md / inbox.json
-│  ├─ verdict.md
+│  ├─ analysis.json       # 人工把关模式下作者提交的核实依据、同根因分组与快照片段存档
+│  ├─ draft.json          # 网页与 CLI 共用的乐观并发把关选择草稿（含版本与作用域绑定）
+│  ├─ verdict.md          # 唯一结算裁决来源（含阻塞项及显式采纳/驳回的选填项）
 │  ├─ late/
 │  └─ .closed            # 结算标记
 └─ round-02/ …
@@ -148,13 +150,18 @@ A 建讨论区 → 拍快照 → 后台派发 codex（GPT）、agy（Gemini）�
 
 | 命令 | 做什么 | 幂等性 |
 | --- | --- | --- |
-| `open` | 建讨论区（首次）+ **分配轮次号** + 拍快照 + 隐私扫描 + 组装 `request.md`；`--out-of-scope`、`--expect`、`--join-grace` | 轮次号只在此分配 |
-| `dispatch` | 逐席位启动（启动即校验住宅出口，见 §9）→ 轮询名册；单席位到自身时限即终止并补位（§4.1）→ 全终态或整轮 deadline → 退出 | 重跑只补未完成席位，沿用持久化的窗口与席位起点 |
+| `open` | 建讨论区（首次）+ **分配轮次号** + 拍快照 + 隐私扫描 + 组装 `request.md` + 启动或复用本地回环看板服务；`--attended`、`--out-of-scope`、`--expect`、`--join-grace` | 轮次号只在此分配 |
+| `dispatch` | 保活看板服务 → 逐席位启动（启动即校验住宅出口，见 §9）→ 轮询名册；单席位到自身时限即终止并补位（§4.1）→ 全终态或整轮 deadline → 退出 | 重跑只补未完成席位，沿用持久化的窗口与席位起点 |
 | `join` | 占席位，返回**提交凭据** + 快照路径 + 契约 + deadline | 同凭据重入返回原席位 |
 | `submit` | 校验契约头 → `.part` → `os.replace` → 持锁改状态为 done | 已 done 需 `--replace` |
-| `collect` | 解析 → `inbox.md` + **按意见 ID 只补缺失的裁决项** | 不覆盖已填裁决 |
-| `check` | 校验阻塞项都有裁决；判定 clean / 可收敛 / 需人工 | 只读 |
+| `collect` | 解析 → `inbox.md` + **按意见 ID 只补缺失的裁决项** + 计算 `awaiting_release` | 不覆盖已填裁决 |
+| `analyze` | 人工把关模式下校验并存档作者核实分析、同根因分组及快照源码片段（`analysis.json`），确保看板可用 | 每次提交递增 `analysis_version` |
+| `draft` | 读取或持锁原子更新本轮共享把关草稿（`draft.json`），校验作用域与预期版本 | 只读查询零副作用；写入递增 `version` |
+| `release` | 核对作者刚读取的草稿与分析版本、冻结把关选择并物化写入 `verdict.md`，登记本轮人工放行 | 报告或分析版本变化后旧放行自动失效 |
+| `mode` | 在人工把关（`attended`）与无人值守（`auto`）间切换模式；转自动时锁定保留用户明确选择 | 同模式重复设置幂等 |
+| `check` | 校验人工放行状态、阻塞项与选填项裁决完整性、冻结决定一致性、法定票数与收敛状态 | 只读 |
 | `close` | 按 `board_id+round` **只结算一次** | 见下 |
+| `serve` | 按需启动、复用或停止当前状态目录的 `127.0.0.1` 回环评审看板服务 | 运行中且代码指纹一致时直接复用 |
 
 ### 4.1 选席、席位时限与整轮预算（`scheduling_version: 2`）
 
@@ -169,6 +176,13 @@ A 建讨论区 → 拍快照 → 后台派发 codex（GPT）、agy（Gemini）�
 `submit` 是 v1 漏掉的一环：交互式 B 是另一个大模型会话，只告诉它「输出路径」它会直接用自己的 Write 写文件，既不走 `.part` 原子替换，也不改 `round.json` 状态位，A 永远等不到 done。
 
 **`close` 的中断安全靠标识而非顺序。** v2 写「先写账本再写标记，重试时见标记就跳过」仍有缺口：刚写完 `history.md`、还没写 `.closed` 就退出，重试会把同轮历史追加两遍。改为**每段账本带 `board_id + round` 标识**，重试时按标识判断哪段已写、只补缺失段，最后写 `.closed`，再删 worktree。
+
+### 4.2 本地回环看板与人工把关闸门（`decision_mode: auto | attended`）
+
+- **同一看板、两种模式**：默认 `auto`（无人值守），用户明确要求把关时通过 `open --attended`（或 `mode --attended`）启用人工模式，跨轮继承且独立于 `wait`/`queue`。两种模式都由 `open` 启动或复用 `127.0.0.1` 本地 HTTP 服务并返回 `board_url`（`auto` 只读不弹窗、`attended` 自动打开页面；网页故障自动降级，不阻断 CLI）。看板顶部并列展示各轮次切换按钮，下层查看该轮评审意见与当轮评审对象，历史轮与自动模式只读。
+- **单次放行闸门与共享草稿**：`attended` 模式下，只要当轮存在任何阻塞、需判断、非阻塞或超额意见（`awaiting_release: true`），在有效 `release` 登记前 `check` 与 `close` 均拒绝结算。网页与 CLI 共用 `round-NN/draft.json`（绑定 `board_id + round + seal_generation + report_digest + analysis_version` 与递增 `version`），区分预填建议、明确已选、仅备注与待讨论；网页点选、刷新或关页只保存草稿、不设放行接口。仅当用户在原会话明确确认后，作者读取最新草稿版本执行 `release` 冻结决定并回填唯一结算源 `verdict.md`（无原生会话宿主通过每轮生成的 `author_gate_token` 防串轮）。重试换代、报告摘要变化或重新提交 `analyze` 会使旧放行自动失效。
+- **快照片段固化与选填建议记账**：`analyze` 提取代码引用时仅允许读取本轮 `round-NN/input/` 与只读 `snapshot_worktree` 内的常规文件（拒绝路径越界与软链）并固化进 `analysis.json`，`close` 清理工作树后历史轮仍可完整回看。被显式指定为 `采纳` 或 `驳回` 的 `minor`/`nit`/超额项在 `verdict.md` 选填区跨 `collect`/`close` 保留，幂等写入 `history.md` 并从 `backlog.md` 排除，不改变原有阻塞项票数与收敛规则；中途 `mode --decision-mode auto` 锁定保留当前草稿中用户的明确决定，其余项与后续轮次交由作者自动完成。
+- **本地服务安全与生命周期**：仅使用 Python 标准库监听 `127.0.0.1`，校验 `Host`、`Origin`、`Sec-Fetch-Site` 与 `X-Review-Board: 1` 自定义请求头，仅接受同源 JSON 草稿写入、按白名单投影展示字段且前端纯文本转义外部内容，无任意文件读取或命令执行接口、无需用户管理访问密钥。派发与活跃轮次期间保活（搁置超限除外），代码指纹变化自动热重启，全部轮次结算空闲后自动退出并在重开时优先复用 `preferred_port`。
 
 ## 5. 输出契约与解析
 
@@ -372,6 +386,7 @@ TRANSPARENT_SHELL_BODIES = frozenset({
 16. code 模式只有 Claude 席位时，`cr-summary.md` **拒绝**写「独立 CR 通过」。
 17. 已冻结条目被换说法重提，`collect` 提示疑似重复，`裁决: 重复 D1` 可免改放行。
 18. 真实用例：主题色方案开第 8 轮，派发 codex + agy，确认 A 被自动唤醒、`inbox.md` 带稳定 ID、我漏裁一条时 `check` 报错。
+19. `auto` 与 `attended` 对照验收：相同评审报告下，仅 `attended` 有意见轮（含仅 `minor`/超额项）等待一次放行，无意见轮均直接校验票数收口，全员失败均判 `incomplete`，缺独立票、代码 `HEAD` 变化与轮次上限行为一致；显式处理的非阻塞/超额项记入历史且不进待办，过期网页写入返回 `409`，无原生会话可凭 `author_gate_token` 续跑，切自动保留明确决定，历史轮回看与服务重开均完整恢复存档数据。
 
 ## 12. 安装与全局状态
 
@@ -386,7 +401,7 @@ TRANSPARENT_SHELL_BODIES = frozenset({
 - 跨机器、MQTT。
 - 自动合并 PR。只产出 CR 结论，合并仍按 Harness Loop 第 6 步由我核对后执行。
 - 替代 Repo Guard。两者并存。
-- 自动改 `.gitignore`、自动改 `settings.json`、装 hook、起 daemon。一个都不做。
+- 自动改 `.gitignore`、自动改 `settings.json`、装 hook、起常驻后台 daemon（本地回环看板服务仅随讨论区按需拉起，全部轮次结算空闲后自动退出）。
 
 ## 14. 和社区实现的关系
 
