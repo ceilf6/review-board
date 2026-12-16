@@ -14,6 +14,7 @@ import subprocess
 import sys
 from typing import Any
 
+from .attended import ensure_round_gate_token, normalize_decision_mode, verify_author_gate_access
 from .wakeup import mode_summary
 from .locks import (
     allocate_board_id,
@@ -233,6 +234,15 @@ def cmd_open(args: argparse.Namespace) -> int:
         print(f"错误: 读取 reviewers 配置失败: {exc}", file=sys.stderr)
         return 2
 
+    try:
+        normalize_decision_mode(
+            getattr(args, "decision_mode", None),
+            attended_flag=bool(getattr(args, "attended", False)),
+        )
+    except ValueError as exc:
+        print(f"错误: {exc}", file=sys.stderr)
+        return 2
+
     if args.timeout is not None and int(args.timeout) <= 0:
         print("错误: --timeout 必须为正整数秒（省略则按席位时限自动推导整轮预算）", file=sys.stderr)
         return 2
@@ -389,6 +399,7 @@ def cmd_open(args: argparse.Namespace) -> int:
     try:
         with board_lock(board_dir):
             reuse_aborted_round = False
+            prev_rmeta: dict[str, Any] = {}
             if (board_dir / "board.json").is_file():
                 board_meta = read_json(board_dir / "board.json")
                 board_id = str(board_meta["board_id"])
@@ -396,12 +407,14 @@ def cmd_open(args: argparse.Namespace) -> int:
                     print(f"错误: 讨论区 '{alias}' 类型不匹配 ({board_meta.get('kind')} != {kind})", file=sys.stderr)
                     return 2
                 cur_round = int(board_meta.get("current_round", 0))
+                prev_rmeta: dict[str, Any] = {}
                 if cur_round >= 1:
                     cur_rdir = board_dir / f"round-{cur_round:02d}"
                     cur_rfile = cur_rdir / "round.json"
+                    if cur_rfile.is_file():
+                        prev_rmeta = read_json(cur_rfile)
                     if cur_rdir.is_dir() and not (cur_rdir / ".closed").exists():
-                        cur_rmeta = read_json(cur_rfile) if cur_rfile.is_file() else {}
-                        if cur_rmeta.get("status") == "aborted:privacy" and cur_rmeta.get("board_id") == board_id:
+                        if prev_rmeta.get("status") == "aborted:privacy" and prev_rmeta.get("board_id") == board_id:
                             reuse_aborted_round = True
                         else:
                             print(
@@ -409,6 +422,25 @@ def cmd_open(args: argparse.Namespace) -> int:
                                 file=sys.stderr,
                             )
                             return 2
+                prev_mode = str(board_meta.get("decision_mode") or "auto")
+                requested_mode = normalize_decision_mode(
+                    getattr(args, "decision_mode", None),
+                    attended_flag=bool(getattr(args, "attended", False)),
+                    fallback=prev_mode,
+                )
+                if prev_mode == "attended":
+                    try:
+                        verify_author_gate_access(
+                            board_meta,
+                            prev_rmeta,
+                            caller_cli=author_cli,
+                            caller_session=author_session,
+                            gate_token=getattr(args, "gate_token", None),
+                            require_gate_token=bool(prev_rmeta.get("author_gate_token")),
+                        )
+                    except PermissionError as exc:
+                        print(f"错误: {exc}", file=sys.stderr)
+                        return 2
                 max_rounds = int(args.max_rounds if args.max_rounds is not None else board_meta.get("max_rounds", 4))
                 next_round = cur_round if reuse_aborted_round else (cur_round + 1)
                 if next_round > max_rounds and not args.force_extra_round:
@@ -456,6 +488,13 @@ def cmd_open(args: argparse.Namespace) -> int:
                     "ingested_late_files": [],
                     "created_at": utc_now_iso(),
                 }
+
+            decision_mode = normalize_decision_mode(
+                getattr(args, "decision_mode", None),
+                attended_flag=bool(getattr(args, "attended", False)),
+                fallback=str(board_meta.get("decision_mode") or "auto"),
+            )
+            board_meta["decision_mode"] = decision_mode
 
             round_dir = board_dir / f"round-{next_round:02d}"
             round_input_dir = round_dir / "input"
@@ -646,6 +685,7 @@ def cmd_open(args: argparse.Namespace) -> int:
                 "dispatch_started_epoch": None,
                 "deadline_epoch": None,
                 "sealed": blocked_by_privacy,
+                "decision_mode": decision_mode,
                 "wakeup_mode": getattr(args, "wakeup", "queue"),
                 "seal_generation": 1,
                 "sealed_at": utc_now_iso() if blocked_by_privacy else None,
@@ -662,6 +702,12 @@ def cmd_open(args: argparse.Namespace) -> int:
                 "created_at": utc_now_iso(),
             }
 
+            if blocked_by_privacy:
+                generated_gate_token = None
+                if prev_rmeta.get("author_gate_token"):
+                    round_meta["author_gate_token"] = str(prev_rmeta["author_gate_token"])
+            else:
+                generated_gate_token = ensure_round_gate_token(board_meta, round_meta)
             board_meta["current_round"] = next_round
             board_meta["updated_at"] = utc_now_iso()
             if not blocked_by_privacy:
@@ -690,7 +736,7 @@ def cmd_open(args: argparse.Namespace) -> int:
             print(f"  - {h['source']}:{h['line']} [{h['rule']}]: {h['excerpt']}", file=sys.stderr)
         return 2
 
-    print(json.dumps({
+    out_payload: dict[str, Any] = {
         "board_id": board_id,
         "alias": alias,
         "round": next_round,
@@ -705,5 +751,8 @@ def cmd_open(args: argparse.Namespace) -> int:
         "fallback_seats": fallback_names,
         "timeout_mode": timeout_mode,
         "round_budget_sec": timeout_sec,
-    }, ensure_ascii=False, indent=2))
+    }
+    if generated_gate_token:
+        out_payload["author_gate_token"] = generated_gate_token
+    print(json.dumps(out_payload, ensure_ascii=False, indent=2))
     return 0

@@ -33,7 +33,8 @@ def skip_reason(board: dict[str, Any], directory: Path, data: dict[str, Any],
 
 def mode_summary(board: dict[str, Any], data: dict[str, Any]) -> dict[str, str]:
     mode = data.get("wakeup_mode", "queue")
-    result = {"wakeup_mode": mode}
+    decision_mode = data.get("decision_mode") or board.get("decision_mode") or "auto"
+    result = {"wakeup_mode": mode, "decision_mode": decision_mode}
     if mode == "wait" and board.get("author_cli") == "codex" and board.get("author_session"):
         result["resume_command"] = (
             f"review-board dispatch {board['board_id']} --round {data['round']} --wakeup queue"

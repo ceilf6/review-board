@@ -3,12 +3,21 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import sys
 from typing import Any
 
+from .attended import (
+    active_frozen_decisions,
+    current_analysis_version,
+    draft_note_hints,
+    has_valid_round_release,
+    round_requires_human_release,
+    sync_round_draft_scope_locked,
+)
 from .cmd_round import detect_author_defaults
 from .wakeup import is_closed, privacy_blocked, skip_reason
 from .locks import (
@@ -82,6 +91,7 @@ def build_or_refresh_inbox(
     non_blocking_items: list[dict[str, Any]] = []
     overflow_items: list[dict[str, Any]] = []
     all_items_for_dup: list[dict[str, Any]] = []
+    report_hashes: dict[str, str] = {}
 
     if publish and round_meta.get("sealed"):
         publish_persisted_staged_seats(round_dir, round_meta.get("seats", []), state_root)
@@ -115,6 +125,7 @@ def build_or_refresh_inbox(
         s["verdict"] = parsed["verdict"]
         if parsed["seat_state"] == "incomplete":
             continue
+        report_hashes[sid] = hashlib.sha256(review_text.encode("utf-8")).hexdigest()
 
         for it in parsed["items"]:
             all_items_for_dup.append(it)
@@ -151,10 +162,14 @@ def build_or_refresh_inbox(
         else {}
     )
 
+    report_digest = hashlib.sha256(
+        json.dumps([expected_snapshot_id, report_hashes], sort_keys=True).encode("utf-8")
+    ).hexdigest()
     inbox_data = {
         "board_id": board_meta["board_id"],
         "round": round_num,
         "snapshot_id": expected_snapshot_id,
+        "report_digest": report_digest,
         "blocking_entries": blocking_entries,
         "non_blocking_items": non_blocking_items,
         "overflow_items": overflow_items,
@@ -219,6 +234,9 @@ def cmd_collect(args: argparse.Namespace) -> int:
         if int(previous.get("seal_generation") or 1) != cur_seal_gen:
             previous = {}
         owner = board_meta.get("author_session") if board_meta["current_round"] == round_num else None
+        if round_meta.get("author_gate_token") and not str(board_meta.get("author_session") or "").strip() and author_session:
+            print("错误: 当前轮次使用本轮作者标识鉴权且未登记原生会话，拒绝外部会话认领。", file=sys.stderr)
+            return 2
         if generation is not None and not author_session:
             print("错误: 通知消费需要作者会话", file=sys.stderr)
             return 2
@@ -237,11 +255,20 @@ def cmd_collect(args: argparse.Namespace) -> int:
             non_blocking_items=inbox_data["non_blocking_items"],
             overflow_items=inbox_data["overflow_items"],
         )
+        if round_meta.get("decision_mode") == "attended":
+            sync_round_draft_scope_locked(
+                board_id=board_id,
+                round_dir=round_dir,
+                round_meta=round_meta,
+                inbox_data=inbox_data,
+            )
         verdict_md = render_verdict_markdown(
             board_meta=board_meta,
             round_num=round_num,
             blocking_entries=inbox_data["blocking_entries"],
             existing_verdicts=existing_verdicts,
+            optional_items=[*inbox_data["non_blocking_items"], *inbox_data["overflow_items"]],
+            note_hints=draft_note_hints(board_id, round_dir, round_meta, inbox_data),
         )
 
         # A manual view without a session must never stand in for the registered author.
@@ -261,11 +288,29 @@ def cmd_collect(args: argparse.Namespace) -> int:
     return _print_collection(board_id, round_num, round_dir, round_meta, inbox_data)
 
 
+def _compute_awaiting_release(
+    round_dir: Path,
+    round_meta: dict[str, Any],
+    inbox_data: dict[str, Any],
+) -> tuple[bool, int]:
+    aver = current_analysis_version(round_dir, round_meta, str(inbox_data.get("report_digest") or ""))
+    if is_closed(round_dir, round_meta):
+        return False, aver
+    needed = round_requires_human_release(round_meta, inbox_data) and not has_valid_round_release(
+        round_meta, inbox_data, aver
+    )
+    return needed, aver
+
+
 def _print_collection(board_id: str, round_num: int, round_dir: Path,
                       round_meta: dict[str, Any], inbox_data: dict[str, Any]) -> int:
+    awaiting, aver = _compute_awaiting_release(round_dir, round_meta, inbox_data)
     print(json.dumps({
         "board_id": board_id,
         "round": round_num,
+        "decision_mode": round_meta.get("decision_mode", "auto"),
+        "awaiting_release": awaiting,
+        "analysis_version": aver,
         "inbox_md": str(round_dir / "inbox.md"),
         "verdict_md": str(round_dir / "verdict.md"),
         "blocking_count": len(inbox_data["blocking_entries"]),
@@ -307,6 +352,8 @@ def cmd_check(args: argparse.Namespace) -> int:
         verdicts = parse_verdict_markdown(verdict_path.read_text(encoding="utf-8")) if verdict_path.is_file() else {}
         deferred_md = (board_dir / "deferred.md").read_text(encoding="utf-8") if (board_dir / "deferred.md").is_file() else ""
         deferred_ids = {d["id"] for d in parse_deferred_entries(deferred_md)}
+        awaiting_rel, _ = _compute_awaiting_release(round_dir, round_meta, inbox_data)
+        frozen_decs = active_frozen_decisions(round_dir, round_meta, inbox_data)
 
         res = validate_verdicts_and_convergence(
             board_meta=board_meta,
@@ -314,6 +361,8 @@ def cmd_check(args: argparse.Namespace) -> int:
             inbox_data=inbox_data,
             verdicts=verdicts,
             deferred_ids=deferred_ids,
+            awaiting_release=awaiting_rel,
+            frozen_decisions=frozen_decs,
         )
 
     print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -354,6 +403,25 @@ def cmd_close(args: argparse.Namespace) -> int:
         head_check_wt = _resolve_head_check_worktree(board_meta, round_meta)
         canonical_wt = canonical_snapshot_worktree(state_root, board_id, round_num)
 
+        if not closed_marker.is_file():
+            preview_meta = json.loads(json.dumps(round_meta))
+            preview_inbox, _ = build_or_refresh_inbox(
+                board_dir, board_meta, round_dir, preview_meta, publish=False
+            )
+            preview_awaiting, _ = _compute_awaiting_release(round_dir, preview_meta, preview_inbox)
+            if preview_awaiting:
+                preview_res = validate_verdicts_and_convergence(
+                    board_meta=board_meta,
+                    round_meta=preview_meta,
+                    inbox_data=preview_inbox,
+                    verdicts={},
+                    deferred_ids=set(),
+                    awaiting_release=True,
+                )
+                if preview_res["status"] == "awaiting_release":
+                    print(f"错误: {preview_res['message']}", file=sys.stderr)
+                    return 1
+
         # R4: Always rebuild inbox from live reviews/ and sync missing items into verdict.md under lock!
         inbox_data, existing_verdicts = build_or_refresh_inbox(board_dir, board_meta, round_dir, round_meta, publish=True)
         atomic_write_json(round_dir / "inbox.json", inbox_data, mode=0o600)
@@ -375,6 +443,8 @@ def cmd_close(args: argparse.Namespace) -> int:
                 round_num=round_num,
                 blocking_entries=inbox_data["blocking_entries"],
                 existing_verdicts=existing_verdicts,
+                optional_items=[*inbox_data["non_blocking_items"], *inbox_data["overflow_items"]],
+                note_hints=draft_note_hints(board_id, round_dir, round_meta, inbox_data),
             ),
             mode=0o600,
         )
@@ -382,6 +452,8 @@ def cmd_close(args: argparse.Namespace) -> int:
         verdicts = parse_verdict_markdown((round_dir / "verdict.md").read_text(encoding="utf-8"))
         deferred_md_before = (board_dir / "deferred.md").read_text(encoding="utf-8") if (board_dir / "deferred.md").is_file() else ""
         deferred_ids = {d["id"] for d in parse_deferred_entries(deferred_md_before)}
+        awaiting_rel, _ = _compute_awaiting_release(round_dir, round_meta, inbox_data)
+        frozen_decs = active_frozen_decisions(round_dir, round_meta, inbox_data)
 
         check_res = validate_verdicts_and_convergence(
             board_meta=board_meta,
@@ -389,6 +461,8 @@ def cmd_close(args: argparse.Namespace) -> int:
             inbox_data=inbox_data,
             verdicts=verdicts,
             deferred_ids=deferred_ids,
+            awaiting_release=awaiting_rel,
+            frozen_decisions=frozen_decs,
         )
 
         if closed_marker.is_file():

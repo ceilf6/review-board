@@ -214,14 +214,53 @@ def render_inbox_markdown(
     return "\n".join(lines).rstrip() + "\n"
 
 
+def _append_verdict_entry_lines(
+    lines: list[str],
+    entry: dict[str, Any],
+    prev: dict[str, str],
+    user_hint: str = "",
+) -> None:
+    eid = entry["id"]
+    decision = prev.get("decision") or "待填写"
+    reason_cat = prev.get("reason_category") or "无"
+    note = prev.get("note") or "待填写"
+    lines.extend([
+        f"### {eid}",
+        f"> [{entry['severity']}] {entry['title']}",
+    ])
+    if entry.get("suspected_duplicate_of"):
+        lines.append(
+            f"> 提示：疑似与冻结项 `{entry['suspected_duplicate_of']}` 重复；若确认无新证据可填 `重复 {entry['suspected_duplicate_of']}`。"
+        )
+    if user_hint:
+        compact_hint = " / ".join(ln.strip() for ln in user_hint.splitlines() if ln.strip())
+        if compact_hint:
+            lines.append(f"> 用户备注：{compact_hint}")
+    lines.extend([
+        f"- 裁决: {decision}",
+        f"- 理由类别: {reason_cat}",
+    ])
+    if "\n" in note:
+        note_lines = note.splitlines()
+        lines.append(f"- 说明: {note_lines[0]}")
+        for cont in note_lines[1:]:
+            lines.append(f"  {cont}" if cont else "")
+    else:
+        lines.append(f"- 说明: {note}")
+    lines.append("")
+
+
 def render_verdict_markdown(
     *,
     board_meta: dict[str, Any],
     round_num: int,
     blocking_entries: list[dict[str, Any]],
     existing_verdicts: dict[str, dict[str, str]],
+    optional_items: list[dict[str, Any]] | None = None,
+    note_hints: dict[str, str] | None = None,
 ) -> str:
-    """Render `verdict.md` preserving any existing decisions by stable item ID (§4 idempotency)."""
+    """Render `verdict.md` preserving blocking and explicit optional (`采纳`/`驳回`) decisions by item ID."""
+    hints = note_hints or {}
     lines: list[str] = [
         f"# 裁决单 — {board_meta['alias']} (Round {round_num:02d})",
         "",
@@ -229,40 +268,32 @@ def render_verdict_markdown(
         "> - 普通阻塞项 `裁决` 可填：`采纳` | `驳回` | `不触达` | `重复 D<n>`",
         f"> - 若填 `不触达`，`理由类别` 必须三选一：`{'` | `'.join(DEFERRED_REASONS)}`",
         "> - `需人工判断` 项 `裁决` 可填：`已裁决` | `采纳` | `驳回` | `升级站主`",
+        "> - 选填非阻塞/超额项仅在明确指定 `采纳` | `驳回` 时记录（不计入阻塞项；未指定项默认归档）",
         "",
     ]
 
-    if not blocking_entries:
+    explicit_optional: list[dict[str, Any]] = []
+    for opt in optional_items or []:
+        prev_opt = existing_verdicts.get(opt["id"]) or {}
+        if (prev_opt.get("decision") or "").strip() in ("采纳", "驳回"):
+            explicit_optional.append(opt)
+
+    if not blocking_entries and not explicit_optional:
         lines.append("_本轮无待裁决阻塞项。_")
         return "\n".join(lines) + "\n"
 
-    for entry in blocking_entries:
-        eid = entry["id"]
-        prev = existing_verdicts.get(eid) or {}
-        decision = prev.get("decision") or "待填写"
-        reason_cat = prev.get("reason_category") or "无"
-        note = prev.get("note") or "待填写"
-        hint_line = ""
-        if entry.get("suspected_duplicate_of"):
-            hint_line = f"> 提示：疑似与冻结项 `{entry['suspected_duplicate_of']}` 重复；若确认无新证据可填 `重复 {entry['suspected_duplicate_of']}`。\n"
-        lines.extend([
-            f"### {eid}",
-            f"> [{entry['severity']}] {entry['title']}",
-        ])
-        if hint_line:
-            lines.append(hint_line.rstrip())
-        lines.extend([
-            f"- 裁决: {decision}",
-            f"- 理由类别: {reason_cat}",
-        ])
-        if "\n" in note:
-            note_lines = note.splitlines()
-            lines.append(f"- 说明: {note_lines[0]}")
-            for cont in note_lines[1:]:
-                lines.append(f"  {cont}" if cont else "")
-        else:
-            lines.append(f"- 说明: {note}")
-        lines.append("")
+    if not blocking_entries:
+        lines.extend(["_本轮无待裁决阻塞项。_", ""])
+    else:
+        for entry in blocking_entries:
+            eid = entry["id"]
+            _append_verdict_entry_lines(lines, entry, existing_verdicts.get(eid) or {}, hints.get(eid, ""))
+
+    if explicit_optional:
+        lines.extend(["## 选填非阻塞与超额项裁决（不计入阻塞项）", ""])
+        for opt in explicit_optional:
+            oid = opt["id"]
+            _append_verdict_entry_lines(lines, opt, existing_verdicts.get(oid) or {}, hints.get(oid, ""))
 
     return "\n".join(lines).rstrip() + "\n"
 
@@ -291,6 +322,17 @@ def append_ledgers_idempotent(
     deferred_path = board_dir / "deferred.md"
     backlog_path = board_dir / "backlog.md"
 
+    optional_candidates = [
+        *inbox_data.get("non_blocking_items", []),
+        *inbox_data.get("overflow_items", []),
+    ]
+    explicit_optional_entries = [
+        it
+        for it in optional_candidates
+        if (verdicts.get(it["id"], {}).get("decision") or "").strip() in ("采纳", "驳回")
+    ]
+    explicit_optional_ids = {it["id"] for it in explicit_optional_entries}
+
     # 1. history.md
     existing_history = history_path.read_text(encoding="utf-8") if history_path.is_file() else "# 历轮裁决流水\n\n"
     if marker not in existing_history:
@@ -317,6 +359,13 @@ def append_ledgers_idempotent(
                     + (f"（{v.get('reason_category')}）" if v.get("decision") == "不触达" else "")
                     + f"：{note_compact}"
                 )
+        for opt_entry in explicit_optional_entries:
+            oid = opt_entry["id"]
+            v_opt = verdicts.get(oid, {})
+            note_compact = " / ".join(ln.strip() for ln in v_opt.get("note", "").splitlines() if ln.strip())
+            h_lines.append(
+                f"- `{oid}` [{opt_entry['severity']}] {opt_entry['title']} → **{v_opt.get('decision', '')}**（选填）：{note_compact}"
+            )
         atomic_write_text(history_path, "\n".join(h_lines).rstrip() + "\n")
         written["history"] = True
 
@@ -351,11 +400,13 @@ def append_ledgers_idempotent(
         atomic_write_text(deferred_path, "\n".join(d_lines).rstrip() + "\n")
         written["deferred"] = True
 
-    # 3. backlog.md (minor / nit / out-of-scope)
+    # 3. backlog.md (minor / nit / out-of-scope excluding explicitly resolved optional items)
     existing_backlog = backlog_path.read_text(encoding="utf-8") if backlog_path.is_file() else "# Backlog（minor / nit / out-of-scope 沉淀池）\n\n"
     if marker not in existing_backlog:
         b_lines = [existing_backlog.rstrip(), "", marker, f"## Round {round_num:02d}"]
-        non_blocking = inbox_data.get("non_blocking_items", [])
+        non_blocking = [
+            it for it in inbox_data.get("non_blocking_items", []) if it["id"] not in explicit_optional_ids
+        ]
         if not non_blocking:
             b_lines.append("- 无")
         else:

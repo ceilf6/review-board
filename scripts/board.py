@@ -11,6 +11,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from rb_lib.cmd_attended import cmd_analyze, cmd_draft, cmd_mode, cmd_release  # noqa: E402
 from rb_lib.cmd_round import cmd_dispatch, cmd_join, cmd_open, cmd_submit  # noqa: E402
 from rb_lib.cmd_settle import cmd_check, cmd_close, cmd_collect, cmd_self_scan, cmd_status  # noqa: E402
 
@@ -39,6 +40,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_open.add_argument("--force-extra-round", action="store_true", help="达轮次上限后经人工确认继续开启新一轮")
     p_open.add_argument("--author-cli", help="作者会话 CLI 标识 (claude|codex|agy)")
     p_open.add_argument("--author-model", help="作者会话生效模型（用于推导厂商独立性）")
+    p_open.add_argument("--decision-mode", choices=("auto", "attended", "human"),
+                        help="决策模式：无人值守自动推进 (auto) 或人工把关 (attended，兼容别名 human；复审跨轮沿用)")
+    p_open.add_argument("--attended", action="store_true", help="启用人工把关模式（等价于 --decision-mode attended）")
+    p_open.add_argument("--gate-token", help="无原生会话宿主下跨轮切换回自动模式时携带的上一轮作者标识")
     p_open.add_argument("--wakeup", choices=("queue", "wait"), default="queue",
                         help="Codex 封轮通知：主动等待用 wait，后台唤醒用 queue（默认）")
     p_open.add_argument("--author-session", help="作者原生会话 ID（用于 codex queue 唤醒与消费回执）")
@@ -82,6 +87,50 @@ def build_parser() -> argparse.ArgumentParser:
     p_col.add_argument("--author-session", help="当前消费作者原生会话 ID")
     p_col.add_argument("--if-generation", type=int, help="与 --round 一起使用，仅消费本轮指定封轮代次的有效通知")
     p_col.set_defaults(func=cmd_collect)
+
+    p_an = sub.add_parser("analyze", help="提交作者对本轮意见的核实分析、同根因分组及快照代码引用")
+    p_an.add_argument("board", help="board_id 或别名")
+    p_an.add_argument("--round", type=int, help="指定轮次（默认当前轮）")
+    p_an.add_argument("--file", help="分析 JSON 文件路径（省略则从 stdin 读取）")
+    p_an.add_argument("--author-cli", help="当前作者 CLI")
+    p_an.add_argument("--author-session", help="当前作者原生会话 ID")
+    p_an.add_argument("--gate-token", help="无原生会话宿主下的本轮作者标识")
+    p_an.set_defaults(func=cmd_analyze)
+
+    p_dr = sub.add_parser("draft", help="读取或更新本轮人工把关共享决策草稿")
+    p_dr.add_argument("board", help="board_id 或别名")
+    p_dr.add_argument("--round", type=int, help="指定轮次（默认当前轮）")
+    p_dr.add_argument("--set", dest="set_choices", action="append", help="按 <item_id>=<决定> 设置选择（可多次传入）")
+    p_dr.add_argument("--reason-category", dest="reason_categories", action="append",
+                      help="按 <item_id>=<理由类别> 设置不触达分类（可多次传入）")
+    p_dr.add_argument("--note", dest="notes", action="append", help="按 <item_id>=<备注> 设置用户备注（可多次传入）")
+    p_dr.add_argument("--bulk-accept", action="store_true", help="将其余未显式选择的项目批量采用预填建议")
+    p_dr.add_argument("--expected-version", type=int, help="乐观并发校验的预期草稿版本号")
+    p_dr.add_argument("--author-cli", help="当前作者 CLI")
+    p_dr.add_argument("--author-session", help="当前作者原生会话 ID")
+    p_dr.add_argument("--gate-token", help="无原生会话宿主下的本轮作者标识")
+    p_dr.set_defaults(func=cmd_draft)
+
+    p_rel = sub.add_parser("release", help="校验用户已确认的草稿版本、冻结选择并登记本轮人工放行")
+    p_rel.add_argument("board", help="board_id 或别名")
+    p_rel.add_argument("--round", type=int, required=True, help="显式指定放行轮次")
+    p_rel.add_argument("--draft-version", type=int, required=True, help="作者刚读取的草稿版本号")
+    p_rel.add_argument("--analysis-version", type=int, help="作者刚读取的分析版本号")
+    p_rel.add_argument("--report-digest", help="作者刚读取的本轮报告摘要（可选二次校验）")
+    p_rel.add_argument("--author-cli", help="当前作者 CLI")
+    p_rel.add_argument("--author-session", help="当前作者原生会话 ID")
+    p_rel.add_argument("--gate-token", help="无原生会话宿主下的本轮作者标识")
+    p_rel.set_defaults(func=cmd_release)
+
+    p_mode = sub.add_parser("mode", help="在人工把关 (attended) 与无人值守 (auto) 之间切换讨论区模式")
+    p_mode.add_argument("board", help="board_id 或别名")
+    mode_grp = p_mode.add_mutually_exclusive_group(required=True)
+    mode_grp.add_argument("--decision-mode", choices=("auto", "attended", "human"), help="目标决策模式")
+    mode_grp.add_argument("--attended", action="store_true", help="切换为人工把关模式")
+    p_mode.add_argument("--author-cli", help="当前作者 CLI")
+    p_mode.add_argument("--author-session", help="当前作者原生会话 ID")
+    p_mode.add_argument("--gate-token", help="无原生会话宿主下的本轮作者标识")
+    p_mode.set_defaults(func=cmd_mode)
 
     p_chk = sub.add_parser("check", help="校验阻塞项裁决完整性、法定票数与收敛状态")
     p_chk.add_argument("board", help="board_id 或别名")

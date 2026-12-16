@@ -943,10 +943,16 @@ def trigger_author_wakeup(
     if not codex_bin:
         return {"triggered": False, "channel": "codex", "error": "codex binary not found"}
 
+    attended = (round_meta or {}).get("decision_mode") == "attended"
+    action_tail = (
+        "仅成功且未跳过时读取返回的 inbox_md，按人工把关模式提交核实分析；awaiting_release=true 时交付预填建议与看板链接后结束当前回合等待用户消息，禁止自行修改或结算。"
+        if attended
+        else "仅成功且未跳过时读取返回的 inbox_md 并裁决。"
+    )
     msg = (
         f"{wakeup_token} 讨论区 {board_meta['alias']} ({board_meta['board_id']}) 第 {round_num:02d} 轮评审已全部封轮。"
         f"请先单独执行 `review-board collect {board_meta['board_id']} --round {round_num} --if-generation {seal_gen}`。"
-        "若 skipped=true 则静默结束，不再读取或汇报。仅成功且未跳过时读取返回的 inbox_md 并裁决。"
+        f"若 skipped=true 则静默结束，不再读取或汇报。{action_tail}"
     )
     try:
         res = subprocess.run(
