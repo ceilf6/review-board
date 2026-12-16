@@ -14,6 +14,7 @@ if str(SCRIPT_DIR) not in sys.path:
 from rb_lib.cmd_attended import cmd_analyze, cmd_draft, cmd_mode, cmd_release  # noqa: E402
 from rb_lib.cmd_round import cmd_dispatch, cmd_join, cmd_open, cmd_submit  # noqa: E402
 from rb_lib.cmd_settle import cmd_check, cmd_close, cmd_collect, cmd_self_scan, cmd_status  # noqa: E402
+from rb_lib.web_server import cmd_serve  # noqa: E402
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -43,6 +44,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_open.add_argument("--decision-mode", choices=("auto", "attended", "human"),
                         help="决策模式：无人值守自动推进 (auto) 或人工把关 (attended，兼容别名 human；复审跨轮沿用)")
     p_open.add_argument("--attended", action="store_true", help="启用人工把关模式（等价于 --decision-mode attended）")
+    p_open.add_argument("--no-browser", action="store_true", help="人工把关模式下不自动调用系统浏览器打开看板")
     p_open.add_argument("--gate-token", help="无原生会话宿主下跨轮切换回自动模式时携带的上一轮作者标识")
     p_open.add_argument("--wakeup", choices=("queue", "wait"), default="queue",
                         help="Codex 封轮通知：主动等待用 wait，后台唤醒用 queue（默认）")
@@ -146,6 +148,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_st.add_argument("board", nargs="?", help="board_id 或别名（省略则列出全部注册讨论区）")
     p_st.add_argument("--round", type=int, help="指定轮次")
     p_st.set_defaults(func=cmd_status)
+
+    p_srv = sub.add_parser("serve", help="启动、复用或停止本机回环评审看板服务")
+    p_srv.add_argument("--board", help="按 board_id 或别名返回对应讨论区看板链接")
+    p_srv.add_argument("--stop", action="store_true", help="停止当前状态目录下的本地看板服务")
+    p_srv.add_argument("--daemon-run", action="store_true", help=argparse.SUPPRESS)
+    p_srv.add_argument("--preferred-port", type=int, default=0, help=argparse.SUPPRESS)
+    p_srv.add_argument("--idle-timeout", type=float, default=None, help=argparse.SUPPRESS)
+    p_srv.add_argument("--ready-file", help=argparse.SUPPRESS)
+    p_srv.set_defaults(func=cmd_serve)
 
     p_scan = sub.add_parser("self-scan", help="对仓库自身文件运行隐私扫描（CI 门禁）")
     p_scan.add_argument("path", nargs="?", default=".", help="扫描目录路径")

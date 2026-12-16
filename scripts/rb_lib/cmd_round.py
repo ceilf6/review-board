@@ -210,6 +210,11 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
             print(f"  - {h['source']}:{h['line']} [{h['rule']}]: {h['excerpt']}", file=sys.stderr)
         return 2
 
+    if not is_closed(round_dir, round_meta):
+        from .web_server import ensure_board_server
+
+        ensure_board_server(state_root, board_id)
+
     try:
         lock = file_lock if handoff else try_file_lock
         dispatch_lock_ctx = lock(round_dir / ".dispatch.lock")

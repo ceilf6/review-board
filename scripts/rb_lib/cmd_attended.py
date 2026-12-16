@@ -156,6 +156,9 @@ def cmd_analyze(args: argparse.Namespace) -> int:
                     seen_ids.add(iid)
                     iids.append(iid)
 
+                if len({by_id[iid]["entry_kind"] == "judgment" for iid in iids}) > 1:
+                    raise ValueError(f"分组 {iids} 不能混用人工判断项与普通评审意见")
+
                 rec_dec = str(raw_grp.get("recommended_decision") or "").strip()
                 rec_cat = str(raw_grp.get("recommended_reason_category") or "").strip()
                 if not rec_dec:
@@ -261,9 +264,13 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         atomic_write_json(round_dir / "inbox.json", inbox_data, mode=0o600)
         atomic_write_json(round_file, round_meta, mode=0o600)
 
+    from .web_server import ensure_board_server
+
+    srv = ensure_board_server(state_root, board_id)
     print(json.dumps({
         "board_id": board_id,
         "round": round_num,
+        "board_url": srv.get("url"),
         "analysis_version": next_ver,
         "draft_version": synced_draft["version"],
         "analysis_json": str(round_dir / "analysis.json"),
@@ -679,10 +686,14 @@ def cmd_mode(args: argparse.Namespace) -> int:
 
         atomic_write_json(board_dir / "board.json", board_meta, mode=0o600)
 
+    from .web_server import ensure_board_server
+
+    srv = ensure_board_server(state_root, board_id)
     out: dict[str, Any] = {
         "board_id": board_id,
         "decision_mode": target_mode,
         "current_round": cur_round,
+        "board_url": srv.get("url"),
         "preserved_explicit_ids": preserved_ids,
     }
     if generated_token:

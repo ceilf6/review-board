@@ -1,0 +1,944 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Review Board · 本地评审看板</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    --bg: #f5f4ef;
+    --paper: #ffffff;
+    --paper-soft: #eef3f1;
+    --masthead: #13282c;
+    --ink: #1a262b;
+    --muted: #5c6d74;
+    --line: #d7dfdd;
+    --accent: #0b6b58;
+    --accent-strong: #085244;
+    --accent-pale: #dff2ec;
+    --danger-bg: #fcebe3;
+    --danger-ink: #9c3a11;
+    --warn-bg: #fcf3dc;
+    --warn-ink: #8a5607;
+    --info-bg: #e8eef9;
+    --info-ink: #2c4c7e;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font: 15px/1.65 "Avenir Next", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  }
+  button, textarea, select { font: inherit; color: inherit; }
+  code, pre, .mono { font: 13px/1.6 "SFMono-Regular", "JetBrains Mono", Menlo, Consolas, monospace; }
+  header {
+    background: var(--masthead);
+    color: #ffffff;
+    border-bottom: 1px solid #0d1d20;
+  }
+  .shell { width: min(1320px, 94vw); margin: 0 auto; }
+  .mast {
+    min-height: 58px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    padding: 10px 0;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 18px;
+    font-weight: 650;
+    letter-spacing: -0.02em;
+  }
+  .brand small { color: #aec5c3; font-weight: 400; font-size: 13px; }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 6px;
+    font-size: 12.5px;
+    font-weight: 600;
+    white-space: nowrap;
+    background: var(--accent-pale);
+    color: var(--accent);
+  }
+  .pill.blocker, .pill.major { background: var(--danger-bg); color: var(--danger-ink); }
+  .pill.judgment { background: var(--warn-bg); color: var(--warn-ink); }
+  .pill.minor, .pill.nit, .pill.out-of-scope { background: var(--info-bg); color: var(--info-ink); }
+  .pill.masthead-badge { background: rgba(255, 255, 255, 0.14); color: #dff5ee; }
+  .hero {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 16px;
+    padding: 22px 0 16px;
+  }
+  h1, h2, h3, p { margin: 0; }
+  h1 { font-size: 24px; letter-spacing: -0.025em; }
+  h2 { font-size: 21px; line-height: 1.4; letter-spacing: -0.015em; margin: 8px 0 14px; }
+  h3 { font-size: 14px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); margin: 20px 0 8px; }
+  .sub { font-size: 13px; color: var(--muted); margin-top: 4px; }
+  .seats { display: flex; flex-wrap: wrap; gap: 14px; }
+  .seat {
+    font-size: 13px;
+    color: var(--muted);
+    background: var(--paper);
+    border: 1px solid var(--line);
+    padding: 5px 11px;
+    border-radius: 999px;
+  }
+  .seat b { color: var(--ink); }
+  .seat::before { content: "●"; font-size: 10px; margin-right: 6px; color: #c58b2b; }
+  .seat.done::before { color: #0c856a; }
+  .seat.failed::before, .seat.timeout::before { color: #b93d18; }
+  .rounds-bar {
+    display: flex;
+    gap: 8px;
+    overflow-x: auto;
+    padding-bottom: 14px;
+    border-bottom: 1px solid var(--line);
+  }
+  button {
+    cursor: pointer;
+    background: var(--paper);
+    border: 1px solid #c9d3d1;
+    border-radius: 7px;
+    padding: 7px 14px;
+    font-weight: 500;
+    transition: background-color 120ms ease, border-color 120ms ease;
+  }
+  button:hover:not(:disabled) { background: var(--paper-soft); border-color: #8fb1a7; }
+  button:focus-visible, textarea:focus, select:focus { outline: 2px solid var(--accent); outline-offset: 2px; }
+  button:disabled { opacity: 0.55; cursor: default; }
+  .round-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    white-space: nowrap;
+    padding: 8px 15px;
+  }
+  .round-btn small { font-size: 12px; color: var(--muted); }
+  .round-btn.active {
+    background: var(--masthead);
+    border-color: var(--masthead);
+    color: #ffffff;
+  }
+  .round-btn.active small { color: #b5ded4; }
+  .subtabs {
+    display: flex;
+    gap: 22px;
+    border-bottom: 1px solid var(--line);
+    margin-top: 4px;
+  }
+  .tab-btn {
+    border: 0;
+    border-bottom: 3px solid transparent;
+    border-radius: 0;
+    background: transparent;
+    padding: 11px 2px;
+    color: var(--muted);
+    font-size: 14.5px;
+  }
+  .tab-btn.active {
+    color: var(--accent);
+    border-bottom-color: var(--accent);
+    font-weight: 650;
+  }
+  .alert {
+    margin-top: 14px;
+    padding: 11px 15px;
+    border-radius: 8px;
+    background: var(--danger-bg);
+    color: var(--danger-ink);
+    font-size: 13.5px;
+    display: none;
+  }
+  .alert.visible { display: block; }
+  .workspace {
+    display: grid;
+    grid-template-columns: 330px minmax(0, 1fr);
+    gap: 18px;
+    align-items: start;
+    margin: 20px 0 42px;
+  }
+  aside, article.card-pane, article.doc-pane {
+    background: var(--paper);
+    border: 1px solid var(--line);
+    border-radius: 11px;
+  }
+  aside {
+    position: sticky;
+    top: 14px;
+    max-height: calc(100vh - 28px);
+    overflow-y: auto;
+  }
+  .aside-head, .aside-foot {
+    padding: 15px 17px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .aside-foot { border-top: 1px solid var(--line); }
+  .aside-foot button { width: 100%; font-size: 13.5px; }
+  .entry-btn {
+    width: 100%;
+    text-align: left;
+    border: 0;
+    border-top: 1px solid var(--line);
+    border-radius: 0;
+    padding: 14px 17px;
+    display: block;
+  }
+  .entry-btn.selected {
+    background: #eaf4f0;
+    box-shadow: inset 3px 0 0 var(--accent);
+  }
+  .entry-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    font-size: 12.5px;
+    color: var(--muted);
+    margin-bottom: 5px;
+  }
+  .entry-btn.selected .entry-top { color: var(--accent-strong); }
+  .entry-title { font-weight: 600; line-height: 1.45; }
+  .entry-meta { display: block; margin-top: 5px; font-size: 12px; color: var(--muted); }
+  article.card-pane { padding: 26px clamp(20px, 3vw, 44px) 30px; }
+  article.doc-pane { margin: 20px 0 42px; padding: 24px clamp(18px, 3vw, 40px); }
+  .row-between { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+  .callout {
+    margin: 16px 0;
+    padding: 14px 17px;
+    border-radius: 8px;
+    background: #edf7f3;
+    border-left: 3px solid var(--accent);
+  }
+  .callout.settled { background: #e6f4ed; }
+  .callout b { color: var(--accent-strong); }
+  .callout p { margin-top: 5px; white-space: pre-wrap; }
+  .snippet-box {
+    margin: 10px 0;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    overflow: hidden;
+  }
+  .snippet-head {
+    padding: 6px 12px;
+    background: #eef2f2;
+    border-bottom: 1px solid var(--line);
+    font-size: 12.5px;
+    color: var(--muted);
+  }
+  pre {
+    margin: 0;
+    padding: 13px 15px;
+    background: #f7f9f9;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .opt-list { display: grid; gap: 8px; margin: 10px 0; }
+  .opt-item { padding: 10px 13px; border: 1px solid var(--line); border-radius: 8px; background: #fafbfb; }
+  details { border-top: 1px solid var(--line); padding: 11px 0; }
+  summary { cursor: pointer; font-size: 13.5px; color: #3c525c; font-weight: 500; }
+  .finding-fields { margin: 10px 0; font-size: 14px; display: grid; gap: 6px; }
+  .finding-fields div { white-space: pre-wrap; }
+  .decision-zone {
+    border-top: 1px solid var(--line);
+    margin-top: 18px;
+    padding-top: 18px;
+  }
+  .choice-row { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0 12px; }
+  .choice-row button.on {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #ffffff;
+  }
+  .choice-row button.ghost { border-color: transparent; background: transparent; color: var(--muted); font-size: 13px; }
+  .reason-box { margin: 8px 0 12px; padding: 10px 12px; border-radius: 8px; background: #f4f7f6; }
+  textarea {
+    width: 100%;
+    min-height: 78px;
+    resize: vertical;
+    padding: 10px 12px;
+    border: 1px solid #c5d0ce;
+    border-radius: 8px;
+    background: #ffffff;
+  }
+  .save-state { font-size: 13px; color: var(--accent); font-weight: 500; }
+  .hint { font-size: 13.5px; color: var(--muted); margin-top: 12px; }
+  .banner-info {
+    margin: 18px 0 0;
+    padding: 14px 18px;
+    border-radius: 9px;
+    background: var(--paper);
+    border: 1px solid var(--line);
+    color: var(--muted);
+  }
+  @media (max-width: 860px) {
+    .workspace { grid-template-columns: 1fr; }
+    aside { position: static; max-height: 290px; }
+    .brand small { display: none; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="shell mast">
+    <span class="brand">
+      <svg width="24" height="26" viewBox="0 0 28 30" fill="none" aria-hidden="true">
+        <path d="M2 2h18v22H2z" stroke="#9ce8d3" stroke-width="2"/>
+        <path d="M7 9h8M7 14h5M8 28h17V9" stroke="#ffffff" stroke-width="2"/>
+        <path d="m13 17 4 4L27 9" stroke="#5fe0ba" stroke-width="2.8"/>
+      </svg>
+      <span>Review Board</span>
+      <small id="mast-kind"></small>
+    </span>
+    <span class="pill masthead-badge" id="mast-mode">加载中…</span>
+  </div>
+</header>
+
+<div class="shell">
+  <div class="hero">
+    <div>
+      <h1 id="board-title">Review Board</h1>
+      <div class="sub" id="board-sub">正在连接本地评审服务…</div>
+    </div>
+    <div class="seats" id="seats-bar"></div>
+  </div>
+
+  <div class="rounds-bar" id="rounds-bar" role="tablist" aria-label="评审轮次"></div>
+  <nav class="subtabs" aria-label="轮次视图">
+    <button type="button" class="tab-btn active" id="tab-issues">评审意见</button>
+    <button type="button" class="tab-btn" id="tab-target">评审对象</button>
+  </nav>
+
+  <div class="alert" id="alert-box" role="alert"></div>
+  <main id="main-root"></main>
+</div>
+
+<script>
+(() => {
+  const $ = (sel) => document.querySelector(sel);
+  const esc = (val) => String(val ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+
+  const pathMatch = location.pathname.match(/^\/board\/([0-9a-f]{8})\/?$/);
+  const boardId = pathMatch ? pathMatch[1] : "";
+  const API_HEADERS = { "X-Review-Board": "1", "Content-Type": "application/json" };
+
+  let followLatest = true;
+  let selectedRound = null;
+  let activeTab = "issues";
+  let selectedCardIdx = 0;
+  let state = null;
+  let loading = false;
+  let saving = false;
+  let dirty = false;
+  let isComposing = false;
+  let conflictLocked = false;
+  let pendingPatch = null;
+  let noteTimer = null;
+  let lastStateSignature = "";
+  const detailOpenState = new Map();
+
+  function computeStateSignature(s) {
+    if (!s) return "";
+    return JSON.stringify({
+      round: s.round,
+      round_status: s.round_status,
+      privacy_blocked: s.privacy_blocked,
+      current_round: s.current_round,
+      decision_mode: s.decision_mode,
+      board_decision_mode: s.board_decision_mode,
+      converged: s.converged,
+      sealed: s.sealed,
+      closed: s.closed,
+      ready: s.ready,
+      editable: s.editable,
+      awaiting_release: s.awaiting_release,
+      released: s.released,
+      all_seats_incomplete: s.all_seats_incomplete,
+      settled_result: s.settled_result,
+      scope: s.scope,
+      draft_version: s.draft?.version,
+      draft_frozen: s.draft?.frozen,
+      rounds: s.rounds,
+      seats: s.seats,
+      target_snap: s.target?.snapshot_id,
+      target_len: (s.target?.content || "").length,
+      cards: s.cards
+    });
+  }
+
+  function primaryCardItem(card) {
+    const items = card?.items || [];
+    return items.find((x) => x.entry_kind === "judgment")
+      || items.find((x) => x.entry_kind === "finding")
+      || items[0];
+  }
+
+  function setAlert(msg) {
+    const box = $("#alert-box");
+    box.textContent = msg || "";
+    box.className = msg ? "alert visible" : "alert";
+  }
+
+  function seatStatusLabel(st) {
+    return ({
+      done: "已交稿",
+      running: "评审中",
+      pending: "等待派发",
+      retrying: "退避重试中",
+      joined: "已占席",
+      timeout: "超时",
+      failed: "失败",
+      "blocked:egress": "出口阻断",
+      invalid_contract: "契约不合"
+    })[st] || st;
+  }
+
+  function cardPrimaryState(card) {
+    const items = card.items || [];
+    if (!items.length) return { badge: "", state: "recommended", pick: "", cat: "", note: "" };
+    const first = primaryCardItem(card);
+    if (state.closed || first.final_verdict) {
+      const fv = first.final_verdict;
+      return {
+        badge: fv ? `裁决 · ${fv.decision}` : "已归档",
+        state: "settled",
+        pick: fv ? fv.decision : "",
+        cat: fv ? fv.reason_category : "",
+        note: first.note || ""
+      };
+    }
+    if (items.some((x) => x.choice === "待讨论")) {
+      return { badge: "待讨论", state: "discuss", pick: "待讨论", cat: "", note: first.note || "" };
+    }
+    if (first.choice) {
+      return { badge: `已选 · ${first.choice}`, state: "selected", pick: first.choice, cat: first.reason_category || "", note: first.note || "" };
+    }
+    if (items.some((x) => (x.note || "").trim())) {
+      const rec = card.recommended_decision ? ` · 沿用${card.recommended_decision}` : "";
+      return { badge: `仅备注${rec}`, state: "note_only", pick: "", cat: "", note: first.note || "" };
+    }
+    return {
+      badge: card.recommended_decision ? `建议 · ${card.recommended_decision}` : "待裁决",
+      state: "recommended",
+      pick: "",
+      cat: "",
+      note: ""
+    };
+  }
+
+  async function fetchState(forceRound = null) {
+    if (!boardId || loading || saving || dirty || isComposing || conflictLocked) return;
+    loading = true;
+    try {
+      const targetRound = forceRound !== null ? forceRound : (followLatest ? null : selectedRound);
+      const endpoint = targetRound ? `/api/boards/${boardId}/rounds/${targetRound}` : `/api/boards/${boardId}`;
+      const resp = await fetch(endpoint, { headers: { "X-Review-Board": "1" } });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const next = await resp.json();
+      if (saving || dirty || isComposing || conflictLocked) return;
+      const nextSig = computeStateSignature(next);
+      if (forceRound === null && state && nextSig === lastStateSignature) {
+        setAlert("");
+        return;
+      }
+      const roundChanged = !state || state.round !== next.round;
+      state = next;
+      if (followLatest) selectedRound = next.round;
+      if (roundChanged) selectedCardIdx = 0;
+      if (selectedCardIdx >= (state.cards || []).length) selectedCardIdx = 0;
+      setAlert("");
+      render();
+    } catch (_err) {
+      setAlert("暂时无法连接本地看板服务，页面会自动重试；你也可以直接在原 CLI 会话中继续操作。");
+    } finally {
+      loading = false;
+    }
+  }
+
+  function queueDraftSave(patch, { debounceMs = 0 } = {}) {
+    if (!state || !state.editable || conflictLocked) return;
+    pendingPatch = {
+      choice_updates: { ...(pendingPatch?.choice_updates || {}), ...(patch.choice_updates || {}) },
+      reason_updates: { ...(pendingPatch?.reason_updates || {}), ...(patch.reason_updates || {}) },
+      note_updates: { ...(pendingPatch?.note_updates || {}), ...(patch.note_updates || {}) },
+      bulk_accept: Boolean(pendingPatch?.bulk_accept || patch.bulk_accept)
+    };
+    dirty = true;
+    const saveEl = $("#save-indicator");
+    if (saveEl) saveEl.textContent = "保存中…";
+    if (noteTimer) {
+      clearTimeout(noteTimer);
+      noteTimer = null;
+    }
+    if (debounceMs > 0) {
+      noteTimer = setTimeout(() => {
+        noteTimer = null;
+        flushDraftSave();
+      }, debounceMs);
+    } else {
+      flushDraftSave();
+    }
+  }
+
+  async function flushDraftSave() {
+    if (saving || !dirty || !pendingPatch || !state) return;
+    saving = true;
+    try {
+      while (dirty && pendingPatch) {
+        const currentPatch = pendingPatch;
+        pendingPatch = null;
+        dirty = false;
+        const resp = await fetch(`/api/boards/${boardId}/rounds/${state.round}/draft`, {
+          method: "POST",
+          headers: API_HEADERS,
+          body: JSON.stringify({
+            scope: state.scope,
+            version: state.draft.version,
+            ...currentPatch
+          })
+        });
+        if (!resp.ok) {
+          const errData = await resp.json().catch(() => ({}));
+          if (resp.status === 409) {
+            conflictLocked = true;
+            setAlert(errData.error || "保存被拒绝：当前轮次状态或草稿版本已更新，请先复制备注再刷新页面核对最新状态。");
+            const saveEl = $("#save-indicator");
+            if (saveEl) saveEl.textContent = "保存冲突（请刷新）";
+          } else {
+            setAlert(errData.error || `草稿校验未通过 (HTTP ${resp.status})`);
+            const saveEl = $("#save-indicator");
+            if (saveEl) saveEl.textContent = "保存未生效";
+            lastStateSignature = "";
+          }
+          return;
+        }
+        const saved = await resp.json();
+        state.draft.version = saved.version;
+        state.draft.updated_at = saved.updated_at;
+        lastStateSignature = computeStateSignature(state);
+      }
+      const saveEl = $("#save-indicator");
+      if (saveEl) saveEl.textContent = `已保存到本机 · v${state.draft.version}`;
+    } catch (_err) {
+      conflictLocked = true;
+      setAlert("无法写入本地草稿，请复制当前备注后刷新页面或直接在聊天会话告知作者。");
+      const saveEl = $("#save-indicator");
+      if (saveEl) saveEl.textContent = "保存失败";
+    } finally {
+      saving = false;
+    }
+  }
+
+  function choiceForCardItem(it, val) {
+    if (val === "不触达" && it.entry_kind === "optional") return "归档";
+    if (val.startsWith("重复 ") && it.entry_kind === "optional") return "驳回";
+    if (val === "归档" && it.entry_kind === "finding") return "";
+    return val;
+  }
+
+  function applyLocalCardMutation(card, { choice, reasonCategory, note }) {
+    for (const it of card.items) {
+      if (choice !== undefined) {
+        const mapped = choice ? choiceForCardItem(it, choice) : "";
+        it.choice = mapped;
+        if (mapped !== "不触达") it.reason_category = "";
+      }
+      if (reasonCategory !== undefined && it.entry_kind === "finding") {
+        it.reason_category = reasonCategory;
+      }
+      if (note !== undefined) {
+        it.note = note;
+      }
+    }
+  }
+
+  function allowedChoicesForCard(card) {
+    if (card.entry_kind === "judgment") {
+      return ["已裁决", "采纳", "驳回", "升级站主", "待讨论"];
+    }
+    if (card.entry_kind === "optional") {
+      return ["归档", "采纳", "驳回", "待讨论"];
+    }
+    const base = ["采纳", "驳回", "不触达"];
+    for (const did of (state.deferred_ids || [])) {
+      base.push(`重复 ${did}`);
+    }
+    base.push("待讨论");
+    return base;
+  }
+
+  function render() {
+    if (!state) return;
+    lastStateSignature = computeStateSignature(state);
+    const prevAsideScroll = $("#cards-aside") ? $("#cards-aside").scrollTop : 0;
+    const prevNote = $("#note-input");
+    const restoreFocus = Boolean(prevNote && document.activeElement === prevNote);
+    const prevSelStart = restoreFocus ? prevNote.selectionStart : null;
+    const prevSelEnd = restoreFocus ? prevNote.selectionEnd : null;
+    const modeText = state.decision_mode === "attended" ? "人工把关" : "无人值守";
+    const readOnlySuffix = state.editable ? "" : " · 只读";
+    $("#mast-kind").textContent = state.kind === "code" ? "/ 代码评审" : "/ 方案评审";
+    $("#mast-mode").textContent = `${modeText} · 第 ${state.round} 轮${readOnlySuffix}`;
+    $("#board-title").textContent = state.alias;
+
+    let phaseDesc = state.privacy_blocked
+      ? "本轮被隐私闸门拦截并中止，请在 CLI 修复后重新 open"
+      : "独立评审进行中，收齐后自动刷新";
+    if (state.ready) {
+      if (state.all_seats_incomplete) phaseDesc = "全员席位未完成有效报告（评审未完成）";
+      else if (!state.cards.length) phaseDesc = state.closed ? "本轮无意见 · 已结算" : "本轮无待处理意见";
+      else if (state.closed) phaseDesc = "已结算归档 · 历史只读";
+      else if (state.released) phaseDesc = "已登记人工放行 · 作者执行中（只读）";
+      else if (state.editable) phaseDesc = "等待你的把关决定（确认后回原会话说「继续」）";
+      else phaseDesc = "无人值守自动模式 · 只读看板";
+    }
+    $("#board-sub").textContent = `${state.board_id}  ·  第 ${state.round}/${state.current_round} 轮  ·  ${phaseDesc}`;
+
+    $("#seats-bar").innerHTML = (state.seats || []).map((s) => {
+      const cls = s.status === "done" ? "done" : (s.status === "failed" || s.status === "timeout" ? "failed" : "");
+      const verdictSuffix = s.verdict ? ` (${s.verdict})` : "";
+      return `<span class="seat ${cls}" title="${esc(s.model)} · ${esc(s.vendor)}"><b>${esc(s.display_name)}</b> ${esc(seatStatusLabel(s.status) + verdictSuffix)}</span>`;
+    }).join("");
+
+    $("#rounds-bar").innerHTML = (state.rounds || []).map((r) => {
+      const isCur = r.round === state.round;
+      const tag = r.closed ? "已结算" : (r.privacy_blocked ? "隐私拦截" : (r.round === state.current_round ? "当前" : r.status));
+      return `<button type="button" class="round-btn ${isCur ? "active" : ""}" data-round="${r.round}" aria-selected="${isCur}">第 ${r.round} 轮 <small>${esc(tag)}</small></button>`;
+    }).join("");
+
+    document.querySelectorAll("[data-round]").forEach((btn) => {
+      btn.onclick = async () => {
+        if (saving || dirty) {
+          setAlert("当前草稿正在保存，请稍候再切换轮次。");
+          return;
+        }
+        conflictLocked = false;
+        const rnum = Number(btn.dataset.round);
+        followLatest = (rnum === state.current_round);
+        selectedRound = rnum;
+        await fetchState(rnum);
+      };
+    });
+
+    const cardsCount = state.ready ? ` (${state.cards.length})` : "";
+    $("#tab-issues").textContent = `评审意见${cardsCount}`;
+    $("#tab-target").textContent = state.target?.label || "评审对象";
+    $("#tab-issues").className = `tab-btn ${activeTab === "issues" ? "active" : ""}`;
+    $("#tab-target").className = `tab-btn ${activeTab === "target" ? "active" : ""}`;
+
+    const root = $("#main-root");
+    if (activeTab === "target" || !state.ready || !state.cards.length) {
+      let banner = "";
+      if (activeTab === "issues") {
+        if (state.privacy_blocked) banner = `<div class="banner-info">本轮快照未通过隐私扫描并已自动中止清理，请在终端移除敏感内容后重新执行 open。</div>`;
+        else if (!state.ready) banner = `<div class="banner-info">各评审席位正在独立运行，汇总完成后此处会自动展示问题清单；下方可先查阅${esc(state.target?.label || "当轮标的")}。</div>`;
+        else if (state.all_seats_incomplete) banner = `<div class="banner-info">本轮所有席位均超时或失败，不能判定通过，请在 CLI 中检查原因或使用 --retry-failed 重试。</div>`;
+        else banner = `<div class="banner-info">本轮没有收到需要裁决的修改意见。</div>`;
+      }
+      root.innerHTML = `${banner}<article class="doc-pane"><div class="row-between"><h2>${esc(state.target?.label || "评审对象")}</h2><span class="mono sub">${esc(state.target?.snapshot_id || "")}</span></div><pre>${esc(state.target?.content || "")}</pre></article>`;
+      return;
+    }
+
+    root.innerHTML = `<div class="workspace"><aside id="cards-aside"></aside><article class="card-pane" id="card-detail"></article></div>`;
+    renderSidebar();
+    if ($("#cards-aside")) $("#cards-aside").scrollTop = prevAsideScroll;
+    renderDetail();
+    if (restoreFocus) {
+      const nextNote = $("#note-input");
+      if (nextNote && !nextNote.disabled) {
+        nextNote.focus({ preventScroll: true });
+        if (prevSelStart !== null && prevSelEnd !== null) {
+          try { nextNote.setSelectionRange(prevSelStart, prevSelEnd); } catch (_e) {}
+        }
+      }
+    }
+  }
+
+  function renderSidebar() {
+    const cards = state.cards || [];
+    let summaryText = "";
+    if (state.closed) {
+      const adopted = cards.filter((c) => primaryCardItem(c)?.final_verdict?.decision === "采纳").length;
+      const rejected = cards.filter((c) => primaryCardItem(c)?.final_verdict?.decision === "驳回").length;
+      summaryText = `${adopted} 采纳 · ${rejected} 驳回`;
+    } else {
+      const states = cards.map((c) => cardPrimaryState(c).state);
+      const sel = states.filter((s) => s === "selected").length;
+      const noteOnly = states.filter((s) => s === "note_only").length;
+      const disc = states.filter((s) => s === "discuss").length;
+      summaryText = `${sel} 已选 · ${noteOnly} 仅备注` + (disc ? ` · ${disc} 待讨论` : "");
+    }
+
+    const listHtml = cards.map((card, idx) => {
+      const st = cardPrimaryState(card);
+      const mergedHint = card.item_ids.length > 1 ? ` · 合并 ${card.item_ids.length} 项` : "";
+      return `<button type="button" class="entry-btn ${idx === selectedCardIdx ? "selected" : ""}" data-idx="${idx}">
+        <span class="entry-top"><span class="mono">#${esc(card.card_id)}${esc(mergedHint)}</span><span>${esc(st.badge)}</span></span>
+        <div class="entry-title">${esc(card.title)}</div>
+        <span class="entry-meta">${esc(card.sources.join(" + "))} · ${esc(card.severity)}</span>
+      </button>`;
+    }).join("");
+
+    const bulkHtml = state.editable
+      ? `<div class="aside-foot"><button type="button" id="bulk-accept-btn">其余未选项采用建议</button></div>`
+      : "";
+
+    $("#cards-aside").innerHTML = `<div class="aside-head"><b>本轮条目 · ${cards.length}</b><small class="sub">${esc(summaryText)}</small></div>${listHtml}${bulkHtml}`;
+
+    document.querySelectorAll("[data-idx]").forEach((el) => {
+      el.onclick = () => {
+        selectedCardIdx = Number(el.dataset.idx);
+        renderSidebar();
+        renderDetail();
+      };
+    });
+
+    const bulkBtn = $("#bulk-accept-btn");
+    if (bulkBtn) {
+      bulkBtn.onclick = () => {
+        for (const card of cards) {
+          const first = primaryCardItem(card);
+          if (first && !first.choice && card.recommended_decision) {
+            applyLocalCardMutation(card, {
+              choice: card.recommended_decision,
+              reasonCategory: card.recommended_decision === "不触达" ? (card.recommended_reason_category || "") : ""
+            });
+          }
+        }
+        renderSidebar();
+        renderDetail();
+        queueDraftSave({ bulk_accept: true });
+      };
+    }
+  }
+
+  function renderDetail() {
+    const card = (state.cards || [])[selectedCardIdx];
+    if (!card) return;
+    const st = cardPrimaryState(card);
+    const first = primaryCardItem(card);
+    const effectiveChoice = first.choice || card.recommended_decision || "";
+    const effectiveCat = first.reason_category || (effectiveChoice === card.recommended_decision ? card.recommended_reason_category : "") || "";
+
+    let settledHtml = "";
+    if (first.final_verdict) {
+      const fv = first.final_verdict;
+      const catSuffix = fv.decision === "不触达" && fv.reason_category ? `（${fv.reason_category}）` : "";
+      const userNoteHtml = first.note ? `<p><b>人工备注：</b>${esc(first.note)}</p>` : "";
+      settledHtml = `<div class="callout settled"><b>最终裁决 · ${esc(fv.decision + catSuffix)}</b><p>${esc(fv.note)}</p>${userNoteHtml}</div>`;
+    } else if (state.closed) {
+      settledHtml = `<div class="callout settled"><b>已归档待办</b><p>本条非阻塞建议未单独指定采纳或驳回，已按默认规则归入待办记录。</p></div>`;
+    }
+
+    const verifyHtml = card.verification
+      ? `<h3>作者核实依据</h3><p style="white-space:pre-wrap">${esc(card.verification)}</p>`
+      : "";
+
+    const snippetsHtml = (card.snippets && card.snippets.length)
+      ? `<h3>存档快照上下文</h3>` + card.snippets.map((sn) => `
+          <div class="snippet-box">
+            <div class="snippet-head mono">${esc(sn.path)} : L${esc(sn.start_line)}-L${esc(sn.end_line)}${sn.label ? " · " + esc(sn.label) : ""}</div>
+            <pre>${esc(sn.content)}</pre>
+          </div>`).join("")
+      : "";
+
+    const optionsHtml = (card.options && card.options.length)
+      ? `<h3>可选取舍方案</h3><div class="opt-list">` + card.options.map((op) => `
+          <div class="opt-item"><b>${esc(op.label)}</b>${op.description ? `<div class="sub">${esc(op.description)}</div>` : ""}</div>`).join("") + `</div>`
+      : "";
+
+    const recHtml = card.recommended_decision
+      ? `<div class="callout"><b>作者预填建议 · ${esc(card.recommended_decision)}${card.recommended_reason_category ? "（" + esc(card.recommended_reason_category) + "）" : ""}</b>${card.recommendation_note ? `<p>${esc(card.recommendation_note)}</p>` : ""}</div>`
+      : "";
+
+    const originalsHtml = card.items.map((it) => {
+      const dkey = `${state.round}:${it.id}`;
+      const isOpen = detailOpenState.has(dkey) ? detailOpenState.get(dkey) : !card.verification;
+      return `
+      <details data-detail-key="${esc(dkey)}" ${isOpen ? "open" : ""}>
+        <summary>${esc(it.id)} · ${esc(it.seat_label)} [${esc(it.severity)}] — 查看原始评审条目</summary>
+        <div class="finding-fields">
+          ${it.evidence ? `<div><b>依据：</b>${esc(it.evidence)}</div>` : ""}
+          ${it.impact ? `<div><b>影响：</b>${esc(it.impact)}</div>` : ""}
+          ${it.suggestion ? `<div><b>建议：</b>${esc(it.suggestion)}</div>` : ""}
+        </div>
+        ${it.raw_block ? `<pre>${esc(it.raw_block)}</pre>` : ""}
+      </details>`;
+    }).join("");
+
+    let decisionHtml = "";
+    if (!state.closed) {
+      const choices = allowedChoicesForCard(card);
+      const originMap = {
+        selected: "你的明确选择",
+        discuss: "待与作者讨论澄清",
+        note_only: "仅填写备注（沿用建议）",
+        recommended: card.recommended_decision ? "预填推荐" : "尚未选择"
+      };
+      const btns = choices.map((c) => {
+        const isOn = (first.choice ? first.choice === c : (!first.choice && c === card.recommended_decision));
+        return `<button type="button" class="choice-btn ${isOn ? "on" : ""}" data-choice="${esc(c)}" ${state.editable ? "" : "disabled"} aria-pressed="${isOn}">${esc(c)}</button>`;
+      }).join("");
+      const resetBtn = (state.editable && first.choice)
+        ? `<button type="button" class="ghost" id="reset-choice-btn">恢复预填建议</button>`
+        : "";
+
+      let reasonHtml = "";
+      if (effectiveChoice === "不触达" && card.entry_kind === "finding") {
+        const reasonOpts = (state.deferred_reasons || []).map((r) => `
+          <button type="button" class="reason-btn ${effectiveCat === r ? "on" : ""}" data-reason="${esc(r)}" ${state.editable ? "" : "disabled"}>${esc(r)}</button>
+        `).join("");
+        reasonHtml = `<div class="reason-box"><div class="sub" style="margin-bottom:6px">「不触达」必选三选一理由类别：</div><div class="choice-row" style="margin:0">${reasonOpts}</div></div>`;
+      }
+
+      const saveText = saving
+        ? "保存中…"
+        : (state.draft.version > 0 ? `已保存到本机 · v${state.draft.version}` : "尚未修改草稿");
+      const nextBtn = selectedCardIdx < state.cards.length - 1
+        ? `<button type="button" id="next-card-btn">下一项 →</button>`
+        : "";
+
+      decisionHtml = `
+        <div class="decision-zone">
+          <div class="row-between">
+            <b>本轮把关选择</b>
+            <small class="sub">${esc(originMap[st.state] || "")}</small>
+          </div>
+          <div class="choice-row">${btns}${resetBtn}</div>
+          ${reasonHtml}
+          <textarea id="note-input" maxlength="4000" placeholder="可补充具体改法、驳回依据，或写下想在原会话追问的问题…" aria-label="补充备注" ${state.editable ? "" : "disabled"}>${esc(first.note || "")}</textarea>
+          <div class="row-between" style="margin-top:11px">
+            <span class="save-state" id="save-indicator" role="status">${esc(saveText)}</span>
+            ${nextBtn}
+          </div>
+          <div class="hint">点选与刷新只会保存在本机草稿，不会触发代码修改或放行。可在原会话按编号追问（如「#${esc(card.card_id)} 为什么？」），全部确认后在原会话发送「继续」。</div>
+        </div>`;
+    }
+
+    $("#card-detail").innerHTML = `
+      <div class="row-between">
+        <span class="mono sub">#${esc(card.card_id)} · ${esc(card.item_ids.join(", "))}</span>
+        <span class="pill ${esc(card.severity)}">${esc(card.severity)}</span>
+      </div>
+      <h2>${esc(card.title)}</h2>
+      ${settledHtml}
+      ${verifyHtml}
+      ${snippetsHtml}
+      ${optionsHtml}
+      ${recHtml}
+      ${originalsHtml}
+      ${decisionHtml}`;
+
+    document.querySelectorAll("details[data-detail-key]").forEach((det) => {
+      det.ontoggle = () => {
+        const k = det.dataset.detailKey;
+        if (!k) return;
+        detailOpenState.set(k, Boolean(det.open));
+      };
+    });
+
+    document.querySelectorAll(".choice-btn").forEach((btn) => {
+      btn.onclick = () => {
+        const val = btn.dataset.choice || "";
+        applyLocalCardMutation(card, { choice: val });
+        const updates = {};
+        for (const it of card.items) updates[it.id] = val ? choiceForCardItem(it, val) : "";
+        renderSidebar();
+        renderDetail();
+        queueDraftSave({ choice_updates: updates });
+      };
+    });
+
+    const resetBtn = $("#reset-choice-btn");
+    if (resetBtn) {
+      resetBtn.onclick = () => {
+        applyLocalCardMutation(card, { choice: "" });
+        const updates = {};
+        for (const it of card.items) updates[it.id] = "";
+        renderSidebar();
+        renderDetail();
+        queueDraftSave({ choice_updates: updates });
+      };
+    }
+
+    document.querySelectorAll(".reason-btn").forEach((btn) => {
+      btn.onclick = () => {
+        const cat = btn.dataset.reason || "";
+        const pickUpdates = {};
+        const catUpdates = {};
+        for (const it of card.items) {
+          pickUpdates[it.id] = choiceForCardItem(it, "不触达");
+          if (it.entry_kind === "finding") catUpdates[it.id] = cat;
+        }
+        applyLocalCardMutation(card, { choice: "不触达", reasonCategory: cat });
+        renderSidebar();
+        renderDetail();
+        queueDraftSave({ choice_updates: pickUpdates, reason_updates: catUpdates });
+      };
+    });
+
+    const noteEl = $("#note-input");
+    if (noteEl) {
+      noteEl.oninput = (ev) => {
+        const val = ev.target.value;
+        applyLocalCardMutation(card, { note: val });
+        const noteUpdates = {};
+        for (const iid of card.item_ids) noteUpdates[iid] = val;
+        renderSidebar();
+        queueDraftSave({ note_updates: noteUpdates }, { debounceMs: 220 });
+      };
+      noteEl.onblur = () => {
+        if (noteTimer) {
+          clearTimeout(noteTimer);
+          noteTimer = null;
+          flushDraftSave();
+        }
+      };
+    }
+
+    const nextBtn = $("#next-card-btn");
+    if (nextBtn) {
+      nextBtn.onclick = () => {
+        selectedCardIdx += 1;
+        renderSidebar();
+        renderDetail();
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      };
+    }
+  }
+
+  $("#tab-issues").onclick = () => { activeTab = "issues"; render(); };
+  $("#tab-target").onclick = () => { activeTab = "target"; render(); };
+  document.addEventListener("compositionstart", () => { isComposing = true; });
+  document.addEventListener("compositionend", () => { isComposing = false; });
+  window.addEventListener("beforeunload", (ev) => {
+    if (dirty || saving) {
+      ev.preventDefault();
+      ev.returnValue = "";
+    }
+  });
+
+  fetchState();
+  setInterval(() => fetchState(), 2500);
+})();
+</script>
+</body>
+</html>
