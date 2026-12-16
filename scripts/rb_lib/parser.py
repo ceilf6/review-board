@@ -226,6 +226,8 @@ CHECK_ITEM_RE = re.compile(
 
 def _is_pass_summary(body: str) -> bool:
     """Only complete declarations and literal reference/result pairs are unambiguous."""
+    if re.fullmatch(r"(?:LGTM[.:]?\s*)?no issues found(?: in the diff)?[.!]?", body, re.IGNORECASE):
+        return True
     declaration, *checks = CHECK_LIST_RE.split(body, maxsplit=1)
     if not NO_FINDINGS_RE.fullmatch(declaration.strip()):
         return False
@@ -320,9 +322,11 @@ def parse_review_markdown(
     pos += len(all_lines[line_idx])
     after_headers = cleaned[pos:]
 
-    summary_match = SUMMARY_RE.search(after_headers)
-    structured_summary = summary_match.group(1).strip() if summary_match else ""
+    summaries = [note.strip() for note in SUMMARY_RE.findall(after_headers) if note.strip()]
+    structured_summary = "\n".join(summaries)
     body_text = SUMMARY_RE.sub("", after_headers)
+    if verdict == "通过" and any(not _is_pass_summary(note) for note in summaries):
+        body_text = SUMMARY_RE.sub(r"核对说明：\1", after_headers)
     body_wo_headers = body_text.strip()
 
     has_dup_header, headings, _ = _scan_unfenced_body_structure(body_text)

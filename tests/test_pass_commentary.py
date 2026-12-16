@@ -113,7 +113,7 @@ class PassCommentaryTests(unittest.TestCase):
     def test_claude_structured_summary_and_findings_are_separate(self):
         from rb_lib.parser import translate_claude_json_to_markdown
 
-        payload = {"verdict": "通过", "snapshot": "docs-r01-test", "summary": COMMENTARY, "findings": []}
+        payload = {"verdict": "通过", "snapshot": "docs-r01-test", "findings": []}
         data = {"type": "result", "subtype": "success", "is_error": False, "structured_output": payload}
 
         def translate():
@@ -121,9 +121,16 @@ class PassCommentaryTests(unittest.TestCase):
             return parse_review_markdown(md, expected_snapshot_id="docs-r01-test", round_num=1,
                                          seat_id="seat-01", seat_label="claude")
 
+        self.assertEqual(translate()["seat_state"], "valid-pass")
+        payload["summary"] = "src/a.py:1 会覆盖用户数据"
+        result = translate()
+        self.assertEqual(result["seat_state"], "valid-issues")
+        self.assertEqual(result["items"][0]["local_id"], "UNPARSED")
+        self.assertIn(payload["summary"], result["items"][0]["raw_block"])
+        payload["summary"] = "本轮不提意见。"
         result = translate()
         self.assertEqual(result["seat_state"], "valid-pass")
-        self.assertEqual(result["summary_note"], " ".join(COMMENTARY.split()))
+        self.assertEqual(result["summary_note"], payload["summary"])
         payload["findings"].append({"title": "竞态", "severity": "major", "evidence": "a:1",
                                    "impact": "覆盖数据", "suggestion": "加锁"})
         self.assertEqual(translate()["seat_state"], "valid-issues")
@@ -149,8 +156,7 @@ class PassCommentaryTests(unittest.TestCase):
                 "schema = json.loads(sys.argv[sys.argv.index('--json-schema') + 1])\n"
                 "assert 'findings' in schema['required']\n"
                 "print(json.dumps(dict(type='result', subtype='success', is_error=False, "
-                "structured_output=dict(verdict='通过', snapshot=snap, findings=[], "
-                f"summary={COMMENTARY!r}))))"
+                "structured_output=dict(verdict='通过', snapshot=snap, findings=[]))))"
             ))
             cfg = root / "reviewers.json"
             cfg.write_text(json.dumps({
@@ -172,5 +178,5 @@ class PassCommentaryTests(unittest.TestCase):
             self.assertTrue(cli("check", bid)["converged"])
             self.assertTrue(cli("close", bid)["converged"])
             round_dir = Path(board["board_dir"]) / "round-01"
-            self.assertIn(" ".join(COMMENTARY.split()), (round_dir / "reviews/seat-01.md").read_text())
+            self.assertEqual(len((round_dir / "reviews/seat-01.md").read_text().splitlines()), 2)
             self.assertFalse(list((round_dir / "logs").glob("*.raw.json")))
