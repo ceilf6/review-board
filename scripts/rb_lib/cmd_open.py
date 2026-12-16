@@ -14,6 +14,7 @@ import subprocess
 import sys
 from typing import Any
 
+from .attended import ensure_round_gate_token, normalize_decision_mode
 from .wakeup import mode_summary
 from .locks import (
     allocate_board_id,
@@ -231,6 +232,15 @@ def cmd_open(args: argparse.Namespace) -> int:
         rev_cfg = load_reviewers_config(SKILL_ROOT, state_root, cfg_path)
     except Exception as exc:
         print(f"错误: 读取 reviewers 配置失败: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        normalize_decision_mode(
+            getattr(args, "decision_mode", None),
+            attended_flag=bool(getattr(args, "attended", False)),
+        )
+    except ValueError as exc:
+        print(f"错误: {exc}", file=sys.stderr)
         return 2
 
     if args.timeout is not None and int(args.timeout) <= 0:
@@ -457,6 +467,13 @@ def cmd_open(args: argparse.Namespace) -> int:
                     "created_at": utc_now_iso(),
                 }
 
+            decision_mode = normalize_decision_mode(
+                getattr(args, "decision_mode", None),
+                attended_flag=bool(getattr(args, "attended", False)),
+                fallback=str(board_meta.get("decision_mode") or "auto"),
+            )
+            board_meta["decision_mode"] = decision_mode
+
             round_dir = board_dir / f"round-{next_round:02d}"
             round_input_dir = round_dir / "input"
             if round_dir.exists() and not reuse_aborted_round:
@@ -646,6 +663,7 @@ def cmd_open(args: argparse.Namespace) -> int:
                 "dispatch_started_epoch": None,
                 "deadline_epoch": None,
                 "sealed": blocked_by_privacy,
+                "decision_mode": decision_mode,
                 "wakeup_mode": getattr(args, "wakeup", "queue"),
                 "seal_generation": 1,
                 "sealed_at": utc_now_iso() if blocked_by_privacy else None,
@@ -662,6 +680,7 @@ def cmd_open(args: argparse.Namespace) -> int:
                 "created_at": utc_now_iso(),
             }
 
+            generated_gate_token = None if blocked_by_privacy else ensure_round_gate_token(board_meta, round_meta)
             board_meta["current_round"] = next_round
             board_meta["updated_at"] = utc_now_iso()
             if not blocked_by_privacy:
@@ -690,7 +709,7 @@ def cmd_open(args: argparse.Namespace) -> int:
             print(f"  - {h['source']}:{h['line']} [{h['rule']}]: {h['excerpt']}", file=sys.stderr)
         return 2
 
-    print(json.dumps({
+    out_payload: dict[str, Any] = {
         "board_id": board_id,
         "alias": alias,
         "round": next_round,
@@ -705,5 +724,8 @@ def cmd_open(args: argparse.Namespace) -> int:
         "fallback_seats": fallback_names,
         "timeout_mode": timeout_mode,
         "round_budget_sec": timeout_sec,
-    }, ensure_ascii=False, indent=2))
+    }
+    if generated_gate_token:
+        out_payload["author_gate_token"] = generated_gate_token
+    print(json.dumps(out_payload, ensure_ascii=False, indent=2))
     return 0
