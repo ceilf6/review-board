@@ -31,7 +31,7 @@ VERDICT_LINE_RE = re.compile(r"^##\s*结论\s*[:：]\s*(.+?)\s*$", re.MULTILINE)
 SNAPSHOT_LINE_RE = re.compile(r"^##\s*快照\s*[:：]\s*(\S+)\s*$", re.MULTILINE)
 ITEM_HEADING_RE = re.compile(r"^###\s*\[([A-Za-z0-9_-]+)\]\s*(.+?)\s*$", re.MULTILINE)
 REOPEN_TAG_RE = re.compile(r"\[reopen\s*:\s*(D\d+)\]", re.IGNORECASE)
-SUMMARY_RE = re.compile(r"^<!--\s*(?:agy|claude)-summary:\s*(.*?)\s*-->$", re.MULTILINE)
+SUMMARY_RE = re.compile(r"^<!--\s*(?:agy|claude|codex)-summary:\s*(.*?)\s*-->$", re.MULTILINE)
 
 
 def strip_ansi(text: str) -> str:
@@ -71,6 +71,14 @@ def translate_claude_json_to_markdown(raw_json_text: str) -> str:
             or data.get("subtype") != "success" or data.get("is_error") is not False):
         raise ValueError("claude 结构化评审未成功完成")
     return _structured_review_markdown(data.get("structured_output"), "claude")
+
+
+def translate_codex_json_to_markdown(raw_json_text: str) -> str:
+    """Parse `codex exec --output-schema -o` JSON output and render §5 Markdown."""
+    cleaned = raw_json_text.strip()
+    if not cleaned:
+        raise ValueError("codex 输出为空")
+    return _structured_review_markdown(json.loads(cleaned), "codex")
 
 
 def _structured_review_markdown(payload: Any, provider: str) -> str:
@@ -212,32 +220,6 @@ def _scan_unfenced_body_structure(body_text: str) -> tuple[bool, list[tuple[int,
     return False, headings, "\n".join(unfenced_nonquote_lines).strip()
 
 
-NO_FINDINGS_RE = re.compile(
-    r"(?:本轮|本次)?(?:不提(?:修改)?意见|无(?:修改|评审)?意见|无问题|"
-    r"(?:未|没有)发现(?:需要修改的|新的|任何)?问题)[。.!！]?"
-)
-CHECK_LIST_RE = re.compile(r"(?:核对过的地方|核对范围|检查范围|核对说明)[：:]")
-CHECK_REFERENCE = r"[-*]\s+(?:§\d+(?:\.\d+)*|`[A-Za-z0-9_./-]+:\d+(?:-\d+)?`)"
-CHECK_ITEM_RE = re.compile(
-    CHECK_REFERENCE + r"\s*[：:]\s*"
-    r"(?:一致|没有矛盾|核对通过|验证通过)[。.]?"
-)
-
-
-def _is_pass_summary(body: str) -> bool:
-    """Only complete declarations and literal reference/result pairs are unambiguous."""
-    if re.fullmatch(r"(?:LGTM[.:]?\s*)?no issues found(?: in the diff)?[.!]?", body, re.IGNORECASE):
-        return True
-    declaration, *checks = CHECK_LIST_RE.split(body, maxsplit=1)
-    if not NO_FINDINGS_RE.fullmatch(declaration.strip()):
-        return False
-    if not checks:
-        return True
-    # Structured summaries travel in a single Markdown comment with whitespace folded.
-    items = re.split(r"\s+(?=[*-]\s+)", checks[0].strip())
-    return all(CHECK_ITEM_RE.fullmatch(item) for item in items)
-
-
 def parse_review_markdown(
     text: str,
     *,
@@ -326,7 +308,6 @@ def parse_review_markdown(
     summaries = [note.strip() for note in SUMMARY_RE.findall(after_headers) if note.strip()]
     structured_summary = "\n".join(summaries)
     body_text = SUMMARY_RE.sub("", after_headers)
-    ambiguous = [note for note in summaries if verdict == "通过" and not _is_pass_summary(note)]
     body_wo_headers = body_text.strip()
 
     has_dup_header, headings, _ = _scan_unfenced_body_structure(body_text)
@@ -347,7 +328,7 @@ def parse_review_markdown(
 
     preamble_note = structured_summary
     if headings:
-        seen_local_codes: set[str] = {"UNPARSED"} if ambiguous else set()
+        seen_local_codes: set[str] = set()
         for idx, (_h_start, h_end, local_code, title) in enumerate(headings):
             if local_code in seen_local_codes:
                 return {
@@ -386,14 +367,8 @@ def parse_review_markdown(
                 "raw_block": f"### [{local_code}] {title}\n{block}".strip(),
                 "original_order": idx,
             })
-    elif verdict == "通过" and body_wo_headers and _is_pass_summary(body_wo_headers):
-        preamble_note = "\n".join(filter(None, (structured_summary, body_wo_headers)))
     elif body_wo_headers and verdict != "需人工判断":
-        ambiguous.append(body_wo_headers)
-
-    if ambiguous:
-        # A finding in the summary must remain visible even alongside structured items.
-        unparsed_text = "\n".join(ambiguous)
+        # Unparsed non-empty body under `通过` or `请求修改` -> keep verbatim as 1 major item (§5: 宁可吵，不可静默丢)
         stable_id = f"r{round_num:02d}-{seat_compact}-UNPARSED"
         raw_items.append({
             "id": stable_id,
@@ -403,12 +378,12 @@ def parse_review_markdown(
             "local_id": "UNPARSED",
             "title": "未按条目结构化输出的评审正文（待人工阅读）",
             "severity": "major",
-            "evidence": unparsed_text,
+            "evidence": body_wo_headers,
             "impact": "格式未按 ### [R1] 契约拆分，整段保留防漏",
             "suggestion": "请人工阅读原文并给出裁决",
             "reopen_ref": None,
             "unparsed": True,
-            "raw_block": unparsed_text,
+            "raw_block": body_wo_headers,
             "original_order": 0,
         })
     elif not body_wo_headers and verdict == "请求修改":

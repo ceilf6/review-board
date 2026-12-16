@@ -33,6 +33,7 @@ from .parser import (
     parse_review_markdown,
     translate_agy_json_to_markdown,
     translate_claude_json_to_markdown,
+    translate_codex_json_to_markdown,
 )
 from .privacy import redact_text
 from .scheduling import as_epoch, derive_vendor, is_same_cli_seat
@@ -285,10 +286,16 @@ def load_persisted_launch_spec(stage_dir: Path, seat_meta: dict[str, Any]) -> di
     if spec is None and isinstance(seat_meta.get("launch_spec"), dict):
         spec = dict(seat_meta["launch_spec"])
     if spec is None:
+        has_raw_json = (stage_dir / f"{sid}.raw.json.part").exists() or (stage_dir / f"{sid}.raw.json").exists()
+        inferred_fmt = (
+            ("claude-json" if seat_meta.get("seat_key") == "claude" else "agy-json")
+            if has_raw_json
+            else "markdown"
+        )
         spec = {
             "kind": "command",
             "egress": str(seat_meta.get("egress") or "run_with_proxy"),
-            "format": "agy-json" if (stage_dir / f"{sid}.raw.json.part").exists() or (stage_dir / f"{sid}.raw.json").exists() else "markdown",
+            "format": inferred_fmt,
             "model": seat_meta.get("model"),
             "vendor": seat_meta.get("vendor"),
             "author_vendor": seat_meta.get("author_vendor"),
@@ -355,7 +362,11 @@ def build_running_seat_handle(
         pid=pid,
         started_at=started_at if started_at is not None else time.monotonic(),
         stage_dir=stage_dir,
-        fd3_part=(stage_dir / f"{seat_id}.raw.json.part") if fmt == "agy-json" else (stage_dir / f"{seat_id}.md.part"),
+        fd3_part=(
+            (stage_dir / f"{seat_id}.raw.json.part")
+            if fmt in ("agy-json", "claude-json")
+            else (stage_dir / f"{seat_id}.md.part")
+        ),
         codex_out_part=stage_dir / f"{seat_id}.codex-last.part",
         staged_stderr=stage_dir / f"{seat_id}.stderr.log",
         staged_raw_json=stage_dir / f"{seat_id}.raw.json",
@@ -547,6 +558,33 @@ def _tail_text(path: Path, max_chars: int = 600, literals: list[str] | None = No
     return "..." + txt[-max_chars:]
 
 
+def _claude_json_error_tail(path: Path, max_chars: int = 600, literals: list[str] | None = None) -> str:
+    """Extract only whitelisted error message fields from a `claude-json` stdout envelope."""
+    if not path.is_file():
+        return ""
+    raw = path.read_text(encoding="utf-8", errors="replace").strip()
+    if not raw:
+        return ""
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        txt = "claude-json malformed error output" if raw.startswith("{") else redact_text(raw, literals)
+    else:
+        parts: list[str] = []
+        if isinstance(data, dict):
+            for key in ("subtype", "result", "error", "message"):
+                val = data.get(key)
+                if isinstance(val, str) and val.strip():
+                    parts.append(val.strip())
+                elif isinstance(val, dict) and isinstance(val.get("message"), str) and val["message"].strip():
+                    parts.append(val["message"].strip())
+            errs = data.get("errors")
+            if isinstance(errs, list):
+                parts.extend(str(e).strip() for e in errs if isinstance(e, (str, int, float)) and str(e).strip())
+        txt = redact_text(": ".join(parts) or "claude-json non-zero exit", literals)
+    return txt if len(txt) <= max_chars else "..." + txt[-max_chars:]
+
+
 def exit_receipt_epoch(running: RunningSeat) -> float | None:
     """Wall-clock time the wrapper recorded the child's exit code (`<seat_id>.exit.rc` mtime)."""
     try:
@@ -664,14 +702,18 @@ def _finalize_finished_seat_with_literals(
     seat["exit_code"] = rc
     seat["duration_sec"] = elapsed
     seat["finished_at"] = utc_now_iso()
+    fmt = seat_output_format(running.seat_cfg)
     seat["stderr_tail"] = _tail_text(running.staged_stderr, literals=literals)
     if rc != 0 and not seat["stderr_tail"]:
-        # Some CLIs (e.g. `claude -p`) print failures to stdout, which lands in the fd3/codex part files.
-        for part in (running.codex_out_part, running.fd3_part):
-            tail = _tail_text(part, literals=literals)
-            if tail:
-                seat["stderr_tail"] = tail
-                break
+        if fmt == "claude-json":
+            seat["stderr_tail"] = _claude_json_error_tail(running.fd3_part, literals=literals)
+        else:
+            # Some CLIs (e.g. `claude -p`) print failures to stdout, which lands in the fd3/codex part files.
+            for part in (running.codex_out_part, running.fd3_part):
+                tail = _tail_text(part, literals=literals)
+                if tail:
+                    seat["stderr_tail"] = tail
+                    break
 
     egress_policy = str(running.seat_cfg.get("egress") or "run_with_proxy")
     egress_txt = running.egress_log.read_text(encoding="utf-8", errors="replace") if running.egress_log.is_file() else ""
@@ -719,7 +761,6 @@ def _finalize_finished_seat_with_literals(
             else "peer"
         )
 
-    fmt = seat_output_format(running.seat_cfg)
     invalid_md_path = running.stage_dir / f"{seat['seat_id']}.invalid.md"
     already_staged = running.staged_review.is_file() and running.staged_review.stat().st_size > 0
 
@@ -729,9 +770,23 @@ def _finalize_finished_seat_with_literals(
         elif invalid_md_path.is_file() and invalid_md_path.stat().st_size > 0 and not running.fd3_part.is_file() and not running.codex_out_part.is_file():
             os.replace(invalid_md_path, running.staged_review)
             _cleanup_parts(running)
+        elif fmt == "codex-json":
+            source_part = (
+                running.codex_out_part
+                if running.codex_out_part.is_file() and running.codex_out_part.stat().st_size > 0
+                else running.fd3_part
+            )
+            if not source_part.is_file() or source_part.stat().st_size == 0:
+                raise ValueError("codex 未产出 JSON 文件")
+            raw_json = source_part.read_text(encoding="utf-8", errors="replace")
+            md_text = translate_codex_json_to_markdown(raw_json)
+            atomic_write_text(running.staged_review, md_text, mode=0o600)
+            _cleanup_parts(running)
         elif fmt == "claude-json":
+            if not running.fd3_part.is_file() or running.fd3_part.stat().st_size == 0:
+                raise ValueError("claude 未产出 JSON 文件")
             # Claude's envelope contains session and account metadata outside the review.
-            raw_json = running.fd3_part.read_text(encoding="utf-8")
+            raw_json = running.fd3_part.read_text(encoding="utf-8", errors="replace")
             md_text = translate_claude_json_to_markdown(raw_json)
             atomic_write_text(running.staged_review, md_text, mode=0o600)
             _cleanup_parts(running)

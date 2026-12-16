@@ -11,7 +11,7 @@
       "cli": "codex",
       "model": "gpt-6.3-astra",
       "egress": "run_with_proxy",
-      "format": "markdown"
+      "format": "codex-json"
     },
     "claude": {
       "kind": "claude",

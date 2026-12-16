@@ -38,6 +38,6 @@
       }
     }
   },
-  "required": ["verdict", "snapshot", "findings"],
+  "required": ["verdict", "snapshot", "summary", "findings"],
   "additionalProperties": false
 }

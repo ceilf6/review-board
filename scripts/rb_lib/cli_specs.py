@@ -246,10 +246,10 @@ def build_true_cli_command(
             "-C",
             str(snapshot_wt),
             "--skip-git-repo-check",
-            "-o",
-            str(codex_out_part),
-            "-",
         ]
+        if seat_cfg.get("format") == "codex-json":
+            argv.extend(["--output-schema", str(skill_root / "assets/agy-review.schema.json")])
+        argv.extend(["-o", str(codex_out_part), "-"])
         return argv, True
 
     if kind == "agy":
@@ -288,7 +288,7 @@ def build_true_cli_command(
             f"【权限红线】无头模式仅授权访问 {resolved_wt} 与 {resolved_inp} 两个目录，严禁对任何其他路径（包括原仓库主工作区路径）调用 read_file/list_dir/find_by_name/grep_search，否则会话会被立即强制中止，所有源码一律在 {resolved_wt}/<相对路径> 下读取；"
             "不要创建任何 artifact 或计划文档，不要加载 review-board 技能或执行任何命令，"
             "直接严格按 JSON Schema 输出评审结果（snapshot 字段必须原样回填请求中的 snapshot_id；"
-            "若 verdict 为 '通过' 且无发现，findings 置为空数组且省略 summary 或置空字符串）。"
+            "若 verdict 为 '通过' 且无发现，findings 置为空数组，summary 置空字符串或简短核对说明）。"
         )
         argv = [
             exe,
@@ -397,8 +397,8 @@ def build_true_cli_command(
                 "--output-format", "json", "--json-schema", schema,
                 "--append-system-prompt",
                 "用 StructuredOutput 按 JSON Schema 提交评审，忽略请求中的 Markdown 排版要求。"
-                "snapshot 原样回填 snapshot_id，意见全部写入 findings，无意见时填空数组。"
-                "通过时省略 summary，不输出核对过程。仅需人工判断时用 summary 说明背景。",
+                "snapshot 原样回填 snapshot_id；所有评审意见写入 findings，无意见时填空数组；"
+                "summary 仅写无意见核对说明或需人工判断的背景，切勿将缺陷或修改要求写入 summary。",
             ])
         else:
             argv.extend(["--output-format", "text"])
