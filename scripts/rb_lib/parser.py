@@ -199,6 +199,40 @@ def _scan_unfenced_body_structure(body_text: str) -> tuple[bool, list[tuple[int,
     return False, headings, "\n".join(unfenced_nonquote_lines).strip()
 
 
+NO_FINDINGS_RE = re.compile(
+    r"(?:本轮|本次)?(?:不提(?:修改)?意见|无(?:修改|评审)?意见|无问题|"
+    r"(?:未|没有)发现(?:需要修改的|新的|任何)?问题)[。.!！]?"
+)
+CHECK_SCOPE_RE = re.compile(
+    r"^我?(?:只|已)?(?:抽查|检查|核对|审阅)了[^，。；！？\n]+，"
+    r"(?:未|没有)发现[^，。；！？\n]*(?:冲突|问题)，(?:所以|因此)?"
+)
+CHECK_LIST_RE = re.compile(r"(?:核对过的地方|核对范围|检查范围|核对说明)[：:]")
+CHECK_RESULT_RE = re.compile(
+    r"(?<![不未非无没])(?:一致|没有矛盾|核对通过|验证通过|不影响[^，。；！？,;!?\n]{1,160})[。.]?$"
+)
+FINDING_MARKER_RE = re.compile(
+    r"\[(?:[RP]\d+|reopen:)|(?:严重度|依据|影响|建议)\s*[：:]|\b(?:blocker|major|minor|nit)\b|"
+    r"但|不过|然而|仍|(?<!小)建议|存在|请求修改|风险|遗漏|丢失|崩溃|损坏|竞态|不一致|不符合",
+    re.IGNORECASE,
+)
+
+
+def _is_pass_summary(body: str) -> bool:
+    """A no-findings statement cannot excuse unrelated prose or a partial finding."""
+    if FINDING_MARKER_RE.search(body):
+        return False
+    declaration, *checks = CHECK_LIST_RE.split(body, maxsplit=1)
+    if not NO_FINDINGS_RE.fullmatch(CHECK_SCOPE_RE.sub("", declaration.strip())):
+        return False
+    if not checks:
+        return True
+    lines = [line.strip() for line in checks[0].splitlines() if line.strip()]
+    return bool(lines) and all(
+        line.startswith(("- ", "* ")) and CHECK_RESULT_RE.search(line) for line in lines
+    )
+
+
 def parse_review_markdown(
     text: str,
     *,
@@ -306,6 +340,7 @@ def parse_review_markdown(
     seat_compact = seat_id.replace("-", "")
     warnings: list[str] = []
 
+    preamble_note = agy_summary_note
     if headings:
         seen_local_codes: set[str] = set()
         for idx, (_h_start, h_end, local_code, title) in enumerate(headings):
@@ -346,9 +381,10 @@ def parse_review_markdown(
                 "raw_block": f"### [{local_code}] {title}\n{block}".strip(),
                 "original_order": idx,
             })
+    elif verdict == "通过" and body_wo_headers and _is_pass_summary(body_wo_headers):
+        preamble_note = "\n".join(filter(None, (agy_summary_note, body_wo_headers)))
     elif body_wo_headers and verdict != "需人工判断":
-        # Unparsed non-empty body under `通过` or `请求修改` -> keep verbatim as 1 major item (§5: 宁可吵，不可静默丢)
-        # (For `需人工判断` without `### [Rn]`, `body_wo_headers` goes into `summary_note` on the JUDGMENT entry without duplicating!)
+        # Ambiguous prose may be the only evidence of a finding, even under a passing header.
         stable_id = f"r{round_num:02d}-{seat_compact}-UNPARSED"
         raw_items.append({
             "id": stable_id,
@@ -415,7 +451,6 @@ def parse_review_markdown(
     else:
         seat_state = "valid-pass"
 
-    preamble_note = agy_summary_note
     if verdict == "需人工判断" and not preamble_note:
         if headings:
             preamble_note = body_text[: headings[0][0]].strip()
