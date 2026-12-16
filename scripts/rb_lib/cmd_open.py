@@ -432,6 +432,9 @@ def cmd_open(args: argparse.Namespace) -> int:
                     if prev_owner and author_session and author_session != prev_owner:
                         print("错误: 人工把关讨论区已绑定另一作者会话，拒绝覆盖会话开启新轮次", file=sys.stderr)
                         return 2
+                    if not prev_owner and prev_rmeta.get("author_gate_token") and author_session:
+                        print("错误: 人工把关讨论区未登记原生会话，拒绝未经核验注入外部会话编号", file=sys.stderr)
+                        return 2
                     if requested_mode == "auto":
                         try:
                             verify_author_gate_access(

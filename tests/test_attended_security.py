@@ -7,6 +7,7 @@ from pathlib import Path
 import unittest
 
 from tests.test_attended_gate import AttendedTestMixin
+from tests.test_board_core import run_board
 
 
 class AttendedSecurityTests(AttendedTestMixin, unittest.TestCase):
@@ -123,6 +124,20 @@ class AttendedSecurityTests(AttendedTestMixin, unittest.TestCase):
         self.cli("release", bid_tok, "--round", "1", "--draft-version", "0", "--gate-token", tok_r1, session=None, rc=0)
         self.cli("close", bid_tok, session=None, rc=0)
 
+        # Foreign session cannot inject itself via inherited-attended `open` on a gate-token board
+        self.cli(
+            "open",
+            "site/sessions/plans/2026-11-28-theme-switching.md",
+            "--id",
+            "tok-hijack-guard",
+            "--wakeup",
+            "wait",
+            "--reviewers-config",
+            str(self.cfg_path),
+            session="foreign-sess",
+            rc=2,
+        )
+
         self.cli(
             "open",
             "site/sessions/plans/2026-11-28-theme-switching.md",
@@ -185,6 +200,93 @@ class AttendedSecurityTests(AttendedTestMixin, unittest.TestCase):
         op_nat_r2 = self.open_plan("--decision-mode", "auto", "--wakeup", "wait", session="owner-sess", rc=0)
         assert op_nat_r2 is not None
         self.assertEqual(op_nat_r2["decision_mode"], "auto")
+
+    def test_03_released_prefilled_decisions_stay_frozen_across_mode_switches_and_cli_file_errors(self) -> None:
+        self._set_reviewer_items(
+            "请求修改",
+            "### [R1] 预填驳回的阻塞项\n- 严重度: major\n- 依据: src/app.py:1\n- 影响: 误报\n- 建议: 修改",
+        )
+        op = self.open_plan("--attended", "--wakeup", "wait")
+        assert op is not None
+        bid = op["board_id"]
+        bdir = Path(op["board_dir"])
+        self.cli("dispatch", bid, "--poll-interval", "0.05")
+        self.cli("collect", bid)
+
+        # Missing --file prints clean error and returns rc=2 without Python traceback
+        missing_res = run_board(
+            ["analyze", bid, "--round", "1", "--file", str(self.base / "no-such-analysis.json")],
+            state_home=self.state_home,
+            cwd=self.repo,
+            extra_env={"CODEX_THREAD_ID": "owner-sess"},
+        )
+        self.assertEqual(missing_res.returncode, 2)
+        self.assertIn("读取分析文件失败", missing_res.stderr)
+        self.assertNotIn("Traceback", missing_res.stderr)
+
+        # Submit prefilled recommendation `驳回` without any explicit `draft --set`, then release
+        an = self.cli(
+            "analyze",
+            bid,
+            "--round",
+            "1",
+            input_text=json.dumps({
+                "groups": [
+                    {
+                        "item_ids": ["r01-seat01-R1"],
+                        "title": "预填驳回的阻塞项",
+                        "verification": "已核对源码无此路径",
+                        "recommended_decision": "驳回",
+                        "recommendation_note": "src/app.py:1 不成立",
+                    }
+                ]
+            }),
+        )
+        assert an is not None
+        dr = self.cli("draft", bid, "--round", "1")
+        assert dr is not None
+        self.cli(
+            "release",
+            bid,
+            "--round",
+            "1",
+            "--draft-version",
+            str(dr["draft"]["version"]),
+            "--analysis-version",
+            str(an["analysis_version"]),
+        )
+
+        # Switch to `auto`: prefilled decision confirmed at `release` MUST remain frozen against tampering!
+        self.cli("mode", bid, "--decision-mode", "auto", rc=0)
+        vpath = bdir / "round-01/verdict.md"
+        vpath.write_text(
+            "# 裁决单 — att-demo (Round 01)\n\n"
+            "### r01-seat01-R1\n- 裁决: 采纳\n- 理由类别: 无\n- 说明: 切 auto 后试图篡改已放行的预填裁决\n",
+            encoding="utf-8",
+        )
+        chk_tamper = self.cli("check", bid, rc=1)
+        assert chk_tamper is not None
+        self.assertEqual(chk_tamper["status"], "needs_verdict")
+        self.assertIn("r01-seat01-R1", chk_tamper["unresolved_ids"])
+        self.cli("close", bid, rc=1)
+
+        # Switch back to `attended` on already-released round: round decision_mode syncs back to `attended` without re-gating!
+        self.cli("mode", bid, "--decision-mode", "attended", rc=0)
+        col_back = self.cli("collect", bid)
+        assert col_back is not None
+        self.assertEqual(col_back["decision_mode"], "attended")
+        self.assertFalse(col_back["awaiting_release"])
+        dr_back = self.cli("draft", bid, "--round", "1")
+        assert dr_back is not None
+        self.assertTrue(dr_back["draft"]["frozen"])
+
+        # Restore confirmed `驳回` decision and close cleanly
+        vpath.write_text(
+            "# 裁决单 — att-demo (Round 01)\n\n"
+            "### r01-seat01-R1\n- 裁决: 驳回\n- 理由类别: 无\n- 说明: src/app.py:1 已核实无需修改\n",
+            encoding="utf-8",
+        )
+        self.cli("close", bid, rc=0)
 
 
 if __name__ == "__main__":

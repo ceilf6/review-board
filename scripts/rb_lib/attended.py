@@ -355,16 +355,23 @@ def load_or_init_round_draft(
         }
 
     _, by_id = all_round_items_map(inbox_data)
+    saved_choices = saved.get("choices") or {}
     preserved_choices = (
-        {k: v for k, v in (saved.get("choices") or {}).items() if k in by_id}
+        {k: v for k, v in saved_choices.items() if k in by_id}
         if same_reports
         else {}
+    )
+    discarded_ids = (
+        sorted(str(k) for k, v in saved_choices.items() if isinstance(v, dict) and v.get("choice"))
+        if not same_reports
+        else []
     )
     return {
         "scope": scope,
         "version": saved_ver + 1,
         "frozen": released,
         "choices": preserved_choices,
+        "discarded_choice_ids": discarded_ids,
         "updated_at": utc_now_iso(),
     }
 
@@ -662,16 +669,17 @@ def active_frozen_decisions(
     round_meta: dict[str, Any],
     inbox_data: dict[str, Any],
 ) -> dict[str, dict[str, str]]:
-    """Return confirmed item decisions frozen by `release` or locked during an `attended -> auto` switch."""
+    """Return confirmed item decisions frozen by `release` (any mode) or locked during an `attended -> auto` switch."""
     report_digest = str(inbox_data.get("report_digest") or "")
     cur_gen = int(round_meta.get("seal_generation") or 1)
+    aver = current_analysis_version(round_dir, round_meta, report_digest)
+    if has_valid_round_release(round_meta, inbox_data, aver):
+        rel = round_meta.get("release") or {}
+        frozen = rel.get("frozen_decisions")
+        if isinstance(frozen, dict):
+            return {str(k): dict(v) for k, v in frozen.items() if isinstance(v, dict)}
+
     if round_meta.get("decision_mode") == "attended":
-        aver = current_analysis_version(round_dir, round_meta, report_digest)
-        if has_valid_round_release(round_meta, inbox_data, aver):
-            rel = round_meta.get("release") or {}
-            frozen = rel.get("frozen_decisions")
-            if isinstance(frozen, dict):
-                return {str(k): dict(v) for k, v in frozen.items() if isinstance(v, dict)}
         return {}
 
     locked = round_meta.get("locked_user_decisions")
