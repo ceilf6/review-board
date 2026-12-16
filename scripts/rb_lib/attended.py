@@ -81,8 +81,21 @@ def verify_author_gate_access(
     require_gate_token: bool = True,
 ) -> None:
     """Enforce session ownership or per-round gate token before mutating attended state or releasing."""
-    expected_sess = registered_native_session(board_meta, round_meta)
+    owner_sess = str(board_meta.get("author_session") or "").strip()
+    expected_tok = str(round_meta.get("author_gate_token") or "").strip()
     clean_caller_sess = caller_session.strip()
+
+    # When a round holds a gate token without a board-level native session, token auth takes strict precedence
+    # over any later `consumed_by` entry so an external `collect` can never hijack release/mode privileges.
+    if not owner_sess and expected_tok:
+        if clean_caller_sess:
+            raise PermissionError("当前讨论区未登记原生会话编号，拒绝携带其他非空会话编号操作")
+        provided = (gate_token or "").strip()
+        if not provided or not secrets.compare_digest(provided, expected_tok):
+            raise PermissionError("缺少或不匹配的本轮作者标识 (--gate-token)")
+        return
+
+    expected_sess = registered_native_session(board_meta, round_meta)
     if expected_sess:
         if not clean_caller_sess:
             raise PermissionError("当前讨论区已登记作者会话，必须携带一致的非空会话编号（无会话只读环境无权执行此操作）")
@@ -92,13 +105,6 @@ def verify_author_gate_access(
 
     if clean_caller_sess:
         raise PermissionError("当前讨论区未登记原生会话编号，拒绝携带其他非空会话编号操作")
-
-    expected_tok = str(round_meta.get("author_gate_token") or "").strip()
-    if expected_tok:
-        provided = (gate_token or "").strip()
-        if not provided or not secrets.compare_digest(provided, expected_tok):
-            raise PermissionError("缺少或不匹配的本轮作者标识 (--gate-token)")
-        return
 
     if require_gate_token:
         raise PermissionError("当前轮次缺少有效的本轮作者标识，无法核验放行权限")
@@ -343,7 +349,7 @@ def load_or_init_round_draft(
         return {
             "scope": scope,
             "version": saved_ver,
-            "frozen": bool(saved.get("frozen")) or released,
+            "frozen": released,
             "choices": dict(saved.get("choices") or {}),
             "updated_at": saved.get("updated_at"),
         }
@@ -649,3 +655,55 @@ def materialize_decisions_into_verdicts(
             "note": keep_note,
         }
     return updated, hints
+
+
+def active_frozen_decisions(
+    round_dir: Path,
+    round_meta: dict[str, Any],
+    inbox_data: dict[str, Any],
+) -> dict[str, dict[str, str]]:
+    """Return confirmed item decisions frozen by `release` or locked during an `attended -> auto` switch."""
+    report_digest = str(inbox_data.get("report_digest") or "")
+    cur_gen = int(round_meta.get("seal_generation") or 1)
+    if round_meta.get("decision_mode") == "attended":
+        aver = current_analysis_version(round_dir, round_meta, report_digest)
+        if has_valid_round_release(round_meta, inbox_data, aver):
+            rel = round_meta.get("release") or {}
+            frozen = rel.get("frozen_decisions")
+            if isinstance(frozen, dict):
+                return {str(k): dict(v) for k, v in frozen.items() if isinstance(v, dict)}
+        return {}
+
+    locked = round_meta.get("locked_user_decisions")
+    if (
+        isinstance(locked, dict)
+        and int(locked.get("seal_generation") or 0) == cur_gen
+        and str(locked.get("report_digest") or "") == report_digest
+        and isinstance(locked.get("decisions"), dict)
+    ):
+        return {str(k): dict(v) for k, v in locked["decisions"].items() if isinstance(v, dict)}
+    return {}
+
+
+def draft_note_hints(
+    board_id: str,
+    round_dir: Path,
+    round_meta: dict[str, Any],
+    inbox_data: dict[str, Any],
+) -> dict[str, str]:
+    """Extract user note hints from the active-scope draft so `collect` and `close` preserve them in `verdict.md`."""
+    if not (round_dir / "draft.json").is_file():
+        return {}
+    draft = load_or_init_round_draft(
+        board_id=board_id,
+        round_dir=round_dir,
+        round_meta=round_meta,
+        inbox_data=inbox_data,
+    )
+    hints: dict[str, str] = {}
+    for iid, entry in (draft.get("choices") or {}).items():
+        if isinstance(entry, dict):
+            note = str(entry.get("note") or "").strip()
+            if note:
+                hints[str(iid)] = note
+    return hints

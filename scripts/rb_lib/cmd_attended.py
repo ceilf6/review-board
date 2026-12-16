@@ -390,6 +390,9 @@ def cmd_release(args: argparse.Namespace) -> int:
         if privacy_blocked(round_meta) or not round_meta.get("sealed"):
             print("错误: 该轮尚未封轮或未通过隐私检查，无法放行", file=sys.stderr)
             return 2
+        if round_meta.get("decision_mode") != "attended":
+            print("错误: 当前轮次并非人工把关模式，无需也不能执行 release", file=sys.stderr)
+            return 2
 
         try:
             verify_author_gate_access(
@@ -459,6 +462,13 @@ def cmd_release(args: argparse.Namespace) -> int:
             explicit_user_only=False,
         )
 
+        frozen_decisions = {
+            iid: {
+                "decision": info["effective_decision"],
+                "reason_category": info["effective_reason_category"] if info["effective_decision"] == "不触达" else "无",
+            }
+            for iid, info in items_view.items()
+        }
         draft["frozen"] = True
         draft["updated_at"] = utc_now_iso()
         round_meta["release"] = {
@@ -467,6 +477,7 @@ def cmd_release(args: argparse.Namespace) -> int:
             "report_digest": str(live_scope["report_digest"]),
             "analysis_version": live_analysis_ver,
             "draft_version": int(draft["version"]),
+            "frozen_decisions": frozen_decisions,
             "released_at": utc_now_iso(),
         }
 
@@ -503,6 +514,9 @@ def cmd_release(args: argparse.Namespace) -> int:
 
 
 def cmd_mode(args: argparse.Namespace) -> int:
+    if not getattr(args, "decision_mode", None) and not getattr(args, "attended", False):
+        print("错误: mode 必须显式指定 --decision-mode {auto,attended} 或 --attended", file=sys.stderr)
+        return 2
     try:
         target_mode = normalize_decision_mode(args.decision_mode, attended_flag=bool(getattr(args, "attended", False)))
     except ValueError as exc:
@@ -565,11 +579,20 @@ def cmd_mode(args: argparse.Namespace) -> int:
                         items_view=items_view,
                         explicit_user_only=True,
                     )
-                    preserved_ids = [
-                        iid for iid, info in items_view.items() if info["choice"] and info["choice"] != "待讨论"
-                    ]
-                    draft["frozen"] = True
-                    draft["updated_at"] = utc_now_iso()
+                    locked_map = {
+                        iid: {
+                            "decision": info["choice"],
+                            "reason_category": info["reason_category"],
+                        }
+                        for iid, info in items_view.items()
+                        if info["choice"] and info["choice"] != "待讨论"
+                    }
+                    preserved_ids = list(locked_map.keys())
+                    round_meta["locked_user_decisions"] = {
+                        "seal_generation": int(round_meta.get("seal_generation") or 1),
+                        "report_digest": str(inbox_data.get("report_digest") or ""),
+                        "decisions": locked_map,
+                    }
                     verdict_md = render_verdict_markdown(
                         board_meta=board_meta,
                         round_num=cur_round,
@@ -578,22 +601,34 @@ def cmd_mode(args: argparse.Namespace) -> int:
                         optional_items=[*inbox_data["non_blocking_items"], *inbox_data["overflow_items"]],
                         note_hints=note_hints,
                     )
-                    atomic_write_json(round_dir / "draft.json", draft, mode=0o600)
                     atomic_write_json(round_dir / "inbox.json", inbox_data, mode=0o600)
                     atomic_write_text(round_dir / "verdict.md", verdict_md, mode=0o600)
                 round_meta["decision_mode"] = "auto"
                 atomic_write_json(round_file, round_meta, mode=0o600)
             else:
                 already_released = False
+                inbox_preview: dict[str, Any] | None = None
                 if round_meta.get("sealed"):
-                    inbox_data, _ = build_or_refresh_inbox(
+                    inbox_preview, _ = build_or_refresh_inbox(
                         board_dir, board_meta, round_dir, round_meta, publish=False
                     )
-                    aver = current_analysis_version(round_dir, round_meta, str(inbox_data.get("report_digest") or ""))
-                    already_released = has_valid_round_release(round_meta, inbox_data, aver)
+                    aver = current_analysis_version(round_dir, round_meta, str(inbox_preview.get("report_digest") or ""))
+                    already_released = has_valid_round_release(round_meta, inbox_preview, aver)
                 if not already_released:
                     round_meta["decision_mode"] = "attended"
+                    round_meta.pop("locked_user_decisions", None)
                     generated_token = ensure_round_gate_token(board_meta, round_meta)
+                    if inbox_preview is not None and (round_dir / "draft.json").is_file():
+                        draft = load_or_init_round_draft(
+                            board_id=board_id,
+                            round_dir=round_dir,
+                            round_meta=round_meta,
+                            inbox_data=inbox_preview,
+                        )
+                        draft["frozen"] = False
+                        draft["version"] = int(draft["version"]) + 1
+                        draft["updated_at"] = utc_now_iso()
+                        atomic_write_json(round_dir / "draft.json", draft, mode=0o600)
                     atomic_write_json(round_file, round_meta, mode=0o600)
 
         atomic_write_json(board_dir / "board.json", board_meta, mode=0o600)

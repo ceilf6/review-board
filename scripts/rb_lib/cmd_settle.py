@@ -11,7 +11,9 @@ import sys
 from typing import Any
 
 from .attended import (
+    active_frozen_decisions,
     current_analysis_version,
+    draft_note_hints,
     has_valid_round_release,
     round_requires_human_release,
 )
@@ -231,6 +233,9 @@ def cmd_collect(args: argparse.Namespace) -> int:
         if int(previous.get("seal_generation") or 1) != cur_seal_gen:
             previous = {}
         owner = board_meta.get("author_session") if board_meta["current_round"] == round_num else None
+        if round_meta.get("author_gate_token") and not str(board_meta.get("author_session") or "").strip() and author_session:
+            print("错误: 当前轮次使用本轮作者标识鉴权且未登记原生会话，拒绝外部会话认领。", file=sys.stderr)
+            return 2
         if generation is not None and not author_session:
             print("错误: 通知消费需要作者会话", file=sys.stderr)
             return 2
@@ -255,6 +260,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
             blocking_entries=inbox_data["blocking_entries"],
             existing_verdicts=existing_verdicts,
             optional_items=[*inbox_data["non_blocking_items"], *inbox_data["overflow_items"]],
+            note_hints=draft_note_hints(board_id, round_dir, round_meta, inbox_data),
         )
 
         # A manual view without a session must never stand in for the registered author.
@@ -339,6 +345,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         deferred_md = (board_dir / "deferred.md").read_text(encoding="utf-8") if (board_dir / "deferred.md").is_file() else ""
         deferred_ids = {d["id"] for d in parse_deferred_entries(deferred_md)}
         awaiting_rel, _ = _compute_awaiting_release(round_dir, round_meta, inbox_data)
+        frozen_decs = active_frozen_decisions(round_dir, round_meta, inbox_data)
 
         res = validate_verdicts_and_convergence(
             board_meta=board_meta,
@@ -347,6 +354,7 @@ def cmd_check(args: argparse.Namespace) -> int:
             verdicts=verdicts,
             deferred_ids=deferred_ids,
             awaiting_release=awaiting_rel,
+            frozen_decisions=frozen_decs,
         )
 
     print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -428,6 +436,7 @@ def cmd_close(args: argparse.Namespace) -> int:
                 blocking_entries=inbox_data["blocking_entries"],
                 existing_verdicts=existing_verdicts,
                 optional_items=[*inbox_data["non_blocking_items"], *inbox_data["overflow_items"]],
+                note_hints=draft_note_hints(board_id, round_dir, round_meta, inbox_data),
             ),
             mode=0o600,
         )
@@ -436,6 +445,7 @@ def cmd_close(args: argparse.Namespace) -> int:
         deferred_md_before = (board_dir / "deferred.md").read_text(encoding="utf-8") if (board_dir / "deferred.md").is_file() else ""
         deferred_ids = {d["id"] for d in parse_deferred_entries(deferred_md_before)}
         awaiting_rel, _ = _compute_awaiting_release(round_dir, round_meta, inbox_data)
+        frozen_decs = active_frozen_decisions(round_dir, round_meta, inbox_data)
 
         check_res = validate_verdicts_and_convergence(
             board_meta=board_meta,
@@ -444,6 +454,7 @@ def cmd_close(args: argparse.Namespace) -> int:
             verdicts=verdicts,
             deferred_ids=deferred_ids,
             awaiting_release=awaiting_rel,
+            frozen_decisions=frozen_decs,
         )
 
         if closed_marker.is_file():

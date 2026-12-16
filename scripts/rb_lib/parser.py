@@ -567,6 +567,7 @@ def validate_verdicts_and_convergence(
     verdicts: dict[str, dict[str, str]],
     deferred_ids: set[str],
     awaiting_release: bool = False,
+    frozen_decisions: dict[str, dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Evaluate blocking item verdicts, valid-judgment settlement, quorum, and convergence (§5, §6)."""
     kind = str(round_meta.get("kind") or board_meta["kind"])
@@ -691,6 +692,27 @@ def validate_verdicts_and_convergence(
         elif not opt_note or opt_note == "待填写":
             unresolved_ids.append(oid)
             errors.append(f"{oid}: 选填项裁决为 `{opt_dec}` 时必须填写非空 `说明`")
+
+    for fid, fz in (frozen_decisions or {}).items():
+        exp_dec = str(fz.get("decision") or "").strip()
+        exp_cat = str(fz.get("reason_category") or "").strip()
+        actual = verdicts.get(fid) or {}
+        act_dec = str(actual.get("decision") or "").strip()
+        act_cat = str(actual.get("reason_category") or "").strip()
+        if exp_dec == "归档":
+            if act_dec:
+                if fid not in unresolved_ids:
+                    unresolved_ids.append(fid)
+                errors.append(f"{fid}: 已确认归档的非阻塞建议禁止在 verdict.md 中擅自改为 `{act_dec}`")
+            continue
+        if act_dec != exp_dec:
+            if fid not in unresolved_ids:
+                unresolved_ids.append(fid)
+            errors.append(f"{fid}: verdict.md 裁决 (`{act_dec or '空'}`) 与已确认冻结的选择 (`{exp_dec}`) 不一致")
+        elif exp_dec == "不触达" and exp_cat and exp_cat != "无" and act_cat != exp_cat:
+            if fid not in unresolved_ids:
+                unresolved_ids.append(fid)
+            errors.append(f"{fid}: verdict.md 理由类别 (`{act_cat}`) 与已确认冻结的选择 (`{exp_cat}`) 不一致")
 
     all_resolved = len(unresolved_ids) == 0 and len(errors) == 0
 

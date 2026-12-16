@@ -43,6 +43,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_open.add_argument("--decision-mode", choices=("auto", "attended", "human"),
                         help="决策模式：无人值守自动推进 (auto) 或人工把关 (attended，兼容别名 human；复审跨轮沿用)")
     p_open.add_argument("--attended", action="store_true", help="启用人工把关模式（等价于 --decision-mode attended）")
+    p_open.add_argument("--gate-token", help="无原生会话宿主下跨轮切换回自动模式时携带的上一轮作者标识")
     p_open.add_argument("--wakeup", choices=("queue", "wait"), default="queue",
                         help="Codex 封轮通知：主动等待用 wait，后台唤醒用 queue（默认）")
     p_open.add_argument("--author-session", help="作者原生会话 ID（用于 codex queue 唤醒与消费回执）")
@@ -122,8 +123,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_mode = sub.add_parser("mode", help="在人工把关 (attended) 与无人值守 (auto) 之间切换讨论区模式")
     p_mode.add_argument("board", help="board_id 或别名")
-    p_mode.add_argument("--decision-mode", choices=("auto", "attended", "human"), help="目标决策模式")
-    p_mode.add_argument("--attended", action="store_true", help="切换为人工把关模式")
+    mode_grp = p_mode.add_mutually_exclusive_group(required=True)
+    mode_grp.add_argument("--decision-mode", choices=("auto", "attended", "human"), help="目标决策模式")
+    mode_grp.add_argument("--attended", action="store_true", help="切换为人工把关模式")
     p_mode.add_argument("--author-cli", help="当前作者 CLI")
     p_mode.add_argument("--author-session", help="当前作者原生会话 ID")
     p_mode.add_argument("--gate-token", help="无原生会话宿主下的本轮作者标识")

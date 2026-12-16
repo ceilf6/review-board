@@ -14,7 +14,7 @@ import subprocess
 import sys
 from typing import Any
 
-from .attended import ensure_round_gate_token, normalize_decision_mode
+from .attended import ensure_round_gate_token, normalize_decision_mode, verify_author_gate_access
 from .wakeup import mode_summary
 from .locks import (
     allocate_board_id,
@@ -406,18 +406,44 @@ def cmd_open(args: argparse.Namespace) -> int:
                     print(f"错误: 讨论区 '{alias}' 类型不匹配 ({board_meta.get('kind')} != {kind})", file=sys.stderr)
                     return 2
                 cur_round = int(board_meta.get("current_round", 0))
+                prev_rmeta: dict[str, Any] = {}
                 if cur_round >= 1:
                     cur_rdir = board_dir / f"round-{cur_round:02d}"
                     cur_rfile = cur_rdir / "round.json"
+                    if cur_rfile.is_file():
+                        prev_rmeta = read_json(cur_rfile)
                     if cur_rdir.is_dir() and not (cur_rdir / ".closed").exists():
-                        cur_rmeta = read_json(cur_rfile) if cur_rfile.is_file() else {}
-                        if cur_rmeta.get("status") == "aborted:privacy" and cur_rmeta.get("board_id") == board_id:
+                        if prev_rmeta.get("status") == "aborted:privacy" and prev_rmeta.get("board_id") == board_id:
                             reuse_aborted_round = True
                         else:
                             print(
                                 f"错误: 讨论区 {board_id} ({alias}) 的第 {cur_round:02d} 轮尚未 close，同时只允许一个 open 轮次。",
                                 file=sys.stderr,
                             )
+                            return 2
+                prev_mode = str(board_meta.get("decision_mode") or "auto")
+                requested_mode = normalize_decision_mode(
+                    getattr(args, "decision_mode", None),
+                    attended_flag=bool(getattr(args, "attended", False)),
+                    fallback=prev_mode,
+                )
+                if prev_mode == "attended":
+                    prev_owner = str(board_meta.get("author_session") or "").strip()
+                    if prev_owner and author_session and author_session != prev_owner:
+                        print("错误: 人工把关讨论区已绑定另一作者会话，拒绝覆盖会话开启新轮次", file=sys.stderr)
+                        return 2
+                    if requested_mode == "auto":
+                        try:
+                            verify_author_gate_access(
+                                board_meta,
+                                prev_rmeta,
+                                caller_cli=author_cli,
+                                caller_session=author_session,
+                                gate_token=getattr(args, "gate_token", None),
+                                require_gate_token=True,
+                            )
+                        except PermissionError as exc:
+                            print(f"错误: {exc}", file=sys.stderr)
                             return 2
                 max_rounds = int(args.max_rounds if args.max_rounds is not None else board_meta.get("max_rounds", 4))
                 next_round = cur_round if reuse_aborted_round else (cur_round + 1)

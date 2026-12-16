@@ -12,7 +12,7 @@ import unittest
 from tests.test_board_core import init_temp_git_repo, run_board, write_fake_reviewer_script
 
 
-class AttendedGateTests(unittest.TestCase):
+class AttendedTestMixin:
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="rb_attended_")
         self.base = Path(self._tmp.name).resolve()
@@ -108,6 +108,7 @@ print({items_md!r})
             session=session,
         )
 
+class AttendedGateTests(AttendedTestMixin, unittest.TestCase):
     def test_01_default_auto_and_attended_inheritance_independent_of_wakeup(self) -> None:
         op_auto = self.open_plan("--wakeup", "wait")
         assert op_auto is not None
