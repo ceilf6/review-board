@@ -111,7 +111,7 @@ class PassCommentaryTests(unittest.TestCase):
                          "resolved_need_next_round")
 
     def test_claude_structured_summary_and_findings_are_separate(self):
-        from rb_lib.parser import translate_claude_json_to_markdown
+        from rb_lib.parser import translate_claude_json_to_markdown, translate_agy_json_to_markdown
 
         payload = {"verdict": "通过", "snapshot": "docs-r01-test", "findings": []}
         data = {"type": "result", "subtype": "success", "is_error": False, "structured_output": payload}
@@ -127,6 +127,11 @@ class PassCommentaryTests(unittest.TestCase):
         self.assertEqual(result["seat_state"], "valid-issues")
         self.assertEqual(result["items"][0]["local_id"], "UNPARSED")
         self.assertIn(payload["summary"], result["items"][0]["raw_block"])
+        payload["summary"] = CHECKS
+        self.assertEqual(translate()["seat_state"], "valid-pass")
+        agy_md = translate_agy_json_to_markdown(json.dumps(payload))
+        self.assertEqual(parse_review_markdown(agy_md, expected_snapshot_id="docs-r01-test", round_num=1,
+                                               seat_id="seat-01", seat_label="agy")["seat_state"], "valid-pass")
         payload["summary"] = "本轮不提意见。"
         result = translate()
         self.assertEqual(result["seat_state"], "valid-pass")
@@ -134,6 +139,12 @@ class PassCommentaryTests(unittest.TestCase):
         payload["findings"].append({"title": "竞态", "severity": "major", "evidence": "a:1",
                                    "impact": "覆盖数据", "suggestion": "加锁"})
         self.assertEqual(translate()["seat_state"], "valid-issues")
+        payload["findings"][0]["severity"] = "nit"
+        payload["summary"] = "src/a.py:1 会覆盖用户数据"
+        result = translate()
+        self.assertEqual(result["seat_state"], "valid-issues")
+        self.assertEqual([(i["local_id"], i["severity"]) for i in result["items"]],
+                         [("UNPARSED", "major"), ("R1", "nit")])
         payload["snapshot"] = "other"
         self.assertEqual(translate()["seat_state"], "incomplete")
         data["is_error"] = True

@@ -233,8 +233,9 @@ def _is_pass_summary(body: str) -> bool:
         return False
     if not checks:
         return True
-    lines = [line.strip() for line in checks[0].splitlines() if line.strip()]
-    return bool(lines) and all(CHECK_ITEM_RE.fullmatch(line) for line in lines)
+    # Structured summaries travel in a single Markdown comment with whitespace folded.
+    items = re.split(r"\s+(?=[*-]\s+)", checks[0].strip())
+    return all(CHECK_ITEM_RE.fullmatch(item) for item in items)
 
 
 def parse_review_markdown(
@@ -325,8 +326,7 @@ def parse_review_markdown(
     summaries = [note.strip() for note in SUMMARY_RE.findall(after_headers) if note.strip()]
     structured_summary = "\n".join(summaries)
     body_text = SUMMARY_RE.sub("", after_headers)
-    if verdict == "通过" and any(not _is_pass_summary(note) for note in summaries):
-        body_text = SUMMARY_RE.sub(r"核对说明：\1", after_headers)
+    ambiguous = [note for note in summaries if verdict == "通过" and not _is_pass_summary(note)]
     body_wo_headers = body_text.strip()
 
     has_dup_header, headings, _ = _scan_unfenced_body_structure(body_text)
@@ -347,7 +347,7 @@ def parse_review_markdown(
 
     preamble_note = structured_summary
     if headings:
-        seen_local_codes: set[str] = set()
+        seen_local_codes: set[str] = {"UNPARSED"} if ambiguous else set()
         for idx, (_h_start, h_end, local_code, title) in enumerate(headings):
             if local_code in seen_local_codes:
                 return {
@@ -389,7 +389,11 @@ def parse_review_markdown(
     elif verdict == "通过" and body_wo_headers and _is_pass_summary(body_wo_headers):
         preamble_note = "\n".join(filter(None, (structured_summary, body_wo_headers)))
     elif body_wo_headers and verdict != "需人工判断":
-        # Ambiguous prose may be the only evidence of a finding, even under a passing header.
+        ambiguous.append(body_wo_headers)
+
+    if ambiguous:
+        # A finding in the summary must remain visible even alongside structured items.
+        unparsed_text = "\n".join(ambiguous)
         stable_id = f"r{round_num:02d}-{seat_compact}-UNPARSED"
         raw_items.append({
             "id": stable_id,
@@ -399,12 +403,12 @@ def parse_review_markdown(
             "local_id": "UNPARSED",
             "title": "未按条目结构化输出的评审正文（待人工阅读）",
             "severity": "major",
-            "evidence": body_wo_headers,
+            "evidence": unparsed_text,
             "impact": "格式未按 ### [R1] 契约拆分，整段保留防漏",
             "suggestion": "请人工阅读原文并给出裁决",
             "reopen_ref": None,
             "unparsed": True,
-            "raw_block": body_wo_headers,
+            "raw_block": unparsed_text,
             "original_order": 0,
         })
     elif not body_wo_headers and verdict == "请求修改":

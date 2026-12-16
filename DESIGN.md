@@ -198,7 +198,7 @@ v2 的漏洞：收敛条件只看「无新增 blocker/major + 法定票数」，
 
 结论为「通过」且无结构化条目时，完整的无意见声明（如「本轮不提意见。」）可带核对清单。清单须有「核对范围」等标题，每项完整匹配章节号或文件行号与固定结果，如「- §1：一致」「- `src/a.py:3`：验证通过」。这类说明计为 `valid-pass`，原文保留在 `summary_note`。
 
-默认 Claude 与 agy 席位使用同一个 JSON Schema。问题写入 `findings`。通过且无意见时提交空数组并省略 `summary`。通过报告附有摘要且无结构化意见时，摘要与普通正文遵循相同的无意见声明校验，无法确认的摘要保留为待核对正文。Claude 必须成功返回 `structured_output`，缺失或失败时不从文本猜测结论。仅支持纯文本的 Claude CLI 可在席位配置中指定 `"format": "markdown"`。Markdown 自由叙述、残缺条目和「请求修改」的非结构化正文保留为 `UNPARSED`，按 `major` 待裁决。
+默认 Claude 与 agy 席位使用同一个 JSON Schema。问题写入 `findings`。通过且无意见时提交空数组并省略 `summary`。通过报告的摘要与普通正文遵循相同的无意见声明校验。无法确认的摘要单独保留为待核对正文，与结构化意见一同结算。Claude 必须成功返回 `structured_output`，缺失或失败时不从文本猜测结论。仅支持纯文本的 Claude CLI 可在席位配置中指定 `"format": "markdown"`。Markdown 自由叙述、残缺条目和「请求修改」的非结构化正文保留为 `UNPARSED`，按 `major` 待裁决。
 
 **截断必须先排序。** 先按 `blocker > major > minor > nit > out-of-scope` 排序，**blocker/major 永不截断**（超额只告警），只截 minor/nit，溢出条目原文全部保留在 `inbox.md` 末尾「超额未计入」段。否则评审器把 6 条 minor 写在前面、第 9 条才是 blocker，按文件顺序截前 8 条会把真 blocker 吞掉。
 
