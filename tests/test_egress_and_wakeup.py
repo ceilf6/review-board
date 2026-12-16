@@ -260,7 +260,11 @@ open({str(env_probe_out)!r}, 'w', encoding='utf-8').write(json.dumps({{
     'BASH_ENV': os.environ.get('BASH_ENV'),
     'ENV': os.environ.get('ENV'),
 }}))
-open(out_file, 'w', encoding='utf-8').write(f'## 结论: 通过\\n## 快照: {{snap}}\\n')
+open(out_file, 'w', encoding='utf-8').write(
+    json.dumps({{'verdict': '通过', 'snapshot': snap, 'summary': '', 'findings': []}})
+    if '--output-schema' in sys.argv
+    else f'## 结论: 通过\\n## 快照: {{snap}}\\n'
+)
 """,
         )
 

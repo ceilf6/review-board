@@ -196,7 +196,7 @@ A 建讨论区 → 拍快照 → 后台派发 codex（GPT）、agy（Gemini）�
 
 v2 的漏洞：收敛条件只看「无新增 blocker/major + 法定票数」，于是一个评审器只回「需人工判断」并提出产品取舍、我还没处理，也能被判 clean。现在 `valid-judgment` 算**已交稿**（A 正常被唤醒），但**不可结算**，必须等我裁决或明确升级给站主。作者裁量权保留，只是不能静默跳过。
 
-`unparsed`（有正文但解析不出条目）归入 `valid-issues`，整份原文记为一条待人工条目——宁可吵，不可静默丢。
+默认 `codex`、`claude` 与 `agy` 席位共用同一份 JSON Schema（`assets/agy-review.schema.json`）：所有评审意见写入 `findings`（无意见时为 `[]`），核对说明或人工判断背景写入 `summary`（转译为 `<!-- (agy|claude|codex)-summary: ... -->` 并进入 `summary_note`）。Claude 仅接受成功的 `structured_output`，且原始响应中的会话与账户元数据不落盘；需要纯文本模式时可在席位配置中显式指定 `"format": "markdown"`。纯 Markdown 席位的 `unparsed`（有正文但解析不出条目）归入 `valid-issues`，整份原文记为一条待人工条目——宁可吵，不可静默丢。
 
 **截断必须先排序。** 先按 `blocker > major > minor > nit > out-of-scope` 排序，**blocker/major 永不截断**（超额只告警），只截 minor/nit，溢出条目原文全部保留在 `inbox.md` 末尾「超额未计入」段。否则评审器把 6 条 minor 写在前面、第 9 条才是 blocker，按文件顺序截前 8 条会把真 blocker 吞掉。
 
