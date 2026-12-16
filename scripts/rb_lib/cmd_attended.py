@@ -11,6 +11,7 @@ from typing import Any
 from .attended import (
     DraftConflictError,
     all_round_items_map,
+    build_round_scope,
     current_analysis_version,
     ensure_round_gate_token,
     extract_snapshot_snippet,
@@ -21,6 +22,7 @@ from .attended import (
     round_requires_human_release,
     save_round_draft_locked,
     summarize_draft_items,
+    sync_round_draft_scope_locked,
     validate_decision_for_item,
     verify_author_gate_access,
 )
@@ -110,6 +112,9 @@ def cmd_analyze(args: argparse.Namespace) -> int:
             return 2
         if privacy_blocked(round_meta) or not round_meta.get("sealed"):
             print("错误: 该轮尚未封轮或未通过隐私检查，无法提交分析", file=sys.stderr)
+            return 2
+        if round_meta.get("decision_mode") != "attended":
+            print("错误: 当前轮次处于无人值守自动模式，无需也不允许提交人工把关分析", file=sys.stderr)
             return 2
 
         try:
@@ -337,7 +342,7 @@ def cmd_draft(args: argparse.Namespace) -> int:
                 print(f"错误: {exc}", file=sys.stderr)
                 return 2
         else:
-            draft = load_or_init_round_draft(
+            draft = sync_round_draft_scope_locked(
                 board_id=board_id,
                 round_dir=round_dir,
                 round_meta=round_meta,
@@ -412,6 +417,16 @@ def cmd_release(args: argparse.Namespace) -> int:
             return 2
 
         inbox_data, existing_verdicts = build_or_refresh_inbox(board_dir, board_meta, round_dir, round_meta, publish=True)
+        report_digest = str(inbox_data.get("report_digest") or "")
+        live_analysis_ver = current_analysis_version(round_dir, round_meta, report_digest)
+        expected_live_scope = build_round_scope(board_id, round_meta, report_digest, live_analysis_ver)
+        dpath = round_dir / "draft.json"
+        if not dpath.is_file() or (read_json(dpath).get("scope") != expected_live_scope):
+            print("错误: 本轮报告或封轮代次尚未经 collect/draft 同步至当前草稿，请先重新读取最新意见后再放行", file=sys.stderr)
+            return 1
+        if getattr(args, "report_digest", None) and str(args.report_digest).strip() != report_digest:
+            print("错误: 报告摘要不匹配，请先重新读取最新草稿", file=sys.stderr)
+            return 1
         draft = load_or_init_round_draft(
             board_id=board_id,
             round_dir=round_dir,
@@ -419,7 +434,6 @@ def cmd_release(args: argparse.Namespace) -> int:
             inbox_data=inbox_data,
         )
         live_scope = draft["scope"]
-        live_analysis_ver = int(live_scope["analysis_version"])
         if args.analysis_version is not None and int(args.analysis_version) != live_analysis_ver:
             print(
                 f"错误: 分析版本不匹配 (expected={args.analysis_version}, current={live_analysis_ver})，请先重新读取最新草稿",
@@ -574,8 +588,13 @@ def cmd_mode(args: argparse.Namespace) -> int:
                     )
                     aver = current_analysis_version(round_dir, round_meta, str(inbox_data.get("report_digest") or ""))
                     if has_valid_round_release(round_meta, inbox_data, aver):
-                        rel_frozen = (round_meta.get("release") or {}).get("frozen_decisions") or {}
+                        rel_frozen = dict((round_meta.get("release") or {}).get("frozen_decisions") or {})
                         preserved_ids = list(rel_frozen.keys())
+                        round_meta["locked_user_decisions"] = {
+                            "seal_generation": int(round_meta.get("seal_generation") or 1),
+                            "report_digest": str(inbox_data.get("report_digest") or ""),
+                            "decisions": rel_frozen,
+                        }
                     else:
                         draft = load_or_init_round_draft(
                             board_id=board_id,

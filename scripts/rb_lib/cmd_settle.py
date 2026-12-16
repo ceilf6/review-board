@@ -16,6 +16,7 @@ from .attended import (
     draft_note_hints,
     has_valid_round_release,
     round_requires_human_release,
+    sync_round_draft_scope_locked,
 )
 from .cmd_round import detect_author_defaults
 from .wakeup import is_closed, privacy_blocked, skip_reason
@@ -254,6 +255,13 @@ def cmd_collect(args: argparse.Namespace) -> int:
             non_blocking_items=inbox_data["non_blocking_items"],
             overflow_items=inbox_data["overflow_items"],
         )
+        if round_meta.get("decision_mode") == "attended":
+            sync_round_draft_scope_locked(
+                board_id=board_id,
+                round_dir=round_dir,
+                round_meta=round_meta,
+                inbox_data=inbox_data,
+            )
         verdict_md = render_verdict_markdown(
             board_meta=board_meta,
             round_num=round_num,

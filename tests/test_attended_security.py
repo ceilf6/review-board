@@ -288,6 +288,128 @@ class AttendedSecurityTests(AttendedTestMixin, unittest.TestCase):
         )
         self.cli("close", bid, rc=0)
 
+    def test_04_analyze_blocked_in_auto_open_continuation_requires_prev_gate_token_and_stale_v0_rejected(self) -> None:
+        # 1) r03-R1: After `release -> mode auto`, calling `analyze` is rejected (rc=2) and cannot unfreeze released decisions
+        self._set_reviewer_items(
+            "请求修改",
+            "### [R1] 放行后不可借 analyze 解冻\n- 严重度: major\n- 依据: src/app.py:1\n- 影响: 风险\n- 建议: 修改",
+        )
+        op = self.open_plan("--attended", "--wakeup", "wait")
+        assert op is not None
+        bid = op["board_id"]
+        bdir = Path(op["board_dir"])
+        self.cli("dispatch", bid, "--poll-interval", "0.05")
+        self.cli("collect", bid)
+        an_payload = json.dumps({
+            "groups": [
+                {
+                    "item_ids": ["r01-seat01-R1"],
+                    "title": "放行后不可借 analyze 解冻",
+                    "verification": "已核实",
+                    "recommended_decision": "驳回",
+                    "recommendation_note": "无需改动",
+                }
+            ]
+        })
+        self.cli("analyze", bid, "--round", "1", input_text=an_payload, rc=0)
+        dr = self.cli("draft", bid, "--round", "1")
+        assert dr is not None
+        self.cli("release", bid, "--round", "1", "--draft-version", str(dr["draft"]["version"]), "--analysis-version", "1")
+        self.cli("mode", bid, "--decision-mode", "auto", rc=0)
+        # `analyze` in `auto` mode must fail with rc=2!
+        self.cli("analyze", bid, "--round", "1", input_text=an_payload, rc=2)
+        vpath = bdir / "round-01/verdict.md"
+        vpath.write_text(
+            "# 裁决单 — att-demo (Round 01)\n\n"
+            "### r01-seat01-R1\n- 裁决: 采纳\n- 理由类别: 无\n- 说明: 试图篡改\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(self.cli("check", bid, rc=1)["status"], "needs_verdict")
+        vpath.write_text(
+            "# 裁决单 — att-demo (Round 01)\n\n"
+            "### r01-seat01-R1\n- 裁决: 驳回\n- 理由类别: 无\n- 说明: src/app.py:1 已核实\n",
+            encoding="utf-8",
+        )
+        self.cli("close", bid, rc=0)
+
+        # 2) r03-R2: Gate-token board continuation `open` (even keeping `attended`) requires previous round's `--gate-token`!
+        self._set_reviewer_items(
+            "通过",
+            "### [R1] 小建议 A\n- 严重度: minor\n- 依据: src/app.py:1\n- 影响: 轻微\n- 建议: 微调",
+        )
+        op_gt = self.cli(
+            "open",
+            "site/sessions/plans/2026-11-28-theme-switching.md",
+            "--id",
+            "two-step-downgrade-guard",
+            "--author-cli",
+            "claude",
+            "--author-model",
+            "claude-opus-5-5",
+            "--attended",
+            "--require-clean",
+            "2",
+            "--wakeup",
+            "wait",
+            "--reviewers-config",
+            str(self.cfg_path),
+            session=None,
+        )
+        assert op_gt is not None
+        bid_gt = op_gt["board_id"]
+        tok_r1 = op_gt["author_gate_token"]
+        self.cli("dispatch", bid_gt, "--poll-interval", "0.05", session=None)
+        self.cli("collect", bid_gt, session=None)
+
+        # 3) r03-R3: After `--retry-failed` changes reports/generation, stale `--draft-version 0` cannot release!
+        self._set_reviewer_items(
+            "通过",
+            "### [R1] 小建议 A\n- 严重度: minor\n- 依据: src/app.py:1\n- 影响: 轻微\n- 建议: 微调\n\n"
+            "### [R2] 重试新增的小建议 B\n- 严重度: minor\n- 依据: src/app.py:2\n- 影响: 轻微\n- 建议: 补充",
+        )
+        self.cli("dispatch", bid_gt, "--retry-failed", "--poll-interval", "0.05", session=None)
+        # Before collect/draft on new generation, `release --draft-version 0` must fail (rc=1)
+        self.cli("release", bid_gt, "--round", "1", "--draft-version", "0", "--gate-token", tok_r1, session=None, rc=1)
+        self.cli("collect", bid_gt, session=None)
+        # Even after collect, version bumped from 0 -> 1 so stale `--draft-version 0` STILL fails (rc=1)!
+        self.cli("release", bid_gt, "--round", "1", "--draft-version", "0", "--gate-token", tok_r1, session=None, rc=1)
+        dr_gt = self.cli("draft", bid_gt, "--round", "1", session=None)
+        assert dr_gt is not None
+        self.assertEqual(dr_gt["draft"]["version"], 1)
+        self.cli("release", bid_gt, "--round", "1", "--draft-version", "1", "--gate-token", tok_r1, session=None, rc=0)
+        self.cli("close", bid_gt, session=None, rc=0)
+
+        # Unauthenticated round-2 `open` (even without `--decision-mode auto`) must fail (rc=2) so two-step downgrade is blocked!
+        self.cli(
+            "open",
+            "site/sessions/plans/2026-11-28-theme-switching.md",
+            "--id",
+            "two-step-downgrade-guard",
+            "--wakeup",
+            "wait",
+            "--reviewers-config",
+            str(self.cfg_path),
+            session=None,
+            rc=2,
+        )
+        # Authorized round-2 `open --gate-token <tok_r1>` succeeds and issues fresh round-2 token
+        op_gt_r2 = self.cli(
+            "open",
+            "site/sessions/plans/2026-11-28-theme-switching.md",
+            "--id",
+            "two-step-downgrade-guard",
+            "--gate-token",
+            tok_r1,
+            "--wakeup",
+            "wait",
+            "--reviewers-config",
+            str(self.cfg_path),
+            session=None,
+            rc=0,
+        )
+        assert op_gt_r2 is not None
+        self.assertTrue(op_gt_r2["author_gate_token"].startswith("gate-r02-"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -116,6 +116,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rel.add_argument("--round", type=int, required=True, help="显式指定放行轮次")
     p_rel.add_argument("--draft-version", type=int, required=True, help="作者刚读取的草稿版本号")
     p_rel.add_argument("--analysis-version", type=int, help="作者刚读取的分析版本号")
+    p_rel.add_argument("--report-digest", help="作者刚读取的本轮报告摘要（可选二次校验）")
     p_rel.add_argument("--author-cli", help="当前作者 CLI")
     p_rel.add_argument("--author-session", help="当前作者原生会话 ID")
     p_rel.add_argument("--gate-token", help="无原生会话宿主下的本轮作者标识")

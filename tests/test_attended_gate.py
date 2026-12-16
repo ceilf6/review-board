@@ -332,12 +332,26 @@ class AttendedGateTests(AttendedTestMixin, unittest.TestCase):
         self.cli("release", bid2, "--round", "1", "--draft-version", v2, "--gate-token", tok_r1, session=None, rc=0)
         self.cli("close", bid2, session=None)
 
-        # Round 2 gets a distinct gate token; round 1 token cannot release round 2
+        # Round 2 requires round 1's gate token on open, then issues a distinct round 2 gate token
+        self.cli(
+            "open",
+            "site/sessions/plans/2026-11-28-theme-switching.md",
+            "--id",
+            "no-native-sess",
+            "--wakeup",
+            "wait",
+            "--reviewers-config",
+            str(self.cfg_path),
+            session=None,
+            rc=2,
+        )
         op2_r2 = self.cli(
             "open",
             "site/sessions/plans/2026-11-28-theme-switching.md",
             "--id",
             "no-native-sess",
+            "--gate-token",
+            tok_r1,
             "--wakeup",
             "wait",
             "--reviewers-config",

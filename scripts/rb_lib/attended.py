@@ -376,6 +376,42 @@ def load_or_init_round_draft(
     }
 
 
+def sync_round_draft_scope_locked(
+    *,
+    board_id: str,
+    round_dir: Path,
+    round_meta: dict[str, Any],
+    inbox_data: dict[str, Any],
+) -> dict[str, Any]:
+    """Persist `draft.json` when initializing or advancing scope on an active attended round."""
+    draft = load_or_init_round_draft(
+        board_id=board_id,
+        round_dir=round_dir,
+        round_meta=round_meta,
+        inbox_data=inbox_data,
+    )
+    dpath = round_dir / "draft.json"
+    need_write = not dpath.is_file()
+    if not need_write:
+        saved = read_json(dpath)
+        if saved.get("scope") != draft["scope"]:
+            need_write = True
+    if need_write and not is_closed(round_dir, round_meta) and round_meta.get("decision_mode") == "attended":
+        atomic_write_json(
+            dpath,
+            {
+                "scope": draft["scope"],
+                "version": draft["version"],
+                "frozen": draft["frozen"],
+                "choices": draft["choices"],
+                "discarded_choice_ids": draft.get("discarded_choice_ids") or [],
+                "updated_at": draft["updated_at"] or utc_now_iso(),
+            },
+            mode=0o600,
+        )
+    return draft
+
+
 def recommendations_by_item_id(
     round_dir: Path,
     round_meta: dict[str, Any],

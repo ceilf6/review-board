@@ -428,26 +428,18 @@ def cmd_open(args: argparse.Namespace) -> int:
                     fallback=prev_mode,
                 )
                 if prev_mode == "attended":
-                    prev_owner = str(board_meta.get("author_session") or "").strip()
-                    if prev_owner and author_session and author_session != prev_owner:
-                        print("错误: 人工把关讨论区已绑定另一作者会话，拒绝覆盖会话开启新轮次", file=sys.stderr)
+                    try:
+                        verify_author_gate_access(
+                            board_meta,
+                            prev_rmeta,
+                            caller_cli=author_cli,
+                            caller_session=author_session,
+                            gate_token=getattr(args, "gate_token", None),
+                            require_gate_token=True,
+                        )
+                    except PermissionError as exc:
+                        print(f"错误: {exc}", file=sys.stderr)
                         return 2
-                    if not prev_owner and prev_rmeta.get("author_gate_token") and author_session:
-                        print("错误: 人工把关讨论区未登记原生会话，拒绝未经核验注入外部会话编号", file=sys.stderr)
-                        return 2
-                    if requested_mode == "auto":
-                        try:
-                            verify_author_gate_access(
-                                board_meta,
-                                prev_rmeta,
-                                caller_cli=author_cli,
-                                caller_session=author_session,
-                                gate_token=getattr(args, "gate_token", None),
-                                require_gate_token=True,
-                            )
-                        except PermissionError as exc:
-                            print(f"错误: {exc}", file=sys.stderr)
-                            return 2
                 max_rounds = int(args.max_rounds if args.max_rounds is not None else board_meta.get("max_rounds", 4))
                 next_round = cur_round if reuse_aborted_round else (cur_round + 1)
                 if next_round > max_rounds and not args.force_extra_round:
