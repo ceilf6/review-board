@@ -1,11 +1,11 @@
 ---
 name: review-board
-description: "跨 CLI 多厂商方案（plan）与代码（code）协作评审讨论区技能。当用户要求『开讨论区评审方案/代码』『多模型异构评审』『执行独立 CR』『用 review-board 派发或加入评审』『加入讨论区 <ID>』，或希望消除人工搬运多模型评审意见、自动汇聚唤醒并防死抠边界循环时使用。"
+description: "跨 CLI 多厂商方案（plan）与代码（code）协作评审讨论区技能。当用户要求『开讨论区评审方案/代码』『多模型异构评审』『执行独立 CR』『人工把关/亲自把关每轮评审意见』『打开本地评审看板』『用 review-board 派发或加入评审』『加入讨论区 <ID>』，或希望消除人工搬运多模型评审意见、自动汇聚唤醒并防死抠边界循环时使用。"
 ---
 
 # review-board：跨 CLI 方案与代码协作评审讨论区
 
-通过本地只读快照工作树、稳定意见编号、留痕裁决账本与后台进程栅栏回调，让不同厂商模型 CLI（`codex`、`agy`、`mcode`、`dsh`、`claude` 等）围绕同一份方案（`plan`）或代码变更（`code`）自动完成独立评审、唤醒回执与收敛判定，消除人工复制粘贴搬运。
+通过本地只读快照工作树、稳定意见编号、留痕裁决账本、本地回环评审看板与后台进程栅栏回调，让不同厂商模型 CLI（`codex`、`agy`、`mcode`、`dsh`、`claude` 等）围绕同一份方案（`plan`）或代码变更（`code`）自动完成独立评审、唤醒回执、人工把关与收敛判定，消除人工复制粘贴搬运。
 
 完整架构与安全规范见同目录 [DESIGN.md](DESIGN.md)。
 
@@ -29,9 +29,15 @@ rb() {
 
 ## 一、作者侧工作流（Agent A：手里有方案或代码）
 
-### 1. 开启讨论区与快照（`open`）
+### 1. 开启讨论区、选择决策模式与快照（`open`）
 
-**必须显式传入你当前会话的模型名 `--author-model <model>`**（用于推导作者厂商，确保 `code` 模式下准确判定跨厂商 `independent` 席位）：
+**必须显式传入你当前会话的模型名 `--author-model <model>`**（用于推导作者厂商，确保 `code` 模式下准确判定跨厂商 `independent` 席位）。
+
+- **两种决策模式（同一讨论区跨轮沿用，独立于 `--wakeup wait|queue`）**：
+  - **无人值守（`--decision-mode auto`，默认）**：作者收齐意见后自行核实、裁决、修改、验证并推进复审；仅在 `cli_upgrade_hints` 非空或真实产品取舍标记 `升级站主` 时停下请用户介入。
+  - **人工把关（`--attended` 或 `--decision-mode attended`）**：**仅在用户明确要求亲自介入、把关或确认每轮意见时启用**。每轮只要存在任何意见或需判断项（包括仅 1 条 `minor`/`nit` 或超额项），作者核实并预填建议后必须结束当前对话回合，等待用户在原会话明确确认后再放行推进。
+  - **本地回环看板（`board_url`）**：两种模式均在 `open` 时自动启动或复用 `127.0.0.1` 本地看板服务并在 JSON 中返回 `board_url`（服务不可用时自动降级，不影响 CLI 推进）。`auto` 模式仅返回只读链接、不弹浏览器且无需作者额外写分析；`attended` 模式自动在系统浏览器打开对应页面（加 `--no-browser` 可抑制弹窗）。若服务空闲退出后需手动恢复或查询链接，执行 `rb serve --board <board>`（停止服务执行 `rb serve --stop`）。
+  - **无原生会话宿主标识（`author_gate_token`）**：当宿主环境不存在原生会话变量（如无 `CODEX_THREAD_ID` / `CLAUDE_SESSION_ID` / `ANTIGRAVITY_CONVERSATION_ID`）且进入 `attended` 模式时，`open`（或 `mode --attended`）会在 JSON 中返回 `author_gate_token`。作者须在同一讨论区的 `analyze`、`draft`、`release`、`mode` 及跨轮 `open` 命令原样带回 `--gate-token "<author_gate_token>"` 防止串轮；该标识仅供作者 CLI 自持核验，**切勿要求用户保管或输入**。
 
 - **评审方案文档（`plan` 模式）**：
   ```bash
@@ -39,6 +45,7 @@ rb() {
     --author-cli claude \
     --author-model claude-opus-5-5 \
     --out-of-scope "IE/旧版 Safari;离线态"
+  # 用户明确要求把关时追加 --attended
   ```
   - 若工作区有尚未 commit 但方案依赖核对的源码改动，追加 `--snapshot worktree`。
   - 若你还打算去另一个交互窗口拉外部 Agent B 参会，追加 `--expect 1`。
@@ -57,7 +64,7 @@ rb() {
     --author-model claude-opus-5-5
   ```
 
-`open` 会自动执行隐私扫描并输出 `board_id`、`request_md` 与 `snapshot_worktree`。若首次使用或需核对上下文，可先阅读 `request_md` 确认派发内容。
+`open` 会自动执行隐私扫描并输出 `board_id`、`board_url`、`decision_mode`、`request_md` 与 `snapshot_worktree`（无原生会话的人工轮还会输出 `author_gate_token`）。若首次使用或需核对上下文，可先阅读 `request_md` 确认派发内容。
 
 ### 2. 选择主动等待或后台唤醒（`dispatch`）
 
@@ -81,7 +88,7 @@ rb dispatch "$board" --wakeup wait
 - `dispatch` 结束输出的 JSON 摘要包含轮级 `timeout_mode`、`round_budget_sec`、`fallback_skipped`、`cli_upgrade_hints`，以及每席位的 `duration_sec`、`timeout_sec`、`auto_retries_used`、`failure_reason`、`retry_skipped`、`model_unsupported`、`attempts`（历史尝试轨迹）。
 - **CLI 版本过旧提醒**：席位非零退出且输出命中「模型不支持」特征（如 `The 'X' model is not supported`、`Unknown model`、`model_not_found`）时，记 `model_unsupported: true`、不做同席位自动重试（同一个旧二进制必然再失败），直接走补位判定；摘要顶层 `cli_upgrade_hints` 逐条给出提醒，stderr 同步打印 `⚠ 需要升级 CLI: ...`。**review-board 不会自动升级任何 CLI**：作者 agent 看到非空 `cli_upgrade_hints` 时，须把提醒原样转告用户并停下等待，由用户升级后再执行 `dispatch <board> --retry-failed --wakeup wait`。
 
-### 3. 唤醒后汇总与逐条裁决（`collect` → 编辑 `verdict.md`）
+### 3. 唤醒后汇总与裁决分支（`collect` → 无人值守 `auto` 或人工把关 `attended`）
 
 **收到队列通知**时，无论新旧正文怎样写，以 `[review-board:wakeup:<id>:rNN:gG]` 为准，取出讨论区 ID、正整数轮次 NN 和代次 G。只先单独执行 `rb collect <id> --round NN --if-generation G`，禁止照旧通知执行裸 collect 或并行预读文件。若 `skipped: true`，立即静默结束，不读取、不裁决、不汇报。若退出码非零，处理错误，禁止退回普通 collect。只有成功且未跳过时才读取本次返回的 `inbox_md`。
 
@@ -91,27 +98,92 @@ rb dispatch "$board" --wakeup wait
 env -u REVIEW_BOARD_AUTHOR_SESSION -u CODEX_THREAD_ID -u CLAUDE_SESSION_ID -u ANTIGRAVITY_CONVERSATION_ID review-board collect "$board" --round "$n"
 ```
 
-1. 阅读输出的 `inbox.md`（已按 `blocker > major > minor > nit` 排序截断，并附稳定编号如 `r01-seat01-R1` 及疑似重复提示）。
-2. 打开 `verdict.md`，对**每一条阻塞项或人工判断项**填写裁决并同步修改方案/代码：
-   - `采纳`：已据此修改方案或代码，在 `说明` 中写明落点（章节或 `文件:行`）。
-   - `驳回`：评审员误读了源码或前提不成立，在 `说明` 中给出可核对的 `文件:行` 证据。
-   - `不触达`：**防死抠边界护栏**——针对低概率极端边界或过度设计，无需强改方案迎合，但 `理由类别` **必须三选一**：
-     1. `无可达代码路径`
-     2. `无设备环境可复现`
-     3. `修复成本高于风险且风险已记录`
-     并在 `说明` 写清依据。结算后自动冻结进 `deferred.md`（编号 `D1, D2...`），后续轮次禁止无新证据重提。
-   - `重复 D<n>`：评审员换说法违规重提已冻结项且无新证据，填 `重复 D1` 即可免改放行。
-   - 对 `需人工判断` 项：属于工程内可证伪问题填 `已裁决`/`采纳`/`驳回`；涉及真实产品取舍填 `升级站主` 并停下请用户拍板。
+`collect` 输出包含 `decision_mode`、`awaiting_release`、`blocking_count`、`non_blocking_count`、`overflow_count`、`inbox_md` 与 `verdict_md`。阅读 `inbox.md`（按 `blocker > major > minor > nit` 排序截断，附稳定编号如 `r01-seat01-R1` 及疑似重复提示）后按模式分流：
 
-### 4. 校验与封轮结算（`check` → `close`）
+#### 3A. 无人值守模式（`decision_mode: "auto"`）
+
+直接打开 `verdict.md`，对**每一条阻塞项或人工判断项**填写裁决并同步修改方案/代码：
+- `采纳`：已据此修改方案或代码，在 `说明` 中写明落点（章节或 `文件:行`）。
+- `驳回`：评审员误读了源码或前提不成立，在 `说明` 中给出可核对的 `文件:行` 证据。
+- `不触达`：**防死抠边界护栏**——针对低概率极端边界或过度设计，无需强改方案迎合，但 `理由类别` **必须三选一**：
+  1. `无可达代码路径`
+  2. `无设备环境可复现`
+  3. `修复成本高于风险且风险已记录`
+  并在 `说明` 写清依据。结算后自动冻结进 `deferred.md`（编号 `D1, D2...`），后续轮次禁止无新证据重提。
+- `重复 D<n>`：评审员换说法违规重提已冻结项且无新证据，填 `重复 D1` 即可免改放行。
+- 对 `需人工判断` 项：属于工程内可证伪问题填 `已裁决`/`采纳`/`驳回`；涉及真实产品取舍填 `升级站主` 并停下请用户拍板。
+
+#### 3B. 人工把关模式（`decision_mode: "attended"`）
+
+1. **先看 `awaiting_release` 判断是否需要停下等待用户**：
+   - **本轮完全无意见（`awaiting_release: false`）**：若全员失败/超时，`check` 返回 `incomplete`（退出码 `2`），绝不算通过；若有有效席位通过且无任何阻塞、判断、非阻塞或超额意见，无需人工放行，直接跳至第 4 步执行 `rb check` → `rb close`。
+   - **本轮有任何意见或需判断项（`awaiting_release: true`）**：**哪怕全部席位结论为 `通过`、仅附带 1 条 `minor`/`nit` 或超额建议**，`check` 与 `close` 在登记放行前都会拒绝结算。作者**严禁**在收到用户明确放行前修改受评方案/代码、手填最终 `verdict.md` 或调用 `release`/`close`。
+2. **核实意见并提交预填分析（`analyze`），然后立即结束当前对话回合**：
+   - 核实源码或方案后，通过 stdin 或 `--file` 提交本轮分析 JSON（同根因的普通问题可合并到同一 `groups` 元素展示，但不可把 `需人工判断` 项与普通意见混组；仅在确有工程/产品取舍时才填 `options`；引用源码时传入本轮快照相对路径与行号，脚本会拒绝越界与软链并将代码片段固化存档，供 `close` 清理工作树后历史回看；未显式列入 `groups` 的非阻塞/超额项由脚本自动预填 `归档`）：
+     ```bash
+     rb analyze "$board" --round "$n" [--gate-token "$token"] <<'JSON'
+     {
+       "groups": [
+         {
+           "item_ids": ["r01-seat01-R1"],
+           "title": "问题简述",
+           "verification": "已核对 src/app.py 第 1-10 行，现状为……",
+           "recommended_decision": "采纳",
+           "recommended_reason_category": "",
+           "recommendation_note": "建议补充边界校验",
+           "options": [],
+           "snippets": [{"path": "src/app.py", "start_line": 1, "end_line": 10, "label": "现状实现"}]
+         }
+       ]
+     }
+     JSON
+     ```
+   - 向用户简明汇报本轮意见摘要、你的预填建议及 `analyze` 返回的 `board_url`（提醒用户可在看板逐项点选/批量采用/留备注，或在会话按编号追问，确认后回复「继续」），**随后立即结束当前对话回合，等待用户发消息**。
+3. **收到用户回复后读取最新共享草稿（`draft`）并登记放行（`release`）**：
+   - 看板点选、刷新、关页或超时仅保存在本机 `round-NN/draft.json`，**不会自动放行**。
+   - 若用户在对话中直接口述了调整（如「第 1 条改驳回，其余按你建议继续」），先用 `rb draft` 同步进草稿；否则直接只读拉取最新草稿核对用户在看板上的选择：
+     ```bash
+     # 只读读取看板已保存的最新草稿版本、作用域与各项状态
+     rb draft "$board" --round "$n"
+     # 或将用户在聊天中口述的选择写入同一份草稿（支持 --set / --reason-category / --note / --bulk-accept）
+     # rb draft "$board" --round "$n" --set r01-seat01-R1=驳回 --note "r01-seat01-R1=上游已校验" [--gate-token "$token"]
+     ```
+   - 核对返回的 `items` 与 `pending_discussion_ids`：
+     - 用户明确选择（`state: "selected"`）优先于作者预填建议；仅填备注（`state: "note_only"`）沿用预填建议并吸收备注要求；未操作项（`state: "recommended"`）采用预填建议。
+     - 若存在 `pending_discussion_ids`（`待讨论`）、指令前后冲突或 `不触达` 缺少三选一理由类别，**先集中向用户问清并结束回合**，不得强行放行。
+   - 全部明确后，凭刚读取的 `draft.version` 与 `scope.analysis_version` 登记本轮放行（冻结草稿并由脚本将确认决定写入 `verdict.md`，包括被用户显式指定为 `采纳` 或 `驳回` 的选填 `minor`/`nit`/超额项）：
+     ```bash
+     rb release "$board" --round "$n" \
+       --draft-version "$draft_ver" \
+       --analysis-version "$analysis_ver" \
+       [--gate-token "$token"]
+     ```
+   - 放行后在同一回合按已冻结决定修改方案或代码，打开 `verdict.md` 为所有必填项及显式 `采纳`/`驳回` 的选填项补齐真实落点或证据 `说明`（**不得篡改已冻结的 `裁决` 与 `理由类别`**，`check`/`close` 会校验一致性），运行验证后直接进入第 4 步结算。
+
+#### 3C. 中途在人工把关与无人值守之间切换（`mode`）
+
+- **用户说「切换无人值守 / 后面你自动推进」**：
+  ```bash
+  rb mode "$board" --decision-mode auto [--gate-token "$token"]
+  ```
+  脚本会将当前未关闭轮次草稿中用户已明确做出的非 `待讨论` 选择（如看板上已点的 `驳回`/`采纳`）锁定写入 `verdict.md`（输出 `preserved_explicit_ids`），将看板转为只读，并把讨论区跨轮模式切为 `auto`。作者保留用户已选决定（补齐对应 `说明`），自行裁决其余未选项并自动完成本轮与后续复审轮次（遇到真实产品取舍仍按 `升级站主` 停下）。
+- **用户说「切回人工把关」**：
+  ```bash
+  rb mode "$board" --attended
+  ```
+  从当前未放行轮次（或下一轮 `open`）起生效，已放行或已结算轮次不重复执行；无原生会话宿主请保存输出中的 `author_gate_token`。
+
+### 4. 校验、封轮结算与复审规则（`check` → `close`）
 
 ```bash
 rb check <board_id_or_alias>
 rb close <board_id_or_alias>
 ```
 
-- `check` 返回 `status = "converged"`（退出码 `0`）时，说明已满足法定票数且连续 `--require-clean` 轮无新增阻塞项，`close` 后本讨论区定稿完成（`code` 模式在讨论区根目录生成可直接贴入 PR 的 `cr-summary.md`）。
-- 若本轮采纳修复了 `blocker`/`major`（或 `code` 模式产生了新 commit 改变了 `HEAD`），`close` 本轮后再次执行 `open` → `dispatch` 开启下一轮增量复审（默认最多 4 轮，到顶自动停止派发转人工决断）。
+- `check` 返回 `status = "converged"`（退出码 `0`）时，说明已满足法定票数且连续 `--require-clean`（默认 `1`）轮无新增阻塞项，`close` 后本讨论区定稿完成（`code` 模式在讨论区根目录生成可直接贴入 PR 的 `cr-summary.md`）。显式指定为 `采纳`/`驳回` 的非阻塞与超额项由 `close` 幂等记入 `history.md` 并从 `backlog.md` 排除；其余默认 `归档` 的非阻塞建议进入 `backlog.md`。
+- **两种模式共用同一套收敛与复审规则**：
+  - 若本轮存在阻塞项（`blocker`/`major`），或 `code` 模式产生了新 commit 改变了 `HEAD`（`cr-summary.md` 标注 `新提交尚待复审`），`close` 本轮后**无需再次询问用户是否复审**，直接复用首次 `open` 返回的同一个 `--id "<alias>"`（或省略 `--id` 沿用同一默认别名；**切勿把 8 位十六进制 `board_id` 传给 `--id`**，否则会新建另一个讨论区）执行 `open` → `dispatch` 开启下一轮增量复审（跨轮自动继承当前 `decision_mode`；无原生会话的人工讨论区跨轮 `open` 须携带上一轮 `--gate-token`；默认最多 `--max-rounds 4` 轮，到顶自动停止派发转人工决断）。
+  - 若本轮仅有 `minor`/`nit`/超额建议，人工模式下只在本轮修改前等用户放行这一次；放行后若未产生新 `HEAD` 提交（例如 `plan` 文档微调或驳回小建议）且已满足原有票数与连续干净轮条件，`check`/`close` 直接判定 `converged: true` 收口，**小建议的采纳本身不强制额外增加一轮复审**。
 
 ---
 
@@ -154,11 +226,13 @@ rb join <board_id_or_alias> --as <你的标识> --model <你的当前模型>
 
 ---
 
-## 三、查看全局状态（`status`）
+## 三、查看全局状态与看板服务（`status` / `serve`）
 
 ```bash
 rb status                  # 列出本机全部讨论区及收敛状态
 rb status <board_id>       # 查看单个讨论区与当前轮次席位详情（只读，不改写 round.json）
+rb serve --board <board>   # 启动或复用本地回环看板服务并返回最新 board_url
+rb serve --stop            # 停止当前状态目录下的本地看板服务
 ```
 
 - 当轮次尚未封轮（`sealed == false`）时，`rb status <board_id>` 会在内存中只读注入窗口级 `elapsed_sec`、`remaining_sec`，并为在途的 `running`、`joined`、`retrying` 席位实时计算 `elapsed_sec`、`remaining_sec` 与 `progress` 进度描述（如受整轮截止截断的剩余时间、交互席等待派发提示、退避倒计时），对磁盘零写入。
