@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import socket
 import sys
@@ -631,6 +632,97 @@ print(f'## 结论: 通过\n## 快照: {snap}\n### [R1] 小建议\n- 严重度: m
             extra_env=no_web,
         )
         self.assertTrue(self.cli("close", hbid, extra_env=no_web)["converged"])
+
+    def test_07_mixed_optional_first_group_projection_and_code_fingerprint_reload(self) -> None:
+        op = self.cli(
+            "open",
+            "site/sessions/plans/2026-11-28-theme-switching.md",
+            "--id",
+            "mixed-group-web",
+            "--attended",
+            "--wakeup",
+            "wait",
+            "--reviewers-config",
+            str(self.cfg_path),
+        )
+        assert op is not None
+        bid = op["board_id"]
+        origin, port1 = self._origin_from_board_url(op["board_url"])
+        self.cli("dispatch", bid, "--poll-interval", "0.05")
+        self.cli("collect", bid)
+
+        # Put minor (optional) item R2 FIRST and major (finding) item R1 SECOND in a merged root-cause group
+        self.cli(
+            "analyze",
+            bid,
+            "--round",
+            "1",
+            input_text=json.dumps({
+                "groups": [
+                    {
+                        "item_ids": ["r01-seat01-R2", "r01-seat01-R1"],
+                        "title": "同根因合并（minor 在前、major 在后）",
+                        "verification": "两处指向同一边界条件",
+                        "recommended_decision": "采纳",
+                        "recommendation_note": "统一修复",
+                    }
+                ]
+            }),
+        )
+
+        st_proj, _, raw_proj = http_request(f"{origin}/api/boards/{bid}", headers={"X-Review-Board": "1"})
+        self.assertEqual(st_proj, 200)
+        proj = json.loads(raw_proj)
+        self.assertEqual(len(proj["cards"]), 1)
+        card0 = proj["cards"][0]
+        self.assertEqual(card0["entry_kind"], "finding")
+        self.assertEqual(card0["severity"], "major")
+        self.assertEqual(card0["item_ids"], ["r01-seat01-R1", "r01-seat01-R2"])
+
+        # Mapped POST for mixed [finding, optional] group ("不触达" on finding + "归档" on optional) succeeds and releases cleanly
+        st_post, _, raw_saved = http_request(
+            f"{origin}/api/boards/{bid}/rounds/1/draft",
+            method="POST",
+            headers={"Origin": origin, "Content-Type": "application/json", "X-Review-Board": "1"},
+            json_body={
+                "scope": proj["scope"],
+                "version": proj["draft"]["version"],
+                "choice_updates": {"r01-seat01-R1": "不触达", "r01-seat01-R2": "归档"},
+                "reason_updates": {"r01-seat01-R1": "无可达代码路径"},
+            },
+        )
+        self.assertEqual(st_post, 200, raw_saved)
+        saved_ver = json.loads(raw_saved)["version"]
+        rel = self.cli("release", bid, "--round", "1", "--draft-version", str(saved_ver), "--analysis-version", "1")
+        assert rel is not None and rel["released"]
+
+        # Verify health endpoint exposes code_fingerprint and HTML avoids unconditional 64KiB keepalive & guards IME/focus
+        st_health, _, raw_health = http_request(f"{origin}/api/health")
+        self.assertEqual(st_health, 200)
+        health = json.loads(raw_health)
+        fp1 = health.get("code_fingerprint")
+        pid1 = health.get("pid")
+        self.assertTrue(fp1)
+
+        _, _, html = http_request(op["board_url"])
+        self.assertNotIn("keepalive: true", html)
+        self.assertIn("compositionstart", html)
+        self.assertIn("lastStateSignature", html)
+        self.assertEqual(port1, health["port"])
+
+        # Simulate stale running server fingerprint in web_server.json / health mismatch -> ensure_board_server reloads daemon
+        ui_path = Path(__file__).resolve().parents[1] / "assets/board_ui.html"
+        orig_stat = ui_path.stat()
+        try:
+            os.utime(ui_path, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns + 1_000_000_000))
+            srv_reloaded = self.cli("serve", "--board", bid)
+            assert srv_reloaded is not None
+            self.assertFalse(srv_reloaded["reused"])
+            self.assertNotEqual(srv_reloaded["pid"], pid1)
+            _, port_reloaded = self._origin_from_board_url(srv_reloaded["board_url"])
+            self.assertEqual(port_reloaded, port1)
+        finally:
+            os.utime(ui_path, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
 
 
 if __name__ == "__main__":

@@ -25,6 +25,33 @@ from .wakeup import is_closed, privacy_blocked
 
 BOARD_ID_RE = re.compile(r"^[0-9a-f]{8}$")
 MAX_TARGET_PREVIEW_CHARS = 400_000
+_SEVERITY_RANK = {
+    "blocker": 0,
+    "major": 1,
+    "judgment": 2,
+    "minor": 3,
+    "nit": 4,
+    "out-of-scope": 5,
+}
+_ENTRY_KIND_RANK = {
+    "judgment": 0,
+    "finding": 1,
+    "optional": 2,
+}
+
+
+def _aggregate_card_items(items: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], str, str]:
+    ordered = sorted(
+        items,
+        key=lambda it: (
+            _ENTRY_KIND_RANK.get(it["entry_kind"], 9),
+            _SEVERITY_RANK.get(it["severity"], 99),
+        ),
+    )
+    kinds = {it["entry_kind"] for it in ordered}
+    entry_kind = "judgment" if "judgment" in kinds else ("finding" if "finding" in kinds else "optional")
+    severity = ordered[0]["severity"] if ordered else ""
+    return ordered, entry_kind, severity
 
 
 class WebBoardNotFoundError(LookupError):
@@ -262,13 +289,16 @@ def build_board_round_payload(
             iids = [str(x) for x in (grp.get("item_ids") or []) if str(x) in by_id]
             if not iids:
                 continue
-            projected_items = [_project_item(iid) for iid in iids]
+            projected_items, card_entry_kind, card_severity = _aggregate_card_items(
+                [_project_item(iid) for iid in iids]
+            )
+            ordered_iids = [it["id"] for it in projected_items]
             cards.append({
                 "card_id": str(grp.get("group_id") or f"{len(cards) + 1:02d}"),
-                "item_ids": iids,
+                "item_ids": ordered_iids,
                 "title": str(grp.get("title") or projected_items[0]["title"]),
-                "severity": projected_items[0]["severity"],
-                "entry_kind": projected_items[0]["entry_kind"],
+                "severity": card_severity,
+                "entry_kind": card_entry_kind,
                 "sources": sorted({it["seat_label"] for it in projected_items}),
                 "verification": str(grp.get("verification") or ""),
                 "recommended_decision": str(grp.get("recommended_decision") or ""),

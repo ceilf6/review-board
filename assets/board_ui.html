@@ -348,9 +348,46 @@
   let loading = false;
   let saving = false;
   let dirty = false;
+  let isComposing = false;
   let conflictLocked = false;
   let pendingPatch = null;
   let noteTimer = null;
+  let lastStateSignature = "";
+  const detailOpenState = new Map();
+
+  function computeStateSignature(s) {
+    if (!s) return "";
+    return JSON.stringify({
+      round: s.round,
+      current_round: s.current_round,
+      decision_mode: s.decision_mode,
+      board_decision_mode: s.board_decision_mode,
+      converged: s.converged,
+      sealed: s.sealed,
+      closed: s.closed,
+      ready: s.ready,
+      editable: s.editable,
+      awaiting_release: s.awaiting_release,
+      released: s.released,
+      all_seats_incomplete: s.all_seats_incomplete,
+      settled_result: s.settled_result,
+      scope: s.scope,
+      draft_version: s.draft?.version,
+      draft_frozen: s.draft?.frozen,
+      rounds: s.rounds,
+      seats: s.seats,
+      target_snap: s.target?.snapshot_id,
+      target_len: (s.target?.content || "").length,
+      cards: s.cards
+    });
+  }
+
+  function primaryCardItem(card) {
+    const items = card?.items || [];
+    return items.find((x) => x.entry_kind === "judgment")
+      || items.find((x) => x.entry_kind === "finding")
+      || items[0];
+  }
 
   function setAlert(msg) {
     const box = $("#alert-box");
@@ -375,7 +412,7 @@
   function cardPrimaryState(card) {
     const items = card.items || [];
     if (!items.length) return { badge: "", state: "recommended", pick: "", cat: "", note: "" };
-    const first = items[0];
+    const first = primaryCardItem(card);
     if (state.closed || first.final_verdict) {
       const fv = first.final_verdict;
       return {
@@ -406,7 +443,7 @@
   }
 
   async function fetchState(forceRound = null) {
-    if (!boardId || loading || saving || dirty || conflictLocked) return;
+    if (!boardId || loading || saving || dirty || isComposing || conflictLocked) return;
     loading = true;
     try {
       const targetRound = forceRound !== null ? forceRound : (followLatest ? null : selectedRound);
@@ -414,7 +451,12 @@
       const resp = await fetch(endpoint, { headers: { "X-Review-Board": "1" } });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const next = await resp.json();
-      if (saving || dirty || conflictLocked) return;
+      if (saving || dirty || isComposing || conflictLocked) return;
+      const nextSig = computeStateSignature(next);
+      if (forceRound === null && state && nextSig === lastStateSignature) {
+        setAlert("");
+        return;
+      }
       const roundChanged = !state || state.round !== next.round;
       state = next;
       if (followLatest) selectedRound = next.round;
@@ -469,20 +511,27 @@
             scope: state.scope,
             version: state.draft.version,
             ...currentPatch
-          }),
-          keepalive: true
+          })
         });
         if (!resp.ok) {
           const errData = await resp.json().catch(() => ({}));
-          conflictLocked = true;
-          setAlert(errData.error || "保存被拒绝：当前轮次状态或草稿版本已更新，请先复制备注再刷新页面核对最新状态。");
-          const saveEl = $("#save-indicator");
-          if (saveEl) saveEl.textContent = "保存冲突（请刷新）";
+          if (resp.status === 409) {
+            conflictLocked = true;
+            setAlert(errData.error || "保存被拒绝：当前轮次状态或草稿版本已更新，请先复制备注再刷新页面核对最新状态。");
+            const saveEl = $("#save-indicator");
+            if (saveEl) saveEl.textContent = "保存冲突（请刷新）";
+          } else {
+            setAlert(errData.error || `草稿校验未通过 (HTTP ${resp.status})`);
+            const saveEl = $("#save-indicator");
+            if (saveEl) saveEl.textContent = "保存未生效";
+            lastStateSignature = "";
+          }
           return;
         }
         const saved = await resp.json();
         state.draft.version = saved.version;
         state.draft.updated_at = saved.updated_at;
+        lastStateSignature = computeStateSignature(state);
       }
       const saveEl = $("#save-indicator");
       if (saveEl) saveEl.textContent = `已保存到本机 · v${state.draft.version}`;
@@ -499,6 +548,7 @@
   function choiceForCardItem(it, val) {
     if (val === "不触达" && it.entry_kind === "optional") return "归档";
     if (val.startsWith("重复 ") && it.entry_kind === "optional") return "驳回";
+    if (val === "归档" && it.entry_kind === "finding") return "";
     return val;
   }
 
@@ -535,6 +585,12 @@
 
   function render() {
     if (!state) return;
+    lastStateSignature = computeStateSignature(state);
+    const prevAsideScroll = $("#cards-aside") ? $("#cards-aside").scrollTop : 0;
+    const prevNote = $("#note-input");
+    const restoreFocus = Boolean(prevNote && document.activeElement === prevNote);
+    const prevSelStart = restoreFocus ? prevNote.selectionStart : null;
+    const prevSelEnd = restoreFocus ? prevNote.selectionEnd : null;
     const modeText = state.decision_mode === "attended" ? "人工把关" : "无人值守";
     const readOnlySuffix = state.editable ? "" : " · 只读";
     $("#mast-kind").textContent = state.kind === "code" ? "/ 代码评审" : "/ 方案评审";
@@ -598,15 +654,25 @@
 
     root.innerHTML = `<div class="workspace"><aside id="cards-aside"></aside><article class="card-pane" id="card-detail"></article></div>`;
     renderSidebar();
+    if ($("#cards-aside")) $("#cards-aside").scrollTop = prevAsideScroll;
     renderDetail();
+    if (restoreFocus) {
+      const nextNote = $("#note-input");
+      if (nextNote && !nextNote.disabled) {
+        nextNote.focus({ preventScroll: true });
+        if (prevSelStart !== null && prevSelEnd !== null) {
+          try { nextNote.setSelectionRange(prevSelStart, prevSelEnd); } catch (_e) {}
+        }
+      }
+    }
   }
 
   function renderSidebar() {
     const cards = state.cards || [];
     let summaryText = "";
     if (state.closed) {
-      const adopted = cards.filter((c) => c.items[0]?.final_verdict?.decision === "采纳").length;
-      const rejected = cards.filter((c) => c.items[0]?.final_verdict?.decision === "驳回").length;
+      const adopted = cards.filter((c) => primaryCardItem(c)?.final_verdict?.decision === "采纳").length;
+      const rejected = cards.filter((c) => primaryCardItem(c)?.final_verdict?.decision === "驳回").length;
       summaryText = `${adopted} 采纳 · ${rejected} 驳回`;
     } else {
       const states = cards.map((c) => cardPrimaryState(c).state);
@@ -644,7 +710,7 @@
     if (bulkBtn) {
       bulkBtn.onclick = () => {
         for (const card of cards) {
-          const first = card.items[0];
+          const first = primaryCardItem(card);
           if (first && !first.choice && card.recommended_decision) {
             applyLocalCardMutation(card, {
               choice: card.recommended_decision,
@@ -663,7 +729,7 @@
     const card = (state.cards || [])[selectedCardIdx];
     if (!card) return;
     const st = cardPrimaryState(card);
-    const first = card.items[0];
+    const first = primaryCardItem(card);
     const effectiveChoice = first.choice || card.recommended_decision || "";
     const effectiveCat = first.reason_category || (effectiveChoice === card.recommended_decision ? card.recommended_reason_category : "") || "";
 
@@ -698,8 +764,11 @@
       ? `<div class="callout"><b>作者预填建议 · ${esc(card.recommended_decision)}${card.recommended_reason_category ? "（" + esc(card.recommended_reason_category) + "）" : ""}</b>${card.recommendation_note ? `<p>${esc(card.recommendation_note)}</p>` : ""}</div>`
       : "";
 
-    const originalsHtml = card.items.map((it) => `
-      <details ${!card.verification ? "open" : ""}>
+    const originalsHtml = card.items.map((it) => {
+      const dkey = `${state.round}:${it.id}`;
+      const isOpen = detailOpenState.has(dkey) ? detailOpenState.get(dkey) : !card.verification;
+      return `
+      <details data-detail-key="${esc(dkey)}" ${isOpen ? "open" : ""}>
         <summary>${esc(it.id)} · ${esc(it.seat_label)} [${esc(it.severity)}] — 查看原始评审条目</summary>
         <div class="finding-fields">
           ${it.evidence ? `<div><b>依据：</b>${esc(it.evidence)}</div>` : ""}
@@ -707,7 +776,8 @@
           ${it.suggestion ? `<div><b>建议：</b>${esc(it.suggestion)}</div>` : ""}
         </div>
         ${it.raw_block ? `<pre>${esc(it.raw_block)}</pre>` : ""}
-      </details>`).join("");
+      </details>`;
+    }).join("");
 
     let decisionHtml = "";
     if (!state.closed) {
@@ -771,6 +841,14 @@
       ${recHtml}
       ${originalsHtml}
       ${decisionHtml}`;
+
+    document.querySelectorAll("details[data-detail-key]").forEach((det) => {
+      det.ontoggle = () => {
+        const k = det.dataset.detailKey;
+        if (!k) return;
+        detailOpenState.set(k, Boolean(det.open));
+      };
+    });
 
     document.querySelectorAll(".choice-btn").forEach((btn) => {
       btn.onclick = () => {
@@ -844,6 +922,8 @@
 
   $("#tab-issues").onclick = () => { activeTab = "issues"; render(); };
   $("#tab-target").onclick = () => { activeTab = "target"; render(); };
+  document.addEventListener("compositionstart", () => { isComposing = true; });
+  document.addEventListener("compositionend", () => { isComposing = false; });
   window.addEventListener("beforeunload", (ev) => {
     if (dirty || saving) {
       ev.preventDefault();

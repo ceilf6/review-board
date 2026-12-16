@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -43,7 +44,41 @@ BOARD_UI_HTML_PATH = SKILL_ROOT / "assets/board_ui.html"
 BOARD_PY_PATH = SKILL_ROOT / "scripts/board.py"
 MAX_DRAFT_POST_BYTES = 256_000
 DEFAULT_IDLE_TIMEOUT_SEC = 1800.0
+DEFAULT_MAX_KEEPALIVE_AGE_SEC = 7200.0
 LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_WATCHED_CODE_FILES = (
+    Path(__file__).resolve(),
+    Path(__file__).resolve().parent / "web_projection.py",
+    Path(__file__).resolve().parent / "attended.py",
+    Path(__file__).resolve().parent / "cmd_attended.py",
+    BOARD_UI_HTML_PATH,
+)
+
+
+def _current_code_fingerprint() -> str:
+    h = hashlib.sha256()
+    for fpath in _WATCHED_CODE_FILES:
+        try:
+            st = fpath.stat()
+            h.update(f"{fpath.name}:{st.st_mtime_ns}:{st.st_size}\n".encode("utf-8"))
+        except OSError:
+            h.update(f"{fpath.name}:missing\n".encode("utf-8"))
+    return h.hexdigest()[:16]
+
+
+STARTUP_CODE_FINGERPRINT = _current_code_fingerprint()
+
+
+def _max_keepalive_age_sec() -> float:
+    raw = os.environ.get("REVIEW_BOARD_WEB_MAX_KEEPALIVE_SEC", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_MAX_KEEPALIVE_AGE_SEC
 
 PAGE_ROUTE_RE = re.compile(r"^/board/([0-9a-f]{8})/?$")
 BOARD_API_RE = re.compile(r"^/api/boards/([0-9a-f]{8})(?:/rounds/([1-9][0-9]*))?/?$")
@@ -86,6 +121,8 @@ def has_active_unclosed_rounds(state_root: Path) -> bool:
             rdir = bdir / f"round-{cur:02d}"
             rfile = rdir / "round.json"
             if not rfile.is_file():
+                continue
+            if time.time() - rfile.stat().st_mtime > _max_keepalive_age_sec():
                 continue
             rmeta = read_json(rfile)
             if not is_closed(rdir, rmeta) and not privacy_blocked(rmeta):
@@ -189,6 +226,7 @@ class _BoardRequestHandler(BaseHTTPRequestHandler):
                 "service": "review-board",
                 "port": self.server.server_port,
                 "pid": os.getpid(),
+                "code_fingerprint": STARTUP_CODE_FINGERPRINT,
             })
             return
 
@@ -413,16 +451,31 @@ def ensure_board_server(state_root: Path, board_id: str | None = None) -> dict[s
         with file_lock(state_root / ".web_server.lock"):
             prev = read_json(meta_file) if meta_file.is_file() else {}
             prev_port = int(prev.get("port") or 0) if prev.get("active") else 0
+            expected_fp = _current_code_fingerprint()
             if prev_port > 0:
                 health = _probe_server_health(prev_port)
                 if health and (not prev.get("pid") or int(health.get("pid") or 0) == int(prev["pid"])):
-                    return {
-                        "ok": True,
-                        "port": prev_port,
-                        "pid": health.get("pid"),
-                        "reused": True,
-                        "url": _format_board_url(prev_port, board_id),
-                    }
+                    if health.get("code_fingerprint") == expected_fp:
+                        return {
+                            "ok": True,
+                            "port": prev_port,
+                            "pid": health.get("pid"),
+                            "reused": True,
+                            "url": _format_board_url(prev_port, board_id),
+                        }
+                    old_pid = int(health.get("pid") or prev.get("pid") or 0)
+                    if old_pid > 0 and old_pid != os.getpid():
+                        try:
+                            os.kill(old_pid, signal.SIGTERM)
+                        except OSError:
+                            pass
+                        stop_deadline = time.monotonic() + 1.2
+                        while time.monotonic() < stop_deadline:
+                            try:
+                                os.kill(old_pid, 0)
+                            except OSError:
+                                break
+                            time.sleep(0.03)
 
             preferred_port = int(prev.get("preferred_port") or prev.get("port") or 0)
             idle_sec = _configured_idle_timeout()
@@ -615,10 +668,10 @@ def _run_daemon_server(state_root: Path, preferred_port: int, idle_timeout: floa
                     break
             except (OSError, ValueError, json.JSONDecodeError):
                 pass
-            if has_active_unclosed_rounds(state_root):
-                srv.touch_activity()
-                continue
             if time.monotonic() - srv.last_activity_mono >= idle_timeout:
+                if has_active_unclosed_rounds(state_root):
+                    srv.touch_activity()
+                    continue
                 try:
                     if state_root.is_dir() and meta_file.is_file():
                         with file_lock(state_root / ".web_server.lock"):
