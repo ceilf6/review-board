@@ -53,6 +53,7 @@ def run_board(
         if k not in ("ANTIGRAVITY_CONVERSATION_ID", "CODEX_THREAD_ID", "CLAUDE_SESSION_ID", "CLAUDECODE")
     }
     env["REVIEW_BOARD_HOME"] = str(state_home)
+    env.setdefault("REVIEW_BOARD_NO_BROWSER", "1")
     if extra_env:
         env.update(extra_env)
     return subprocess.run(

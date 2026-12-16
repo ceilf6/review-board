@@ -736,11 +736,19 @@ def cmd_open(args: argparse.Namespace) -> int:
             print(f"  - {h['source']}:{h['line']} [{h['rule']}]: {h['excerpt']}", file=sys.stderr)
         return 2
 
+    from .web_server import ensure_board_server, maybe_open_board_browser
+
+    srv = ensure_board_server(state_root, board_id)
+    board_url = srv.get("url")
+    if decision_mode == "attended" and board_url and not bool(getattr(args, "no_browser", False)):
+        maybe_open_board_browser(board_url)
+
     out_payload: dict[str, Any] = {
         "board_id": board_id,
         "alias": alias,
         "round": next_round,
         **mode_summary(board_meta, round_meta),
+        "board_url": board_url,
         "kind": kind,
         "snapshot_type": snapshot["snapshot_type"],
         "snapshot_id": snapshot["snapshot_id"],
