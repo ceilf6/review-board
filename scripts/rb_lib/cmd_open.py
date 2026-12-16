@@ -399,6 +399,7 @@ def cmd_open(args: argparse.Namespace) -> int:
     try:
         with board_lock(board_dir):
             reuse_aborted_round = False
+            prev_rmeta: dict[str, Any] = {}
             if (board_dir / "board.json").is_file():
                 board_meta = read_json(board_dir / "board.json")
                 board_id = str(board_meta["board_id"])
@@ -701,7 +702,12 @@ def cmd_open(args: argparse.Namespace) -> int:
                 "created_at": utc_now_iso(),
             }
 
-            generated_gate_token = None if blocked_by_privacy else ensure_round_gate_token(board_meta, round_meta)
+            if blocked_by_privacy:
+                generated_gate_token = None
+                if prev_rmeta.get("author_gate_token"):
+                    round_meta["author_gate_token"] = str(prev_rmeta["author_gate_token"])
+            else:
+                generated_gate_token = ensure_round_gate_token(board_meta, round_meta)
             board_meta["current_round"] = next_round
             board_meta["updated_at"] = utc_now_iso()
             if not blocked_by_privacy:

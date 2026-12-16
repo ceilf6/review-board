@@ -499,6 +499,69 @@ class AttendedSecurityTests(AttendedTestMixin, unittest.TestCase):
         assert op_recovered is not None
         self.assertTrue(op_recovered["author_gate_token"].startswith("gate-r01-"))
 
+        # r05-R1: Round 1 holds token & closes -> Round 2 open aborts on privacy -> reopening Round 2 STILL requires Round 1's token!
+        rec_bid = op_recovered["board_id"]
+        rec_tok_r1 = op_recovered["author_gate_token"]
+        self._set_reviewer_pass()
+        self.cli("dispatch", rec_bid, "--poll-interval", "0.05", session=None)
+        self.cli("collect", rec_bid, session=None)
+        self.cli("close", rec_bid, session=None)
+        # Re-open with require-clean / force round 2 containing a privacy hit
+        plan_file.write_text(f"# Plan\nLeaked: {fake_gh_tok}\n", encoding="utf-8")
+        self.cli(
+            "open",
+            str(plan_file),
+            "--id",
+            "priv-recover",
+            "--author-cli",
+            "claude",
+            "--gate-token",
+            rec_tok_r1,
+            "--wakeup",
+            "wait",
+            "--reviewers-config",
+            str(self.cfg_path),
+            session=None,
+            rc=2,
+        )
+        plan_file.write_text("# Plan\nFixed secret for round 2.\n", encoding="utf-8")
+        # Both unauthenticated `open --decision-mode auto` and unauthenticated `open` (attended) MUST be rejected (rc=2)!
+        for extra_flags in (("--decision-mode", "auto"), ()):
+            self.cli(
+                "open",
+                str(plan_file),
+                "--id",
+                "priv-recover",
+                "--author-cli",
+                "claude",
+                *extra_flags,
+                "--wakeup",
+                "wait",
+                "--reviewers-config",
+                str(self.cfg_path),
+                session=None,
+                rc=2,
+            )
+        op_rec_r2 = self.cli(
+            "open",
+            str(plan_file),
+            "--id",
+            "priv-recover",
+            "--author-cli",
+            "claude",
+            "--gate-token",
+            rec_tok_r1,
+            "--wakeup",
+            "wait",
+            "--reviewers-config",
+            str(self.cfg_path),
+            session=None,
+            rc=0,
+        )
+        assert op_rec_r2 is not None
+        self.assertTrue(op_rec_r2["author_gate_token"].startswith("gate-r02-"))
+        self.assertNotEqual(op_rec_r2["author_gate_token"], rec_tok_r1)
+
         # 3) r04-R2(b): Sessionless `auto` round closed -> `mode --attended` -> `open` round 2 succeeds and mints gate-r02!
         self._set_reviewer_pass()
         op_s_auto = self.cli(
