@@ -710,11 +710,11 @@ print(f'## 结论: 通过\n## 快照: {snap}\n### [R1] 小建议\n- 严重度: m
         self.assertIn("lastStateSignature", html)
         self.assertEqual(port1, health["port"])
 
-        # Simulate stale running server fingerprint in web_server.json / health mismatch -> ensure_board_server reloads daemon
-        ui_path = Path(__file__).resolve().parents[1] / "assets/board_ui.html"
-        orig_stat = ui_path.stat()
+        # Simulate stale running server fingerprint on any rb_lib module (e.g. parser.py) -> ensure_board_server reloads daemon
+        parser_path = Path(__file__).resolve().parents[1] / "scripts/rb_lib/parser.py"
+        orig_stat = parser_path.stat()
         try:
-            os.utime(ui_path, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns + 1_000_000_000))
+            os.utime(parser_path, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns + 1_000_000_000))
             srv_reloaded = self.cli("serve", "--board", bid)
             assert srv_reloaded is not None
             self.assertFalse(srv_reloaded["reused"])
@@ -722,7 +722,40 @@ print(f'## 结论: 通过\n## 快照: {snap}\n### [R1] 小建议\n- 严重度: m
             _, port_reloaded = self._origin_from_board_url(srv_reloaded["board_url"])
             self.assertEqual(port_reloaded, port1)
         finally:
-            os.utime(ui_path, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+            os.utime(parser_path, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+
+        # Unknown board returns uniform `not_found` 404 error without leaking registration state
+        st_404, _, raw_404 = http_request(f"{origin}/api/boards/deadbeef", headers={"X-Review-Board": "1"})
+        self.assertEqual(st_404, 404)
+        self.assertEqual(json.loads(raw_404).get("error"), "not_found")
+
+        # Privacy-blocked round projects `privacy_blocked=True` and `round_status='aborted:privacy'`
+        vpath = Path(op["board_dir"]) / "round-01/verdict.md"
+        vpath.write_text(
+            vpath.read_text(encoding="utf-8").replace("- 说明: 待填写", "- 说明: src/app.py:1 边界不触达"),
+            encoding="utf-8",
+        )
+        self.cli("close", bid)
+        secret_plan = self.repo / "site/sessions/plans/2026-11-28-theme-switching.md"
+        secret_plan.write_text("# Plan\nDEPLOY_" + "HOST=" + "198.18" + ".0.42\n", encoding="utf-8")
+        self.cli(
+            "open",
+            "site/sessions/plans/2026-11-28-theme-switching.md",
+            "--id",
+            "mixed-group-web",
+            "--wakeup",
+            "wait",
+            "--reviewers-config",
+            str(self.cfg_path),
+            rc=2,
+        )
+        st_priv, _, raw_priv = http_request(f"{origin}/api/boards/{bid}", headers={"X-Review-Board": "1"})
+        self.assertEqual(st_priv, 200)
+        priv_proj = json.loads(raw_priv)
+        self.assertEqual(priv_proj["round"], 2)
+        self.assertFalse(priv_proj["ready"])
+        self.assertTrue(priv_proj["privacy_blocked"])
+        self.assertEqual(priv_proj["round_status"], "aborted:privacy")
 
 
 if __name__ == "__main__":

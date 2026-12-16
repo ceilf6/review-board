@@ -359,6 +359,8 @@
     if (!s) return "";
     return JSON.stringify({
       round: s.round,
+      round_status: s.round_status,
+      privacy_blocked: s.privacy_blocked,
       current_round: s.current_round,
       decision_mode: s.decision_mode,
       board_decision_mode: s.board_decision_mode,
@@ -597,7 +599,9 @@
     $("#mast-mode").textContent = `${modeText} · 第 ${state.round} 轮${readOnlySuffix}`;
     $("#board-title").textContent = state.alias;
 
-    let phaseDesc = "独立评审进行中，收齐后自动刷新";
+    let phaseDesc = state.privacy_blocked
+      ? "本轮被隐私闸门拦截并中止，请在 CLI 修复后重新 open"
+      : "独立评审进行中，收齐后自动刷新";
     if (state.ready) {
       if (state.all_seats_incomplete) phaseDesc = "全员席位未完成有效报告（评审未完成）";
       else if (!state.cards.length) phaseDesc = state.closed ? "本轮无意见 · 已结算" : "本轮无待处理意见";
@@ -616,7 +620,7 @@
 
     $("#rounds-bar").innerHTML = (state.rounds || []).map((r) => {
       const isCur = r.round === state.round;
-      const tag = r.closed ? "已结算" : (r.round === state.current_round ? "当前" : r.status);
+      const tag = r.closed ? "已结算" : (r.privacy_blocked ? "隐私拦截" : (r.round === state.current_round ? "当前" : r.status));
       return `<button type="button" class="round-btn ${isCur ? "active" : ""}" data-round="${r.round}" aria-selected="${isCur}">第 ${r.round} 轮 <small>${esc(tag)}</small></button>`;
     }).join("");
 
@@ -644,7 +648,8 @@
     if (activeTab === "target" || !state.ready || !state.cards.length) {
       let banner = "";
       if (activeTab === "issues") {
-        if (!state.ready) banner = `<div class="banner-info">各评审席位正在独立运行，汇总完成后此处会自动展示问题清单；下方可先查阅${esc(state.target?.label || "当轮标的")}。</div>`;
+        if (state.privacy_blocked) banner = `<div class="banner-info">本轮快照未通过隐私扫描并已自动中止清理，请在终端移除敏感内容后重新执行 open。</div>`;
+        else if (!state.ready) banner = `<div class="banner-info">各评审席位正在独立运行，汇总完成后此处会自动展示问题清单；下方可先查阅${esc(state.target?.label || "当轮标的")}。</div>`;
         else if (state.all_seats_incomplete) banner = `<div class="banner-info">本轮所有席位均超时或失败，不能判定通过，请在 CLI 中检查原因或使用 --retry-failed 重试。</div>`;
         else banner = `<div class="banner-info">本轮没有收到需要裁决的修改意见。</div>`;
       }

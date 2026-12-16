@@ -163,6 +163,7 @@ def build_board_round_payload(
             "status": "closed" if closed_i else str(rmeta_i.get("status") or "open"),
             "sealed": bool(rmeta_i.get("sealed")),
             "closed": closed_i,
+            "privacy_blocked": privacy_blocked(rmeta_i),
             "decision_mode": str(rmeta_i.get("decision_mode") or board_meta.get("decision_mode") or "auto"),
         })
 
@@ -187,6 +188,7 @@ def build_board_round_payload(
     target = _extract_round_target(round_dir, raw_round_meta, kind)
     seats_view = _project_seats(enriched_round)
 
+    round_status = "closed" if closed else str(raw_round_meta.get("status") or "open")
     if not ready:
         empty_scope = build_round_scope(clean_id, raw_round_meta, "", 0)
         return {
@@ -198,6 +200,8 @@ def build_board_round_payload(
             "current_round": cur_round,
             "converged": bool(board_meta.get("converged")),
             "round": selected_round,
+            "round_status": round_status,
+            "privacy_blocked": priv_blocked,
             "rounds": rounds_summary,
             "sealed": sealed,
             "closed": closed,
@@ -336,6 +340,8 @@ def build_board_round_payload(
         "current_round": cur_round,
         "converged": bool(board_meta.get("converged")),
         "round": selected_round,
+        "round_status": round_status,
+        "privacy_blocked": priv_blocked,
         "rounds": rounds_summary,
         "sealed": sealed,
         "closed": closed,

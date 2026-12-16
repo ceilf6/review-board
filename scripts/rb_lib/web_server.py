@@ -46,18 +46,14 @@ MAX_DRAFT_POST_BYTES = 256_000
 DEFAULT_IDLE_TIMEOUT_SEC = 1800.0
 DEFAULT_MAX_KEEPALIVE_AGE_SEC = 7200.0
 LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-_WATCHED_CODE_FILES = (
-    Path(__file__).resolve(),
-    Path(__file__).resolve().parent / "web_projection.py",
-    Path(__file__).resolve().parent / "attended.py",
-    Path(__file__).resolve().parent / "cmd_attended.py",
-    BOARD_UI_HTML_PATH,
-)
+def _watched_code_files() -> tuple[Path, ...]:
+    lib_dir = Path(__file__).resolve().parent
+    return (*sorted(lib_dir.glob("*.py")), BOARD_PY_PATH, BOARD_UI_HTML_PATH)
 
 
 def _current_code_fingerprint() -> str:
     h = hashlib.sha256()
-    for fpath in _WATCHED_CODE_FILES:
+    for fpath in _watched_code_files():
         try:
             st = fpath.stat()
             h.update(f"{fpath.name}:{st.st_mtime_ns}:{st.st_size}\n".encode("utf-8"))
@@ -237,8 +233,8 @@ class _BoardRequestHandler(BaseHTTPRequestHandler):
             board_id = m_page.group(1)
             try:
                 resolve_registered_board_dir(self.server.state_root, board_id)
-            except WebBoardNotFoundError as exc:
-                self._send_json(404, {"ok": False, "error": str(exc)})
+            except WebBoardNotFoundError:
+                self._send_json(404, {"ok": False, "error": "not_found"})
                 return
             html_bytes = BOARD_UI_HTML_PATH.read_bytes()
             self._send_bytes(
@@ -258,8 +254,8 @@ class _BoardRequestHandler(BaseHTTPRequestHandler):
             r_num = int(r_str) if r_str else None
             try:
                 payload = build_board_round_payload(self.server.state_root, board_id, round_num=r_num)
-            except WebBoardNotFoundError as exc:
-                self._send_json(404, {"ok": False, "error": str(exc)})
+            except WebBoardNotFoundError:
+                self._send_json(404, {"ok": False, "error": "not_found"})
                 return
             self._send_json(200, payload)
             return
@@ -328,8 +324,8 @@ class _BoardRequestHandler(BaseHTTPRequestHandler):
         round_num = int(m_draft.group(2))
         try:
             board_dir, _ = resolve_registered_board_dir(self.server.state_root, board_id)
-        except WebBoardNotFoundError as exc:
-            self._send_json(404, {"ok": False, "error": str(exc)})
+        except WebBoardNotFoundError:
+            self._send_json(404, {"ok": False, "error": "not_found"})
             return
 
         try:
