@@ -435,7 +435,7 @@ def cmd_open(args: argparse.Namespace) -> int:
                             caller_cli=author_cli,
                             caller_session=author_session,
                             gate_token=getattr(args, "gate_token", None),
-                            require_gate_token=True,
+                            require_gate_token=bool(prev_rmeta.get("author_gate_token")),
                         )
                     except PermissionError as exc:
                         print(f"错误: {exc}", file=sys.stderr)

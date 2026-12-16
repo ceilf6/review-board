@@ -586,14 +586,25 @@ def cmd_mode(args: argparse.Namespace) -> int:
                     inbox_data, existing_verdicts = build_or_refresh_inbox(
                         board_dir, board_meta, round_dir, round_meta, publish=True
                     )
-                    aver = current_analysis_version(round_dir, round_meta, str(inbox_data.get("report_digest") or ""))
+                    report_digest = str(inbox_data.get("report_digest") or "")
+                    cur_gen = int(round_meta.get("seal_generation") or 1)
+                    aver = current_analysis_version(round_dir, round_meta, report_digest)
+                    rel = round_meta.get("release") if isinstance(round_meta.get("release"), dict) else {}
+                    prior_rel_frozen = (
+                        {str(k): dict(v) for k, v in (rel.get("frozen_decisions") or {}).items() if isinstance(v, dict)}
+                        if (
+                            int(rel.get("round") or 0) == cur_round
+                            and int(rel.get("seal_generation") or 0) == cur_gen
+                            and str(rel.get("report_digest") or "") == report_digest
+                        )
+                        else {}
+                    )
                     if has_valid_round_release(round_meta, inbox_data, aver):
-                        rel_frozen = dict((round_meta.get("release") or {}).get("frozen_decisions") or {})
-                        preserved_ids = list(rel_frozen.keys())
+                        preserved_ids = list(prior_rel_frozen.keys())
                         round_meta["locked_user_decisions"] = {
-                            "seal_generation": int(round_meta.get("seal_generation") or 1),
-                            "report_digest": str(inbox_data.get("report_digest") or ""),
-                            "decisions": rel_frozen,
+                            "seal_generation": cur_gen,
+                            "report_digest": report_digest,
+                            "decisions": prior_rel_frozen,
                         }
                     else:
                         draft = load_or_init_round_draft(
@@ -603,6 +614,10 @@ def cmd_mode(args: argparse.Namespace) -> int:
                             inbox_data=inbox_data,
                         )
                         items_view, _ = summarize_draft_items(round_dir, round_meta, inbox_data, draft)
+                        for iid, fz in prior_rel_frozen.items():
+                            if iid in items_view and not items_view[iid]["choice"]:
+                                items_view[iid]["choice"] = str(fz.get("decision") or "")
+                                items_view[iid]["reason_category"] = str(fz.get("reason_category") or "")
                         updated_verdicts, note_hints = materialize_decisions_into_verdicts(
                             existing_verdicts=existing_verdicts,
                             items_view=items_view,
@@ -618,8 +633,8 @@ def cmd_mode(args: argparse.Namespace) -> int:
                         }
                         preserved_ids = list(locked_map.keys())
                         round_meta["locked_user_decisions"] = {
-                            "seal_generation": int(round_meta.get("seal_generation") or 1),
-                            "report_digest": str(inbox_data.get("report_digest") or ""),
+                            "seal_generation": cur_gen,
+                            "report_digest": report_digest,
                             "decisions": locked_map,
                         }
                         verdict_md = render_verdict_markdown(

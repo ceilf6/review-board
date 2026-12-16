@@ -410,6 +410,140 @@ class AttendedSecurityTests(AttendedTestMixin, unittest.TestCase):
         assert op_gt_r2 is not None
         self.assertTrue(op_gt_r2["author_gate_token"].startswith("gate-r02-"))
 
+    def test_05_release_analyze_mode_auto_keeps_frozen_decisions_and_sessionless_reopen_paths(self) -> None:
+        # 1) r04-R1: `release -> analyze (attended) -> mode auto` must still keep confirmed prefilled decisions frozen!
+        self._set_reviewer_items(
+            "请求修改",
+            "### [R1] 预填决定经 analyze 后切 auto 仍不可篡改\n- 严重度: major\n- 依据: src/app.py:1\n- 影响: 风险\n- 建议: 修改",
+        )
+        op = self.open_plan("--attended", "--wakeup", "wait")
+        assert op is not None
+        bid = op["board_id"]
+        bdir = Path(op["board_dir"])
+        self.cli("dispatch", bid, "--poll-interval", "0.05")
+        self.cli("collect", bid)
+        an_payload = json.dumps({
+            "groups": [
+                {
+                    "item_ids": ["r01-seat01-R1"],
+                    "title": "预填驳回",
+                    "verification": "核对无问题",
+                    "recommended_decision": "驳回",
+                    "recommendation_note": "不成立",
+                }
+            ]
+        })
+        self.cli("analyze", bid, "--round", "1", input_text=an_payload, rc=0)
+        dr = self.cli("draft", bid, "--round", "1")
+        assert dr is not None
+        self.cli("release", bid, "--round", "1", "--draft-version", str(dr["draft"]["version"]), "--analysis-version", "1")
+        # Now run `analyze` again while still in `attended`, then immediately switch to `auto`
+        self.cli("analyze", bid, "--round", "1", input_text=an_payload, rc=0)
+        self.cli("mode", bid, "--decision-mode", "auto", rc=0)
+        vpath = bdir / "round-01/verdict.md"
+        vpath.write_text(
+            "# 裁决单 — att-demo (Round 01)\n\n"
+            "### r01-seat01-R1\n- 裁决: 采纳\n- 理由类别: 无\n- 说明: 试图借 analyze+mode auto 篡改预填确认决定\n",
+            encoding="utf-8",
+        )
+        chk = self.cli("check", bid, rc=1)
+        assert chk is not None
+        self.assertEqual(chk["status"], "needs_verdict")
+        self.assertIn("r01-seat01-R1", chk["unresolved_ids"])
+        vpath.write_text(
+            "# 裁决单 — att-demo (Round 01)\n\n"
+            "### r01-seat01-R1\n- 裁决: 驳回\n- 理由类别: 无\n- 说明: src/app.py:1 已核实\n",
+            encoding="utf-8",
+        )
+        self.cli("close", bid, rc=0)
+
+        # 2) r04-R2(a): Sessionless `open --attended` aborted by privacy scan can recover and reopen once privacy hit is fixed!
+        plan_file = self.repo / "site/sessions/plans/privacy-reopen.md"
+        fake_gh_tok = "ghp_" + ("A" * 36)
+        plan_file.write_text(f"# Plan\nToken: {fake_gh_tok}\n", encoding="utf-8")
+        self.cli(
+            "open",
+            str(plan_file),
+            "--id",
+            "priv-recover",
+            "--author-cli",
+            "claude",
+            "--author-model",
+            "claude-opus-5-5",
+            "--attended",
+            "--wakeup",
+            "wait",
+            "--reviewers-config",
+            str(self.cfg_path),
+            session=None,
+            rc=2,
+        )
+        plan_file.write_text("# Plan\nClean content without secrets.\n", encoding="utf-8")
+        op_recovered = self.cli(
+            "open",
+            str(plan_file),
+            "--id",
+            "priv-recover",
+            "--author-cli",
+            "claude",
+            "--author-model",
+            "claude-opus-5-5",
+            "--attended",
+            "--wakeup",
+            "wait",
+            "--reviewers-config",
+            str(self.cfg_path),
+            session=None,
+            rc=0,
+        )
+        assert op_recovered is not None
+        self.assertTrue(op_recovered["author_gate_token"].startswith("gate-r01-"))
+
+        # 3) r04-R2(b): Sessionless `auto` round closed -> `mode --attended` -> `open` round 2 succeeds and mints gate-r02!
+        self._set_reviewer_pass()
+        op_s_auto = self.cli(
+            "open",
+            str(plan_file),
+            "--id",
+            "inter-round-attended",
+            "--author-cli",
+            "claude",
+            "--author-model",
+            "claude-opus-5-5",
+            "--require-clean",
+            "2",
+            "--wakeup",
+            "wait",
+            "--reviewers-config",
+            str(self.cfg_path),
+            session=None,
+            rc=0,
+        )
+        assert op_s_auto is not None
+        s_bid = op_s_auto["board_id"]
+        self.cli("dispatch", s_bid, "--poll-interval", "0.05", session=None)
+        self.cli("collect", s_bid, session=None)
+        self.cli("close", s_bid, session=None)
+        self.cli("mode", s_bid, "--attended", "--author-cli", "claude", session=None, rc=0)
+        op_s_r2 = self.cli(
+            "open",
+            str(plan_file),
+            "--id",
+            "inter-round-attended",
+            "--author-cli",
+            "claude",
+            "--wakeup",
+            "wait",
+            "--reviewers-config",
+            str(self.cfg_path),
+            session=None,
+            rc=0,
+        )
+        assert op_s_r2 is not None
+        self.assertEqual(op_s_r2["round"], 2)
+        self.assertEqual(op_s_r2["decision_mode"], "attended")
+        self.assertTrue(op_s_r2["author_gate_token"].startswith("gate-r02-"))
+
 
 if __name__ == "__main__":
     unittest.main()
