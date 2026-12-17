@@ -79,10 +79,11 @@ def build_or_refresh_inbox(
     round_meta: dict[str, Any],
     *,
     publish: bool = True,
+    state_root: Path | None = None,
 ) -> tuple[dict[str, Any], dict[str, dict[str, str]]]:
     round_num = int(round_meta["round"])
     board_id = str(board_meta["board_id"])
-    state_root = get_state_root()
+    effective_state_root = state_root.resolve() if state_root is not None else get_state_root()
     expected_snapshot_id = str(round_meta["snapshot_id"])
     deferred_md = (board_dir / "deferred.md").read_text(encoding="utf-8") if (board_dir / "deferred.md").is_file() else ""
     deferred_entries = parse_deferred_entries(deferred_md)
@@ -94,7 +95,7 @@ def build_or_refresh_inbox(
     report_hashes: dict[str, str] = {}
 
     if publish and round_meta.get("sealed"):
-        publish_persisted_staged_seats(round_dir, round_meta.get("seats", []), state_root)
+        publish_persisted_staged_seats(round_dir, round_meta.get("seats", []), effective_state_root)
 
     for s in round_meta.get("seats", []):
         sid = s["seat_id"]
@@ -106,7 +107,7 @@ def build_or_refresh_inbox(
             if rfile.is_file():
                 review_text = rfile.read_text(encoding="utf-8", errors="replace")
             elif not publish and round_meta.get("sealed"):
-                review_text = read_staged_seat_review_readonly(round_dir, s, state_root, board_id, round_num)
+                review_text = read_staged_seat_review_readonly(round_dir, s, effective_state_root, board_id, round_num)
 
         if review_text is None:
             # R2: Never accept a cached valid-* parse_state when the review file on disk is absent!

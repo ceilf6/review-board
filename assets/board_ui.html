@@ -56,6 +56,65 @@
     letter-spacing: -0.02em;
   }
   .brand small { color: #aec5c3; font-weight: 400; font-size: 13px; }
+  .back-link {
+    display: inline-flex;
+    align-items: center;
+    padding: 4px 10px;
+    border-radius: 6px;
+    font-size: 13px;
+    font-weight: 500;
+    color: #dff5ee;
+    background: rgba(255, 255, 255, 0.12);
+    text-decoration: none;
+    transition: background-color 120ms ease;
+  }
+  .back-link:hover { background: rgba(255, 255, 255, 0.22); }
+  .siblings-bar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 0 0 12px;
+    margin-bottom: 12px;
+    border-bottom: 1px dashed var(--line);
+  }
+  .siblings-bar:empty { display: none; }
+  .sib-label { font-size: 12.5px; color: var(--muted); font-weight: 600; margin-right: 2px; }
+  .session-chain {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 4px 7px;
+    border-radius: 8px;
+    background: #eef4f2;
+    border: 1px solid #cbe0d9;
+  }
+  .chain-tag { font-size: 11px; font-weight: 650; color: var(--accent-strong); padding: 1px 6px; border-radius: 4px; background: var(--accent-pale); }
+  .chain-arrow { color: #789890; font-size: 12px; font-weight: 600; }
+  .sib-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 11px;
+    border-radius: 7px;
+    font-size: 13px;
+    text-decoration: none;
+    color: var(--ink);
+    background: var(--paper);
+    border: 1px solid var(--line);
+    white-space: nowrap;
+  }
+  a.sib-chip:hover { border-color: var(--accent); background: var(--paper-soft); }
+  .sib-chip.current { background: var(--accent-strong); border-color: var(--accent-strong); color: #ffffff; font-weight: 600; }
+  .sib-chip.awaiting_release:not(.current) { border-color: #dfae5a; background: #fffcf4; }
+  .sib-chip.active:not(.current) { border-color: #7abba9; }
+  .sib-kind { font-size: 11px; font-weight: 650; padding: 1px 5px; border-radius: 4px; background: #eae7f8; color: #3f317a; }
+  .sib-kind.code { background: var(--info-bg); color: var(--info-ink); }
+  .sib-chip.current .sib-kind { background: rgba(255, 255, 255, 0.2); color: #ffffff; }
+  .sib-meta { font-size: 11.5px; color: var(--muted); }
+  .sib-chip.current .sib-meta { color: #cdebe2; }
+  .sib-more-btn { padding: 5px 10px; font-size: 12.5px; color: var(--muted); border-style: dashed; }
   .pill {
     display: inline-flex;
     align-items: center;
@@ -295,6 +354,7 @@
 <header>
   <div class="shell mast">
     <span class="brand">
+      <a class="back-link" href="/board" title="返回本机全部评审总览">← 全部看板</a>
       <svg width="24" height="26" viewBox="0 0 28 30" fill="none" aria-hidden="true">
         <path d="M2 2h18v22H2z" stroke="#9ce8d3" stroke-width="2"/>
         <path d="M7 9h8M7 14h5M8 28h17V9" stroke="#ffffff" stroke-width="2"/>
@@ -316,6 +376,7 @@
     <div class="seats" id="seats-bar"></div>
   </div>
 
+  <nav class="siblings-bar" id="siblings-bar" aria-label="同仓库评审讨论区"></nav>
   <div class="rounds-bar" id="rounds-bar" role="tablist" aria-label="评审轮次"></div>
   <nav class="subtabs" aria-label="轮次视图">
     <button type="button" class="tab-btn active" id="tab-issues">评审意见</button>
@@ -354,7 +415,10 @@
   let noteTimer = null;
   let consecutiveFetchErrors = 0;
   let lastStateSignature = "";
+  let showAllSiblings = false;
+  const TARGET_SIBLINGS = 6;
   const detailOpenState = new Map();
+  const safeBoardHref = (bid) => /^[0-9a-f]{8}$/.test(String(bid || "")) ? `/board/${bid}` : "/board";
 
   function computeStateSignature(s) {
     if (!s) return "";
@@ -366,6 +430,9 @@
       decision_mode: s.decision_mode,
       board_decision_mode: s.board_decision_mode,
       converged: s.converged,
+      repo_root: s.repo_root,
+      worktree_label: s.worktree_label,
+      siblings: s.siblings,
       sealed: s.sealed,
       closed: s.closed,
       ready: s.ready,
@@ -617,7 +684,13 @@
       else if (state.editable) phaseDesc = "等待你的把关决定（确认后回原会话说「继续」）";
       else phaseDesc = "无人值守自动模式 · 只读看板";
     }
-    $("#board-sub").textContent = `${state.board_id}  ·  第 ${state.round}/${state.current_round} 轮  ·  ${phaseDesc}`;
+    const repoPrefix = state.repo_name
+      ? `${state.repo_name}${state.worktree_label ? " (wt:" + state.worktree_label + ")" : ""}  ·  `
+      : "";
+    $("#board-sub").textContent = `${repoPrefix}${state.board_id}  ·  第 ${state.round}/${state.current_round} 轮  ·  ${phaseDesc}`;
+    $("#board-sub").title = state.repo_root || "";
+
+    renderSiblingsBar();
 
     $("#seats-bar").innerHTML = (state.seats || []).map((s) => {
       const cls = s.status === "done" ? "done" : (s.status === "failed" || s.status === "timeout" ? "failed" : "");
@@ -932,10 +1005,94 @@
     }
   }
 
+  function selectVisibleSiblings(siblings) {
+    if (showAllSiblings || siblings.length <= TARGET_SIBLINGS) {
+      return { visible: siblings, hiddenCount: 0 };
+    }
+    const mustIds = new Set(
+      siblings
+        .filter((b) => b.board_id === state.board_id || b.activity_state === "awaiting_release" || b.activity_state === "active")
+        .map((b) => b.board_id)
+    );
+    if (state.session_group) {
+      const sameSess = siblings.filter((b) => b.session_group === state.session_group).slice(-4);
+      for (const b of sameSess) mustIds.add(b.board_id);
+    }
+    const visIds = new Set(mustIds);
+    for (let i = siblings.length - 1; i >= 0 && visIds.size < TARGET_SIBLINGS; i -= 1) {
+      visIds.add(siblings[i].board_id);
+    }
+    const hiddenCount = siblings.length - visIds.size;
+    if (hiddenCount < 2) {
+      return { visible: siblings, hiddenCount: 0 };
+    }
+    return {
+      visible: siblings.filter((b) => visIds.has(b.board_id)),
+      hiddenCount
+    };
+  }
+
+  function renderSiblingChip(b, inChain) {
+    const isCur = b.board_id === state.board_id;
+    const kindText = b.kind === "code" ? "代码" : "方案";
+    const kindCls = b.kind === "code" ? "sib-kind code" : "sib-kind";
+    const soloTag = (!inChain && b.session_group) ? ` · #${b.session_group}` : "";
+    const wtSuffix = b.worktree_label ? ` · wt:${b.worktree_label}` : "";
+    const inner = `<span class="${kindCls}">${kindText}</span><span>${esc(b.alias)}</span><span class="sib-meta">${esc(b.status_label + soloTag)}</span>`;
+    if (isCur) {
+      return `<span class="sib-chip current" aria-current="page" title="${esc(b.board_id + wtSuffix)}">${inner}</span>`;
+    }
+    return `<a class="sib-chip ${esc(b.activity_state)}" href="${safeBoardHref(b.board_id)}" title="${esc(b.board_id + wtSuffix)}">${inner}</a>`;
+  }
+
+  function renderSiblingsBar() {
+    const bar = $("#siblings-bar");
+    const siblings = state.siblings || [];
+    if (siblings.length < 2) {
+      bar.innerHTML = "";
+      return;
+    }
+    const { visible, hiddenCount } = selectVisibleSiblings(siblings);
+    const segments = [];
+    let i = 0;
+    while (i < visible.length) {
+      const grp = visible[i].session_group;
+      if (grp) {
+        let j = i + 1;
+        while (j < visible.length && visible[j].session_group === grp) j += 1;
+        if (j - i >= 2) {
+          const chained = visible.slice(i, j).map((b) => renderSiblingChip(b, true)).join(`<span class="chain-arrow" aria-hidden="true">→</span>`);
+          segments.push(`<div class="session-chain"><span class="chain-tag">同会话 ${esc(grp)}</span>${chained}</div>`);
+          i = j;
+          continue;
+        }
+      }
+      segments.push(renderSiblingChip(visible[i], false));
+      i += 1;
+    }
+    let toggleBtn = "";
+    if (hiddenCount >= 2) {
+      toggleBtn = `<button type="button" class="sib-more-btn" id="sib-more-toggle">+ 更早 ${hiddenCount} 个</button>`;
+    } else if (showAllSiblings && siblings.length > TARGET_SIBLINGS + 1) {
+      toggleBtn = `<button type="button" class="sib-more-btn" id="sib-more-toggle">收起更早</button>`;
+    }
+    bar.innerHTML = `<span class="sib-label">同仓讨论区：</span>${toggleBtn}${segments.join("")}`;
+    const btn = $("#sib-more-toggle");
+    if (btn) {
+      btn.onclick = () => {
+        showAllSiblings = !showAllSiblings;
+        renderSiblingsBar();
+      };
+    }
+  }
+
   $("#tab-issues").onclick = () => { activeTab = "issues"; render(); };
   $("#tab-target").onclick = () => { activeTab = "target"; render(); };
   document.addEventListener("compositionstart", () => { isComposing = true; });
   document.addEventListener("compositionend", () => { isComposing = false; });
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) fetchState();
+  });
   window.addEventListener("beforeunload", (ev) => {
     if (dirty || saving) {
       ev.preventDefault();
@@ -944,7 +1101,9 @@
   });
 
   fetchState();
-  setInterval(() => fetchState(), 2500);
+  setInterval(() => {
+    if (!document.hidden) fetchState();
+  }, 2500);
 })();
 </script>
 </body>

@@ -37,18 +37,25 @@ from .locks import (
 )
 from .snapshots import SnapshotError, find_repo_roots
 from .wakeup import is_closed, privacy_blocked
-from .web_projection import WebBoardNotFoundError, build_board_round_payload, resolve_registered_board_dir
+from .web_projection import (
+    WebBoardNotFoundError,
+    build_board_round_payload,
+    build_boards_index_payload,
+    resolve_registered_board_dir,
+)
 
 SKILL_ROOT = Path(__file__).resolve().parents[2]
 BOARD_UI_HTML_PATH = SKILL_ROOT / "assets/board_ui.html"
+BOARD_INDEX_HTML_PATH = SKILL_ROOT / "assets/board_index.html"
 BOARD_PY_PATH = SKILL_ROOT / "scripts/board.py"
 MAX_DRAFT_POST_BYTES = 256_000
+DEFAULT_PREFERRED_PORT = 18420
 DEFAULT_IDLE_TIMEOUT_SEC = 1800.0
 DEFAULT_MAX_KEEPALIVE_AGE_SEC = 7200.0
 LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 def _watched_code_files() -> tuple[Path, ...]:
     lib_dir = Path(__file__).resolve().parent
-    return (*sorted(lib_dir.glob("*.py")), BOARD_PY_PATH, BOARD_UI_HTML_PATH)
+    return (*sorted(lib_dir.glob("*.py")), BOARD_PY_PATH, BOARD_UI_HTML_PATH, BOARD_INDEX_HTML_PATH)
 
 
 def _current_code_fingerprint() -> str:
@@ -76,6 +83,8 @@ def _max_keepalive_age_sec() -> float:
             pass
     return DEFAULT_MAX_KEEPALIVE_AGE_SEC
 
+INDEX_PAGE_RE = re.compile(r"^/board/?$")
+BOARDS_INDEX_API_RE = re.compile(r"^/api/boards/?$")
 PAGE_ROUTE_RE = re.compile(r"^/board/([0-9a-f]{8})/?$")
 BOARD_API_RE = re.compile(r"^/api/boards/([0-9a-f]{8})(?:/rounds/([1-9][0-9]*))?/?$")
 DRAFT_API_RE = re.compile(r"^/api/boards/([0-9a-f]{8})/rounds/([1-9][0-9]*)/draft/?$")
@@ -100,7 +109,7 @@ def has_active_unclosed_rounds(state_root: Path) -> bool:
     try:
         with registry_lock(state_root) as rf:
             reg = load_registry_unlocked(rf)
-    except OSError:
+    except (OSError, ValueError, TypeError, AttributeError, json.JSONDecodeError):
         return False
     for entry in (reg.get("boards") or {}).values():
         if not isinstance(entry, dict) or not entry.get("path"):
@@ -111,6 +120,8 @@ def has_active_unclosed_rounds(state_root: Path) -> bool:
             continue
         try:
             bmeta = read_json(bjson)
+            if not isinstance(bmeta, dict):
+                continue
             cur = int(bmeta.get("current_round") or 0)
             if cur < 1:
                 continue
@@ -121,9 +132,11 @@ def has_active_unclosed_rounds(state_root: Path) -> bool:
             if time.time() - rfile.stat().st_mtime > _max_keepalive_age_sec():
                 continue
             rmeta = read_json(rfile)
+            if not isinstance(rmeta, dict):
+                continue
             if not is_closed(rdir, rmeta) and not privacy_blocked(rmeta):
                 return True
-        except (OSError, ValueError, KeyError, json.JSONDecodeError):
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, json.JSONDecodeError):
             continue
     return False
 
@@ -228,6 +241,32 @@ class _BoardRequestHandler(BaseHTTPRequestHandler):
 
         self.server.touch_activity()
 
+        if path == "/":
+            self._send_bytes(
+                302,
+                b"",
+                "text/plain; charset=utf-8",
+                extra_headers={"Location": "/board"},
+            )
+            return
+
+        if INDEX_PAGE_RE.fullmatch(path):
+            html_bytes = BOARD_INDEX_HTML_PATH.read_bytes()
+            self._send_bytes(
+                200,
+                html_bytes,
+                "text/html; charset=utf-8",
+                extra_headers={"Content-Security-Policy": HTML_CSP},
+            )
+            return
+
+        if BOARDS_INDEX_API_RE.fullmatch(path):
+            if not self._check_api_fetch_headers():
+                return
+            payload = build_boards_index_payload(self.server.state_root)
+            self._send_json(200, payload)
+            return
+
         m_page = PAGE_ROUTE_RE.fullmatch(path)
         if m_page:
             board_id = m_page.group(1)
@@ -274,7 +313,13 @@ class _BoardRequestHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlsplit(self.path)
         m_draft = DRAFT_API_RE.fullmatch(parsed.path)
         if not m_draft:
-            if PAGE_ROUTE_RE.fullmatch(parsed.path) or BOARD_API_RE.fullmatch(parsed.path) or parsed.path == "/api/health":
+            if (
+                parsed.path in ("/", "/api/health")
+                or INDEX_PAGE_RE.fullmatch(parsed.path)
+                or BOARDS_INDEX_API_RE.fullmatch(parsed.path)
+                or PAGE_ROUTE_RE.fullmatch(parsed.path)
+                or BOARD_API_RE.fullmatch(parsed.path)
+            ):
                 self._send_json(405, {"ok": False, "error": "method_not_allowed"})
             else:
                 self._send_json(404, {"ok": False, "error": "not_found"})
@@ -354,7 +399,9 @@ class _BoardRequestHandler(BaseHTTPRequestHandler):
             if privacy_blocked(round_meta) or not round_meta.get("sealed"):
                 self._send_json(409, {"ok": False, "error": "该轮次尚未封轮"})
                 return
-            inbox_data, _ = build_or_refresh_inbox(board_dir, board_meta, round_dir, round_meta, publish=False)
+            inbox_data, _ = build_or_refresh_inbox(
+                board_dir, board_meta, round_dir, round_meta, publish=False, state_root=self.server.state_root
+            )
             try:
                 updated = save_round_draft_locked(
                     board_dir=board_dir,
@@ -420,7 +467,22 @@ def _bind_server_with_fallback(state_root: Path, preferred_port: int) -> _BoardH
 def _format_board_url(port: int, board_id: str | None) -> str:
     if board_id:
         return f"http://127.0.0.1:{port}/board/{board_id}"
-    return f"http://127.0.0.1:{port}"
+    return f"http://127.0.0.1:{port}/board"
+
+
+def _resolve_preferred_port(state_root: Path, prev: dict[str, Any]) -> int:
+    raw_env = os.environ.get("REVIEW_BOARD_WEB_PORT", "").strip()
+    if raw_env:
+        try:
+            val = int(raw_env)
+            if 0 <= val <= 65535:
+                return val
+        except ValueError:
+            pass
+    default_root = (Path.home() / ".review-board").resolve()
+    if state_root.resolve() == default_root:
+        return DEFAULT_PREFERRED_PORT
+    return int(prev.get("preferred_port") or prev.get("port") or 0)
 
 
 def _configured_idle_timeout(explicit: float | None = None) -> float:
@@ -473,7 +535,7 @@ def ensure_board_server(state_root: Path, board_id: str | None = None) -> dict[s
                                 break
                             time.sleep(0.03)
 
-            preferred_port = int(prev.get("preferred_port") or prev.get("port") or 0)
+            preferred_port = _resolve_preferred_port(state_root, prev if isinstance(prev, dict) else {})
             idle_sec = _configured_idle_timeout()
             ready_file = state_root / f".web_ready.{os.getpid()}.{secrets.token_hex(4)}.json"
             log_path = state_root / "web_server.log"
@@ -653,43 +715,48 @@ def _run_daemon_server(state_root: Path, preferred_port: int, idle_timeout: floa
     signal.signal(signal.SIGINT, _handle_sigterm)
 
     def _watchdog() -> None:
-        while not stop_event.wait(0.25):
-            if not state_root.is_dir() or not meta_file.is_file():
-                stop_event.set()
-                break
-            try:
-                cur_meta = read_json(meta_file)
-                if not cur_meta.get("active") or (cur_meta.get("pid") and int(cur_meta["pid"]) != my_pid):
+        try:
+            while not stop_event.wait(0.25):
+                if not state_root.is_dir() or not meta_file.is_file():
                     stop_event.set()
                     break
-            except (OSError, ValueError, json.JSONDecodeError):
-                pass
-            if time.monotonic() - srv.last_activity_mono >= idle_timeout:
-                if has_active_unclosed_rounds(state_root):
-                    srv.touch_activity()
-                    continue
                 try:
-                    if state_root.is_dir() and meta_file.is_file():
-                        with file_lock(state_root / ".web_server.lock"):
-                            if meta_file.is_file():
-                                latest = read_json(meta_file)
-                                if latest.get("pid") == my_pid:
-                                    atomic_write_json(
-                                        meta_file,
-                                        {
-                                            "active": False,
-                                            "pid": None,
-                                            "port": None,
-                                            "preferred_port": actual_port,
-                                            "stopped_at": utc_now_iso(),
-                                        },
-                                        mode=0o600,
-                                    )
-                except OSError:
+                    cur_meta = read_json(meta_file)
+                    if not isinstance(cur_meta, dict) or not cur_meta.get("active") or (
+                        cur_meta.get("pid") and int(cur_meta["pid"]) != my_pid
+                    ):
+                        stop_event.set()
+                        break
+                except (OSError, ValueError, TypeError, AttributeError, json.JSONDecodeError):
                     pass
-                stop_event.set()
-                break
-        srv.shutdown()
+                if time.monotonic() - srv.last_activity_mono >= idle_timeout:
+                    if has_active_unclosed_rounds(state_root):
+                        srv.touch_activity()
+                        continue
+                    try:
+                        if state_root.is_dir() and meta_file.is_file():
+                            with file_lock(state_root / ".web_server.lock"):
+                                if meta_file.is_file():
+                                    latest = read_json(meta_file)
+                                    if isinstance(latest, dict) and latest.get("pid") == my_pid:
+                                        atomic_write_json(
+                                            meta_file,
+                                            {
+                                                "active": False,
+                                                "pid": None,
+                                                "port": None,
+                                                "preferred_port": actual_port,
+                                                "stopped_at": utc_now_iso(),
+                                            },
+                                            mode=0o600,
+                                        )
+                    except (OSError, ValueError, TypeError, AttributeError, json.JSONDecodeError):
+                        pass
+                    stop_event.set()
+                    break
+        finally:
+            stop_event.set()
+            srv.shutdown()
 
     threading.Thread(target=_watchdog, daemon=True).start()
     try:

@@ -71,7 +71,7 @@ review-board close pr-42   # 产出可直接贴入 PR 的 cr-summary.md
 
 ## 本地评审看板与人工把关模式（`--attended`）
 
-默认无人值守（`auto`）与人工把关（`--attended`）共用同一个 `127.0.0.1` 本地回环评审看板（`open` 输出 `board_url`，所有轮次结算空闲后自动退出，也可通过 `review-board serve --board <id>` 按需恢复）：
+默认无人值守（`auto`）与人工把关（`--attended`）共用同一个 `127.0.0.1` 本地回环评审看板（默认首选端口 `18420`，支持 `REVIEW_BOARD_WEB_PORT` 覆盖；根页面 `http://127.0.0.1:18420/board` 按主仓库聚合本机全部讨论区进度，单讨论区页 `/board/<id>` 内嵌返回总览链接与同仓方案/代码讨论区横向切换条；所有轮次结算空闲后自动退出，可通过 `review-board serve` 或 `review-board serve --board <id>` 按需恢复）：
 
 - **无人值守（默认）**：`open` 返回只读 `board_url` 且不弹浏览器，作者无需额外提交分析或同步网页，随时打开链接即可按轮次查看评审进度、原始意见与最终裁决。
 - **人工把关（`--attended`）**：用户明确要求介入每轮意见时启用。当轮只要存在意见（含仅 `minor`/`nit` 或超额建议），作者通过 `analyze` 提交核实依据、预填建议与快照片段存档后结束当前对话回合；用户在看板或聊天中调整确认并在原会话回复「继续」后，作者通过 `draft` 读取最新草稿、调用 `release` 冻结放行并落盘至唯一结算源 `verdict.md`，随后执行修改与 `check`/`close`（中途可通过 `review-board mode <id> --decision-mode auto` 保留已选决定并切换为无人值守）。

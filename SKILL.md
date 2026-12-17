@@ -36,7 +36,7 @@ rb() {
 - **两种决策模式（同一讨论区跨轮沿用，独立于 `--wakeup wait|queue`）**：
   - **无人值守（`--decision-mode auto`，默认）**：作者收齐意见后自行核实、裁决、修改、验证并推进复审；仅在 `cli_upgrade_hints` 非空或真实产品取舍标记 `升级站主` 时停下请用户介入。
   - **人工把关（`--attended` 或 `--decision-mode attended`）**：**仅在用户明确要求亲自介入、把关或确认每轮意见时启用**。每轮只要存在任何意见或需判断项（包括仅 1 条 `minor`/`nit` 或超额项），作者核实并预填建议后必须结束当前对话回合，等待用户在原会话明确确认后再放行推进。
-  - **本地回环看板（`board_url`）**：两种模式均在 `open` 时自动启动或复用 `127.0.0.1` 本地看板服务并在 JSON 中返回 `board_url`（服务不可用时自动降级，不影响 CLI 推进）。`auto` 模式仅返回只读链接、不弹浏览器且无需作者额外写分析；`attended` 模式自动在系统浏览器打开对应页面（加 `--no-browser` 可抑制弹窗）。若服务空闲退出后需手动恢复或查询链接，执行 `rb serve --board <board>`（停止服务执行 `rb serve --stop`）。
+  - **本地回环看板（`board_url`）**：两种模式均在 `open` 时自动启动或复用 `127.0.0.1` 本地看板服务（本机默认状态目录 `~/.review-board` 首选端口 `18420`，支持 `REVIEW_BOARD_WEB_PORT` 覆盖，冲突时回退空闲端口）并在 JSON 中返回 `board_url`（服务不可用时自动降级，不影响 CLI 推进）。访问根地址 `http://127.0.0.1:18420/board`（或 `/`）可按主仓库查看全机所有讨论区的三档运行态与同会话串联；具体讨论区 `/board/<board_id>` 内嵌返回总览链接与同仓讨论区横向切换条。`auto` 模式仅返回只读链接、不弹浏览器且无需作者额外写分析；`attended` 模式自动在系统浏览器打开对应页面（加 `--no-browser` 可抑制弹窗）。若服务空闲退出后需手动恢复或查询链接，执行 `rb serve`（返回 `/board` 总览链接）或 `rb serve --board <board>`（停止服务执行 `rb serve --stop`）。
   - **无原生会话宿主标识（`author_gate_token`）**：当宿主环境不存在原生会话变量（如无 `CODEX_THREAD_ID` / `CLAUDE_SESSION_ID` / `ANTIGRAVITY_CONVERSATION_ID`）且进入 `attended` 模式时，`open`（或 `mode --attended`）会在 JSON 中返回 `author_gate_token`。作者须在同一讨论区的 `analyze`、`draft`、`release`、`mode` 及跨轮 `open` 命令原样带回 `--gate-token "<author_gate_token>"` 防止串轮；该标识仅供作者 CLI 自持核验，**切勿要求用户保管或输入**。
 
 - **评审方案文档（`plan` 模式）**：
@@ -231,7 +231,8 @@ rb join <board_id_or_alias> --as <你的标识> --model <你的当前模型>
 ```bash
 rb status                  # 列出本机全部讨论区及收敛状态
 rb status <board_id>       # 查看单个讨论区与当前轮次席位详情（只读，不改写 round.json）
-rb serve --board <board>   # 启动或复用本地回环看板服务并返回最新 board_url
+rb serve                   # 启动或复用本地回环看板服务并返回 /board 全机总览链接（默认首选端口 18420）
+rb serve --board <board>   # 启动或复用本地回环看板服务并返回指定讨论区最新 board_url
 rb serve --stop            # 停止当前状态目录下的本地看板服务
 ```
 
