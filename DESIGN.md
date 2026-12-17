@@ -179,10 +179,10 @@ A 建讨论区 → 拍快照 → 后台派发 codex（GPT）、agy（Gemini）�
 
 ### 4.2 本地回环看板与人工把关闸门（`decision_mode: auto | attended`）
 
-- **同一看板、两种模式**：默认 `auto`（无人值守），用户明确要求把关时通过 `open --attended`（或 `mode --attended`）启用人工模式，跨轮继承且独立于 `wait`/`queue`。两种模式都由 `open` 启动或复用 `127.0.0.1` 本地 HTTP 服务并返回 `board_url`（`auto` 只读不弹窗、`attended` 自动打开页面；网页故障自动降级，不阻断 CLI）。看板顶部并列展示各轮次切换按钮，下层查看该轮评审意见与当轮评审对象，历史轮与自动模式只读。
+- **同一看板、两种模式与双层视图**：默认 `auto`（无人值守），用户明确要求把关时通过 `open --attended`（或 `mode --attended`）启用人工模式，跨轮继承且独立于 `wait`/`queue`。两种模式都由 `open` 启动或复用 `127.0.0.1` 本地 HTTP 服务并返回 `board_url`（`auto` 只读不弹窗、`attended` 自动打开页面；网页故障自动降级，不阻断 CLI）。根总览页 `/board`（`/` 自动跳转 `/board`）通过只读 `GET /api/boards` 按主仓库 `repo_root` 聚合展示全机讨论区的三档真实运行态（待把关、进行中、已归档）及同会话脱敏串联（绝不暴露原始 `author_session` 与 `author_gate_token`）；单讨论区页 `/board/<board_id>` 顶栏提供返回总览入口，标题下并列展示同仓库讨论区横向切换条与该讨论区各轮次切换按钮，下层查看该轮评审意见与当轮评审对象，历史轮与自动模式只读。
 - **单次放行闸门与共享草稿**：`attended` 模式下，只要当轮存在任何阻塞、需判断、非阻塞或超额意见（`awaiting_release: true`），在有效 `release` 登记前 `check` 与 `close` 均拒绝结算。网页与 CLI 共用 `round-NN/draft.json`（绑定 `board_id + round + seal_generation + report_digest + analysis_version` 与递增 `version`），区分预填建议、明确已选、仅备注与待讨论；网页点选、刷新或关页只保存草稿、不设放行接口。仅当用户在原会话明确确认后，作者读取最新草稿版本执行 `release` 冻结决定并回填唯一结算源 `verdict.md`（无原生会话宿主通过每轮生成的 `author_gate_token` 防串轮）。重试换代、报告摘要变化或重新提交 `analyze` 会使旧放行自动失效。
 - **快照片段固化与选填建议记账**：`analyze` 提取代码引用时仅允许读取本轮 `round-NN/input/` 与只读 `snapshot_worktree` 内的常规文件（拒绝路径越界与软链）并固化进 `analysis.json`，`close` 清理工作树后历史轮仍可完整回看。被显式指定为 `采纳` 或 `驳回` 的 `minor`/`nit`/超额项在 `verdict.md` 选填区跨 `collect`/`close` 保留，幂等写入 `history.md` 并从 `backlog.md` 排除，不改变原有阻塞项票数与收敛规则；中途 `mode --decision-mode auto` 锁定保留当前草稿中用户的明确决定，其余项与后续轮次交由作者自动完成。
-- **本地服务安全与生命周期**：仅使用 Python 标准库监听 `127.0.0.1`，校验 `Host`、`Origin`、`Sec-Fetch-Site` 与 `X-Review-Board: 1` 自定义请求头，仅接受同源 JSON 草稿写入、按白名单投影展示字段且前端纯文本转义外部内容，无任意文件读取或命令执行接口、无需用户管理访问密钥。派发与活跃轮次期间保活（搁置超限除外），代码指纹变化自动热重启，全部轮次结算空闲后自动退出并在重开时优先复用 `preferred_port`。
+- **本地服务安全与生命周期**：仅使用 Python 标准库监听 `127.0.0.1`（本机默认状态目录 `~/.review-board` 固定首选端口 `18420`，支持 `REVIEW_BOARD_WEB_PORT` 覆盖，端口被占时回退随机空闲端口；自定义 `REVIEW_BOARD_HOME` 隔离环境默认使用随机端口并在空闲退出重开时复用自身 `preferred_port`），校验 `Host`、`Origin`、`Sec-Fetch-Site` 与 `X-Review-Board: 1` 自定义请求头，仅接受同源 JSON 草稿写入、按白名单投影展示字段且前端纯文本转义外部内容，无任意文件读取或命令执行接口、无需用户管理访问密钥。派发与活跃轮次期间保活（搁置超限除外），代码指纹变化自动热重启，全部轮次结算空闲后自动退出。
 
 ## 5. 输出契约与解析
 
