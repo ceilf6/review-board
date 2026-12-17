@@ -486,8 +486,14 @@ if {bool(body)!r}:
             with self.assertRaises(WebBoardNotFoundError, msg=f"expected WebBoardNotFoundError for {bad_bid}"):
                 build_board_round_payload(self.state_home, bad_bid)
 
-        # Corrupt top-level boards.json -> index returns empty workspaces, detail raises WebBoardNotFoundError
+        # When unclosed rounds are closed, watchdog scans all corrupt entries (scalar/array/bad JSON) without raising and returns False
+        (Path(op_ok["board_dir"]) / "round-01/.closed").write_text("closed_at=2026-12-17T00:00:00Z\n", encoding="utf-8")
+        (d_no_snap / "round-01/.closed").write_text("closed_at=2026-12-17T00:00:00Z\n", encoding="utf-8")
+        self.assertFalse(web_server.has_active_unclosed_rounds(self.state_home))
+
+        # Corrupt top-level boards.json -> index returns empty workspaces, detail raises WebBoardNotFoundError, watchdog returns False
         reg_path.write_text("{corrupt-top-level-registry", encoding="utf-8")
+        self.assertFalse(web_server.has_active_unclosed_rounds(self.state_home))
         idx_corrupt_reg = web_projection.build_boards_index_payload(self.state_home)
         self.assertEqual(idx_corrupt_reg["workspaces"], [])
         self.assertEqual(idx_corrupt_reg["totals"]["boards"], 0)

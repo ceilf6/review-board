@@ -109,7 +109,7 @@ def has_active_unclosed_rounds(state_root: Path) -> bool:
     try:
         with registry_lock(state_root) as rf:
             reg = load_registry_unlocked(rf)
-    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+    except (OSError, ValueError, TypeError, AttributeError, json.JSONDecodeError):
         return False
     for entry in (reg.get("boards") or {}).values():
         if not isinstance(entry, dict) or not entry.get("path"):
@@ -120,6 +120,8 @@ def has_active_unclosed_rounds(state_root: Path) -> bool:
             continue
         try:
             bmeta = read_json(bjson)
+            if not isinstance(bmeta, dict):
+                continue
             cur = int(bmeta.get("current_round") or 0)
             if cur < 1:
                 continue
@@ -130,9 +132,11 @@ def has_active_unclosed_rounds(state_root: Path) -> bool:
             if time.time() - rfile.stat().st_mtime > _max_keepalive_age_sec():
                 continue
             rmeta = read_json(rfile)
+            if not isinstance(rmeta, dict):
+                continue
             if not is_closed(rdir, rmeta) and not privacy_blocked(rmeta):
                 return True
-        except (OSError, ValueError, KeyError, json.JSONDecodeError):
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, json.JSONDecodeError):
             continue
     return False
 
@@ -711,43 +715,48 @@ def _run_daemon_server(state_root: Path, preferred_port: int, idle_timeout: floa
     signal.signal(signal.SIGINT, _handle_sigterm)
 
     def _watchdog() -> None:
-        while not stop_event.wait(0.25):
-            if not state_root.is_dir() or not meta_file.is_file():
-                stop_event.set()
-                break
-            try:
-                cur_meta = read_json(meta_file)
-                if not cur_meta.get("active") or (cur_meta.get("pid") and int(cur_meta["pid"]) != my_pid):
+        try:
+            while not stop_event.wait(0.25):
+                if not state_root.is_dir() or not meta_file.is_file():
                     stop_event.set()
                     break
-            except (OSError, ValueError, json.JSONDecodeError):
-                pass
-            if time.monotonic() - srv.last_activity_mono >= idle_timeout:
-                if has_active_unclosed_rounds(state_root):
-                    srv.touch_activity()
-                    continue
                 try:
-                    if state_root.is_dir() and meta_file.is_file():
-                        with file_lock(state_root / ".web_server.lock"):
-                            if meta_file.is_file():
-                                latest = read_json(meta_file)
-                                if latest.get("pid") == my_pid:
-                                    atomic_write_json(
-                                        meta_file,
-                                        {
-                                            "active": False,
-                                            "pid": None,
-                                            "port": None,
-                                            "preferred_port": actual_port,
-                                            "stopped_at": utc_now_iso(),
-                                        },
-                                        mode=0o600,
-                                    )
-                except OSError:
+                    cur_meta = read_json(meta_file)
+                    if not isinstance(cur_meta, dict) or not cur_meta.get("active") or (
+                        cur_meta.get("pid") and int(cur_meta["pid"]) != my_pid
+                    ):
+                        stop_event.set()
+                        break
+                except (OSError, ValueError, TypeError, AttributeError, json.JSONDecodeError):
                     pass
-                stop_event.set()
-                break
-        srv.shutdown()
+                if time.monotonic() - srv.last_activity_mono >= idle_timeout:
+                    if has_active_unclosed_rounds(state_root):
+                        srv.touch_activity()
+                        continue
+                    try:
+                        if state_root.is_dir() and meta_file.is_file():
+                            with file_lock(state_root / ".web_server.lock"):
+                                if meta_file.is_file():
+                                    latest = read_json(meta_file)
+                                    if isinstance(latest, dict) and latest.get("pid") == my_pid:
+                                        atomic_write_json(
+                                            meta_file,
+                                            {
+                                                "active": False,
+                                                "pid": None,
+                                                "port": None,
+                                                "preferred_port": actual_port,
+                                                "stopped_at": utc_now_iso(),
+                                            },
+                                            mode=0o600,
+                                        )
+                    except (OSError, ValueError, TypeError, AttributeError, json.JSONDecodeError):
+                        pass
+                    stop_event.set()
+                    break
+        finally:
+            stop_event.set()
+            srv.shutdown()
 
     threading.Thread(target=_watchdog, daemon=True).start()
     try:
