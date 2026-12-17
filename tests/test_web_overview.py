@@ -5,16 +5,21 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+import urllib.error
+import urllib.parse
+import urllib.request
 
 from scripts.rb_lib.locks import atomic_write_json, read_json, try_file_lock
-from scripts.rb_lib import web_projection
+from scripts.rb_lib import web_projection, web_server
 from scripts.rb_lib.web_projection import WebBoardNotFoundError, build_board_round_payload
 from tests.test_board_core import init_temp_git_repo, run_board, write_fake_reviewer_script
+from tests.test_web_board import http_request
 
 
 class WebOverviewProjectionTests(unittest.TestCase):
@@ -488,6 +493,252 @@ if {bool(body)!r}:
         self.assertEqual(idx_corrupt_reg["totals"]["boards"], 0)
         with self.assertRaises(WebBoardNotFoundError):
             build_board_round_payload(self.state_home, bid_ok)
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        return None
+
+
+NO_REDIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+
+
+def http_request_no_redirect(url: str, *, headers: dict[str, str] | None = None) -> tuple[int, dict[str, str], str]:
+    req = urllib.request.Request(url, method="GET")
+    for k, v in (headers or {}).items():
+        req.add_header(k, v)
+    try:
+        with NO_REDIRECT_OPENER.open(req, timeout=3.0) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+            return resp.status, {k.lower(): v for k, v in resp.headers.items()}, body
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        return exc.code, {k.lower(): v for k, v in exc.headers.items()}, body
+
+
+class WebOverviewServerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="rb_web_srv_")
+        self.base = Path(self._tmp.name).resolve()
+        self.state_home = self.base / "state"
+        self.repo = self.base / "demo-repo"
+        init_temp_git_repo(self.repo)
+        self.reviewer_py = self.base / "reviewer.py"
+        write_fake_reviewer_script(
+            self.reviewer_py,
+            r"""
+snap = re.search(r'snapshot_id:\s*(\S+)', sys.stdin.read()).group(1)
+print(f'## 结论: 通过\n## 快照: {snap}')
+""",
+        )
+        self.cfg_path = self.base / "reviewers.json"
+        self.cfg_path.write_text(
+            json.dumps({
+                "default_seats": ["s1"],
+                "fallback_seats": [],
+                "default_max_retries": 0,
+                "seats": {
+                    "s1": {
+                        "kind": "command",
+                        "model": "claude-opus-5-5",
+                        "egress": "none",
+                        "argv": [sys.executable, str(self.reviewer_py)],
+                    }
+                },
+            }),
+            encoding="utf-8",
+        )
+
+    def tearDown(self) -> None:
+        run_board(["serve", "--stop"], state_home=self.state_home, cwd=self.repo)
+        self._tmp.cleanup()
+
+    def cli(
+        self,
+        *args: str,
+        rc: int = 0,
+        session: str | None = "srv-secret-sess",
+        extra_env: dict[str, str] | None = None,
+    ) -> dict | None:
+        env: dict[str, str] = {"REVIEW_BOARD_NO_BROWSER": "1", "REVIEW_BOARD_WEB_PORT": ""}
+        if session is not None:
+            env["CODEX_THREAD_ID"] = session
+        if extra_env:
+            env.update(extra_env)
+        res = run_board(list(args), state_home=self.state_home, cwd=self.repo, extra_env=env)
+        self.assertEqual(res.returncode, rc, f"args={args}\nstdout={res.stdout}\nstderr={res.stderr}")
+        return json.loads(res.stdout) if (rc == 0 and res.stdout.strip().startswith("{")) else None
+
+    def test_04_root_redirect_overview_routes_auth_headers_and_dual_page_html(self) -> None:
+        srv = self.cli("serve")
+        assert srv is not None
+        port = int(srv["port"])
+        origin = f"http://127.0.0.1:{port}"
+        self.assertEqual(srv["board_url"], f"{origin}/board")
+
+        # 1) GET / -> 302 Location: /board (and rejects spoofed Host)
+        st_root, hdr_root, body_root = http_request_no_redirect(f"{origin}/")
+        self.assertEqual(st_root, 302)
+        self.assertEqual(hdr_root.get("location"), "/board")
+        self.assertEqual(body_root, "")
+        self.assertEqual(http_request_no_redirect(f"{origin}/", headers={"Host": f"evil.example:{port}"})[0], 403)
+
+        # 2) GET /board and /board/ serve overview HTML with CSP
+        for p_overview in ("/board", "/board/"):
+            st_ov, hdr_ov, html_ov = http_request(f"{origin}{p_overview}")
+            self.assertEqual(st_ov, 200)
+            self.assertIn("content-security-policy", hdr_ov)
+            self.assertIn("本机评审总览", html_ov)
+            self.assertIn("/api/boards", html_ov)
+            self.assertIn("document.hidden", html_ov)
+            self.assertIn("visibilitychange", html_ov)
+            self.assertIn("session-chain", html_ov)
+
+        # 3) GET /api/boards requires X-Review-Board: 1 and rejects cross-site Sec-Fetch-Site
+        self.assertEqual(http_request(f"{origin}/api/boards")[0], 403)
+        self.assertEqual(
+            http_request(f"{origin}/api/boards", headers={"X-Review-Board": "1", "Sec-Fetch-Site": "cross-site"})[0],
+            403,
+        )
+        st_empty, _, raw_empty = http_request(f"{origin}/api/boards", headers={"X-Review-Board": "1"})
+        self.assertEqual(st_empty, 200)
+        self.assertEqual(json.loads(raw_empty)["workspaces"], [])
+
+        # 4) POST on /, /board, /board/, /api/boards, /api/boards/ returns 405
+        for ro_path in ("/", "/board", "/board/", "/api/boards", "/api/boards/"):
+            st_post, _, _ = http_request(
+                f"{origin}{ro_path}",
+                method="POST",
+                headers={"Origin": origin, "Content-Type": "application/json", "X-Review-Board": "1"},
+                json_body={},
+            )
+            self.assertEqual(st_post, 405, f"expected 405 on POST {ro_path}")
+
+        # 5) Open plan + code boards in same session -> verify /api/boards, /api/boards/<id>, and /board/<id> HTML
+        op_plan = self.cli(
+            "open",
+            "site/sessions/plans/2026-11-28-theme-switching.md",
+            "--id",
+            "ov-plan",
+            "--author-cli",
+            "codex",
+            "--author-model",
+            "gpt-6.3-astra",
+            "--wakeup",
+            "wait",
+            "--reviewers-config",
+            str(self.cfg_path),
+        )
+        assert op_plan is not None
+        bid_plan = op_plan["board_id"]
+        self.cli("dispatch", bid_plan, "--poll-interval", "0.05")
+        self.cli("collect", bid_plan)
+        self.cli("close", bid_plan)
+
+        op_code = self.cli(
+            "open",
+            "--code",
+            "--base",
+            "HEAD",
+            "--head",
+            "HEAD",
+            "--id",
+            "ov-code",
+            "--author-cli",
+            "codex",
+            "--author-model",
+            "gpt-6.3-astra",
+            "--wakeup",
+            "wait",
+            "--reviewers-config",
+            str(self.cfg_path),
+        )
+        assert op_code is not None
+        bid_code = op_code["board_id"]
+
+        st_idx, _, raw_idx = http_request(f"{origin}/api/boards/", headers={"X-Review-Board": "1"})
+        self.assertEqual(st_idx, 200)
+        self.assertNotIn("srv-secret-sess", raw_idx)
+        idx_data = json.loads(raw_idx)
+        self.assertEqual(len(idx_data["workspaces"]), 1)
+        self.assertEqual(idx_data["workspaces"][0]["primary_board_id"], bid_code)
+        self.assertEqual([b["session_group"] for b in idx_data["workspaces"][0]["boards"]], ["S1", "S1"])
+
+        st_det_html, _, det_html = http_request(f"{origin}/board/{bid_code}")
+        self.assertEqual(st_det_html, 200)
+        self.assertIn('href="/board"', det_html)
+        self.assertIn("全部看板", det_html)
+        self.assertIn("siblings-bar", det_html)
+        self.assertIn("session-chain", det_html)
+        self.assertIn("document.hidden", det_html)
+        self.assertIn("visibilitychange", det_html)
+        self.assertIn("review-board serve --board", det_html)
+
+        # 6) Modifying assets/board_index.html mtime triggers code_fingerprint daemon reload
+        pid_before = srv["pid"]
+        index_html_path = Path(web_server.BOARD_INDEX_HTML_PATH)
+        orig_stat = index_html_path.stat()
+        try:
+            os.utime(index_html_path, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns + 1_000_000_000))
+            srv_reloaded = self.cli("serve")
+            assert srv_reloaded is not None
+            self.assertFalse(srv_reloaded["reused"])
+            self.assertNotEqual(srv_reloaded["pid"], pid_before)
+        finally:
+            os.utime(index_html_path, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+
+    def test_05_preferred_port_resolution_isolation_fallback_and_recovery(self) -> None:
+        default_home_root = (Path.home() / ".review-board").resolve()
+        clean_env = dict(os.environ)
+        clean_env.pop("REVIEW_BOARD_WEB_PORT", None)
+
+        # 1) Pure in-memory tests: zero file I/O, zero socket bind on 18420, zero signals to host ~/.review-board
+        with patch.dict(os.environ, clean_env, clear=True):
+            self.assertEqual(web_server.DEFAULT_PREFERRED_PORT, 18420)
+            self.assertEqual(
+                web_server._resolve_preferred_port(default_home_root, {"preferred_port": 60577, "port": 60577}),
+                18420,
+            )
+            self.assertEqual(web_server._resolve_preferred_port(self.state_home, {}), 0)
+            self.assertEqual(web_server._resolve_preferred_port(self.state_home, {"preferred_port": 54321}), 54321)
+
+        with patch.dict(os.environ, {**clean_env, "REVIEW_BOARD_WEB_PORT": "19456"}, clear=True):
+            self.assertEqual(web_server._resolve_preferred_port(default_home_root, {}), 19456)
+            self.assertEqual(web_server._resolve_preferred_port(self.state_home, {"preferred_port": 54321}), 19456)
+
+        with patch.dict(os.environ, {**clean_env, "REVIEW_BOARD_WEB_PORT": "0"}, clear=True):
+            self.assertEqual(web_server._resolve_preferred_port(default_home_root, {}), 0)
+
+        for bad_port in ("not-a-port", "-5", "70000"):
+            with patch.dict(os.environ, {**clean_env, "REVIEW_BOARD_WEB_PORT": bad_port}, clear=True):
+                self.assertEqual(web_server._resolve_preferred_port(default_home_root, {}), 18420)
+                self.assertEqual(web_server._resolve_preferred_port(self.state_home, {}), 0)
+
+        # 2) Isolated daemon test: occupied preferred port falls back cleanly, and releasing blocker recovers preferred port
+        blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        blocker.bind(("127.0.0.1", 0))
+        blocker.listen(1)
+        target_port = int(blocker.getsockname()[1])
+        blocker_closed = False
+        try:
+            srv_fallback = self.cli("serve", extra_env={"REVIEW_BOARD_WEB_PORT": str(target_port)})
+            assert srv_fallback is not None
+            fallback_port = int(srv_fallback["port"])
+            self.assertNotEqual(fallback_port, target_port)
+            self.assertEqual(http_request(f"http://127.0.0.1:{fallback_port}/api/health")[0], 200)
+
+            self.cli("serve", "--stop")
+            blocker.close()
+            blocker_closed = True
+
+            srv_recovered = self.cli("serve", extra_env={"REVIEW_BOARD_WEB_PORT": str(target_port)})
+            assert srv_recovered is not None
+            self.assertEqual(int(srv_recovered["port"]), target_port)
+            self.assertEqual(srv_recovered["board_url"], f"http://127.0.0.1:{target_port}/board")
+        finally:
+            if not blocker_closed:
+                blocker.close()
 
 
 if __name__ == "__main__":

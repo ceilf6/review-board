@@ -1,0 +1,453 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Review Board · 本机评审总览</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    --bg: #f5f4ef;
+    --paper: #ffffff;
+    --paper-soft: #eef3f1;
+    --masthead: #13282c;
+    --ink: #1a262b;
+    --muted: #5c6d74;
+    --line: #d7dfdd;
+    --accent: #0b6b58;
+    --accent-strong: #085244;
+    --accent-pale: #dff2ec;
+    --danger-bg: #fcebe3;
+    --danger-ink: #9c3a11;
+    --warn-bg: #fcf3dc;
+    --warn-ink: #8a5607;
+    --info-bg: #e8eef9;
+    --info-ink: #2c4c7e;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font: 15px/1.6 "Avenir Next", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  }
+  button { font: inherit; color: inherit; cursor: pointer; }
+  a { color: inherit; text-decoration: none; }
+  code, .mono { font: 12.5px/1.55 "SFMono-Regular", "JetBrains Mono", Menlo, Consolas, monospace; }
+  header {
+    background: var(--masthead);
+    color: #ffffff;
+    border-bottom: 1px solid #0d1d20;
+  }
+  .shell { width: min(1320px, 94vw); margin: 0 auto; }
+  .mast {
+    min-height: 58px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    padding: 10px 0;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 18px;
+    font-weight: 650;
+    letter-spacing: -0.02em;
+  }
+  .brand small { color: #aec5c3; font-weight: 400; font-size: 13px; }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 6px;
+    font-size: 12.5px;
+    font-weight: 600;
+    white-space: nowrap;
+    background: var(--accent-pale);
+    color: var(--accent);
+  }
+  .pill.masthead-badge { background: rgba(255, 255, 255, 0.14); color: #dff5ee; }
+  .pill.awaiting_release { background: var(--warn-bg); color: var(--warn-ink); }
+  .pill.active { background: var(--accent-pale); color: var(--accent-strong); }
+  .pill.archived { background: #ebeef0; color: var(--muted); }
+  .hero {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+    padding: 22px 0 16px;
+    border-bottom: 1px solid var(--line);
+  }
+  h1, h2, p { margin: 0; }
+  h1 { font-size: 24px; letter-spacing: -0.025em; }
+  .sub { font-size: 13px; color: var(--muted); margin-top: 4px; }
+  .alert {
+    margin-top: 14px;
+    padding: 11px 15px;
+    border-radius: 8px;
+    background: var(--danger-bg);
+    color: var(--danger-ink);
+    font-size: 13.5px;
+    display: none;
+  }
+  .alert.visible { display: block; }
+  .ws-list { display: grid; gap: 16px; margin: 20px 0 44px; }
+  .ws-card {
+    background: var(--paper);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 18px 22px 20px;
+  }
+  .ws-card.awaiting_release { border-color: #dfae5a; box-shadow: inset 4px 0 0 #d4880c; }
+  .ws-card.active { border-color: #8cc5b5; box-shadow: inset 4px 0 0 var(--accent); }
+  .ws-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+    padding-bottom: 14px;
+    border-bottom: 1px solid #e7eceb;
+  }
+  .ws-title {
+    font-size: 19px;
+    font-weight: 650;
+    letter-spacing: -0.015em;
+  }
+  .ws-title a:hover { color: var(--accent); text-decoration: underline; }
+  .ws-path { color: var(--muted); margin-top: 3px; word-break: break-all; }
+  .ws-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .cta-link {
+    display: inline-flex;
+    align-items: center;
+    padding: 6px 13px;
+    border-radius: 7px;
+    font-size: 13.5px;
+    font-weight: 600;
+    border: 1px solid #b8ccc6;
+    background: var(--paper-soft);
+    color: var(--accent-strong);
+    transition: background-color 120ms ease, border-color 120ms ease;
+  }
+  .cta-link:hover { background: var(--accent-pale); border-color: var(--accent); }
+  .flow-row {
+    display: flex;
+    align-items: stretch;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-top: 14px;
+  }
+  .more-btn {
+    border: 1px dashed #b7c5c2;
+    background: #f9fbfa;
+    color: var(--muted);
+    border-radius: 8px;
+    padding: 8px 13px;
+    font-size: 13px;
+    font-weight: 500;
+  }
+  .more-btn:hover { background: var(--paper-soft); color: var(--ink); border-color: #8fb1a7; }
+  .session-chain {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 10px;
+    background: #f3f7f5;
+    border: 1px solid #cde0da;
+  }
+  .chain-tag {
+    font-size: 11.5px;
+    font-weight: 650;
+    color: var(--accent-strong);
+    padding: 2px 7px;
+    border-radius: 5px;
+    background: var(--accent-pale);
+    white-space: nowrap;
+  }
+  .chain-arrow { color: #789890; font-size: 13px; font-weight: 600; }
+  .board-chip {
+    display: inline-flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 4px;
+    min-width: 170px;
+    padding: 9px 13px;
+    border-radius: 8px;
+    background: var(--paper);
+    border: 1px solid var(--line);
+    transition: border-color 120ms ease, background-color 120ms ease, transform 120ms ease;
+  }
+  .board-chip:hover { border-color: var(--accent); background: #f8fcfb; }
+  .board-chip.awaiting_release { border-color: #dfae5a; background: #fffcf4; }
+  .board-chip.active { border-color: #7abba9; background: #f4fbf8; }
+  .chip-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .kind-badge {
+    font-size: 11.5px;
+    font-weight: 650;
+    padding: 1px 6px;
+    border-radius: 4px;
+  }
+  .kind-badge.plan { background: #eae7f8; color: #3f317a; }
+  .kind-badge.code { background: var(--info-bg); color: var(--info-ink); }
+  .chip-alias { font-weight: 650; font-size: 14px; line-height: 1.35; word-break: break-word; }
+  .chip-meta {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; background: #9aa7ac; }
+  .dot.awaiting_release { background: #d4880c; }
+  .dot.active { background: #0c856a; }
+  .wt-tag, .sess-solo {
+    font-size: 11px;
+    padding: 0 5px;
+    border-radius: 4px;
+    background: #eef2f3;
+    color: var(--muted);
+  }
+  .empty-pane {
+    margin: 26px 0;
+    padding: 34px 28px;
+    border-radius: 11px;
+    background: var(--paper);
+    border: 1px solid var(--line);
+    color: var(--muted);
+  }
+  .empty-pane h2 { color: var(--ink); font-size: 18px; margin-bottom: 6px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="shell mast">
+    <span class="brand">
+      <svg width="24" height="26" viewBox="0 0 28 30" fill="none" aria-hidden="true">
+        <path d="M2 2h18v22H2z" stroke="#9ce8d3" stroke-width="2"/>
+        <path d="M7 9h8M7 14h5M8 28h17V9" stroke="#ffffff" stroke-width="2"/>
+        <path d="m13 17 4 4L27 9" stroke="#5fe0ba" stroke-width="2.8"/>
+      </svg>
+      <span>Review Board</span>
+      <small>/ 本机评审总览</small>
+    </span>
+    <span class="pill masthead-badge" id="mast-summary">加载中…</span>
+  </div>
+</header>
+
+<div class="shell">
+  <div class="hero">
+    <div>
+      <h1>本机评审总览</h1>
+      <div class="sub">按主仓库聚合方案评审与代码评审进程；点击任意工作区直达当前活跃评审，同会话阶段自动串联。</div>
+    </div>
+  </div>
+  <div class="alert" id="alert-box" role="alert"></div>
+  <main id="overview-root"></main>
+</div>
+
+<script>
+(() => {
+  const $ = (sel) => document.querySelector(sel);
+  const esc = (val) => String(val ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+  const safeBoardHref = (bid) => /^[0-9a-f]{8}$/.test(String(bid || "")) ? `/board/${bid}` : "/board";
+
+  const TARGET_VISIBLE = 6;
+  const expandedRepos = new Set();
+  let data = null;
+  let loading = false;
+  let consecutiveErrors = 0;
+  let lastSig = "";
+
+  function setAlert(msg) {
+    const box = $("#alert-box");
+    box.textContent = msg || "";
+    box.className = msg ? "alert visible" : "alert";
+  }
+
+  function selectVisibleBoards(boards, expanded) {
+    if (expanded || boards.length <= TARGET_VISIBLE) {
+      return { visible: boards, hiddenCount: 0 };
+    }
+    const mustIds = new Set(
+      boards
+        .filter((b) => b.activity_state === "awaiting_release" || b.activity_state === "active")
+        .map((b) => b.board_id)
+    );
+    const visIds = new Set(mustIds);
+    for (let i = boards.length - 1; i >= 0 && visIds.size < TARGET_VISIBLE; i -= 1) {
+      visIds.add(boards[i].board_id);
+    }
+    const hiddenCount = boards.length - visIds.size;
+    if (hiddenCount < 2) {
+      return { visible: boards, hiddenCount: 0 };
+    }
+    return {
+      visible: boards.filter((b) => visIds.has(b.board_id)),
+      hiddenCount
+    };
+  }
+
+  function renderChip(b, inChain) {
+    const kindLabel = b.kind === "code" ? "代码" : "方案";
+    const kindCls = b.kind === "code" ? "code" : "plan";
+    const wtHtml = b.worktree_label ? `<span class="wt-tag mono" title="工作树 ${esc(b.worktree_label)}">wt:${esc(b.worktree_label)}</span>` : "";
+    const soloSessHtml = (!inChain && b.session_group) ? `<span class="sess-solo mono">#${esc(b.session_group)}</span>` : "";
+    return `<a class="board-chip ${esc(b.activity_state)}" href="${safeBoardHref(b.board_id)}">
+      <div class="chip-top">
+        <span class="kind-badge ${kindCls}">${kindLabel}</span>
+        ${soloSessHtml}
+      </div>
+      <div class="chip-alias">${esc(b.alias)}</div>
+      <div class="chip-meta">
+        <span class="dot ${esc(b.activity_state)}"></span>
+        <span>${esc(b.status_label)}</span>
+        ${wtHtml}
+      </div>
+    </a>`;
+  }
+
+  function renderBoardFlow(boards) {
+    const segments = [];
+    let i = 0;
+    while (i < boards.length) {
+      const grp = boards[i].session_group;
+      if (grp) {
+        let j = i + 1;
+        while (j < boards.length && boards[j].session_group === grp) j += 1;
+        if (j - i >= 2) {
+          const inner = boards.slice(i, j).map((b) => renderChip(b, true)).join(`<span class="chain-arrow" aria-hidden="true">→</span>`);
+          segments.push(`<div class="session-chain"><span class="chain-tag">同会话 ${esc(grp)}</span>${inner}</div>`);
+          i = j;
+          continue;
+        }
+      }
+      segments.push(renderChip(boards[i], false));
+      i += 1;
+    }
+    return segments.join("");
+  }
+
+  function workspaceBadge(ws) {
+    const c = ws.counts || {};
+    if (c.awaiting_release > 0) {
+      const extra = c.active > 0 ? ` · ${c.active} 进行中` : "";
+      return { cls: "awaiting_release", text: `${c.awaiting_release} 待把关${extra}` };
+    }
+    if (c.active > 0) {
+      return { cls: "active", text: `${c.active} 进行中 · 共 ${c.total} 个讨论区` };
+    }
+    return { cls: "archived", text: `全部已归档 · 共 ${c.total || 0} 个讨论区` };
+  }
+
+  function render() {
+    if (!data) return;
+    const t = data.totals || {};
+    if (!t.workspaces) {
+      $("#mast-summary").textContent = "暂无讨论区";
+      $("#overview-root").innerHTML = `<div class="empty-pane">
+        <h2>本机暂无评审讨论区记录</h2>
+        <p>在任意 Git 仓库执行 <code>review-board open ...</code> 后，此处会自动按仓库展示方案评审与代码评审进度。</p>
+      </div>`;
+      return;
+    }
+
+    const headParts = [];
+    if (t.awaiting_release > 0) headParts.push(`${t.awaiting_release} 待把关`);
+    if (t.active > 0) headParts.push(`${t.active} 进行中`);
+    headParts.push(`共 ${t.workspaces} 个工作区`);
+    if (!t.awaiting_release && !t.active) headParts.push("全部已归档");
+    $("#mast-summary").textContent = headParts.join(" · ");
+
+    const cardsHtml = (data.workspaces || []).map((ws, idx) => {
+      const badge = workspaceBadge(ws);
+      const isExpanded = expandedRepos.has(ws.repo_root);
+      const { visible, hiddenCount } = selectVisibleBoards(ws.boards || [], isExpanded);
+      const primaryHref = safeBoardHref(ws.primary_board_id);
+      const ctaLabel = ws.activity_state === "awaiting_release"
+        ? "去把关当前评审 →"
+        : (ws.activity_state === "active" ? "查看运行中评审 →" : "查看最近评审 →");
+      let toggleBtn = "";
+      if (hiddenCount >= 2) {
+        toggleBtn = `<button type="button" class="more-btn" data-ws-idx="${idx}">+ 更早 ${hiddenCount} 个</button>`;
+      } else if (isExpanded && (ws.boards || []).length > TARGET_VISIBLE + 1) {
+        toggleBtn = `<button type="button" class="more-btn" data-ws-idx="${idx}">收起更早历史</button>`;
+      }
+      return `<section class="ws-card ${esc(ws.activity_state)}">
+        <div class="ws-head">
+          <div>
+            <h2 class="ws-title"><a href="${primaryHref}">${esc(ws.repo_name)}</a></h2>
+            <div class="ws-path mono">${esc(ws.repo_root)}</div>
+          </div>
+          <div class="ws-actions">
+            <span class="pill ${esc(badge.cls)}">${esc(badge.text)}</span>
+            <a class="cta-link" href="${primaryHref}">${esc(ctaLabel)}</a>
+          </div>
+        </div>
+        <div class="flow-row">
+          ${toggleBtn}
+          ${renderBoardFlow(visible)}
+        </div>
+      </section>`;
+    }).join("");
+
+    $("#overview-root").innerHTML = `<div class="ws-list">${cardsHtml}</div>`;
+    document.querySelectorAll("[data-ws-idx]").forEach((btn) => {
+      btn.onclick = () => {
+        const ws = (data.workspaces || [])[Number(btn.dataset.wsIdx)];
+        if (!ws) return;
+        if (expandedRepos.has(ws.repo_root)) expandedRepos.delete(ws.repo_root);
+        else expandedRepos.add(ws.repo_root);
+        render();
+      };
+    });
+  }
+
+  async function fetchOverview() {
+    if (loading) return;
+    loading = true;
+    try {
+      const resp = await fetch("/api/boards", { headers: { "X-Review-Board": "1" } });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const next = await resp.json();
+      const sig = JSON.stringify(next);
+      consecutiveErrors = 0;
+      setAlert("");
+      if (data && sig === lastSig) return;
+      data = next;
+      lastSig = sig;
+      render();
+    } catch (_err) {
+      consecutiveErrors += 1;
+      if (consecutiveErrors >= 3) {
+        setAlert("本地看板服务可能已空闲退出；可在终端执行 review-board serve 重新启动服务后刷新本页。");
+      } else {
+        setAlert("暂时无法连接本地看板服务，页面会自动重试…");
+      }
+    } finally {
+      loading = false;
+    }
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) fetchOverview();
+  });
+  fetchOverview();
+  setInterval(() => {
+    if (!document.hidden) fetchOverview();
+  }, 2500);
+})();
+</script>
+</body>
+</html>
