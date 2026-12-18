@@ -34,7 +34,7 @@ review-board submit --ticket <凭据> --file <tmp>
 **代码侧**（独立代码审查）：
 
 ```bash
-review-board open --code --base origin/main --head HEAD
+review-board open --code --base origin/main --head HEAD --author-cli agy --author-model gemini-4-carbon-high
 ```
 
 收敛结算时在讨论区根目录产出可直接附入 PR / MR 的 `cr-summary.md` 独立评审摘要。
@@ -102,7 +102,7 @@ review-board open --code --base origin/main --head HEAD
 
 - **评审器视野隔离（仅暴露 `input/` + 仓外只读快照 + 封轮前仓外暂存）**：
   - 无头席位仅挂载 `<round_dir>/input` 与仓外只读 `<snapshot_wt>`，绝不把主工作树根 `<repo_root>` 或整个 `<round_dir>` 传给 `--add-dir` / `-C`。
-  - 在途无头与交互式评审产物在封轮前均暂存于仓外随机目录 `~/.review-board/inflight/<board_id>/round-NN/<seat>-<nonce>/`，封轮瞬间才原子发布至 `<board>/round-NN/reviews/` 与 `logs/`；完整出口校验日志（可能含真实出口 IP）始终存放在仓外 `~/.review-board/egress/<board_id>/round-NN/`，讨论区仅记录布尔校验状态与失败阶段。
+  - 在途无头与交互式评审产物在首次封轮发布前均暂存于仓外随机目录 `~/.review-board/inflight/<board_id>/round-NN/<seat>-<nonce>/`，到达全员终态或窗口截止时先原子发布至 `<board>/round-NN/reviews/` 与 `logs/` 再持久化 `sealed=True`（若在发布后写 `sealed=True` 前发生崩溃恢复，或执行 `--retry-failed` 同轮仅重跑失败席位，已发布的既有席位报告会保留在 `reviews/` 中）；完整出口校验日志（可能含真实出口 IP）始终存放在仓外 `~/.review-board/egress/<board_id>/round-NN/`，讨论区仅记录布尔校验状态与失败阶段。
   - **同 UID 权限边界说明**：上述机制实现的是「默认不递交主工作树 + 封轮前不落讨论区」，而非操作系统级跨 UID 内核强隔离。所有席位与调度器以同一 OS UID 运行时，无读沙箱约束的 CLI 子进程在操作系统权限层面仍可按已知绝对路径直读同 UID 文件；读隔离强度取决于对应 CLI 自身的沙箱能力（如 `agy` 权限白名单、`mcode` Seatbelt 写沙箱）。
 - **讨论区固定落在主工作树**：通过 `dirname(git rev-parse --git-common-dir)`（及 `core.worktree`）定位主工作树根。即使在临时 linked worktree 中开发并销毁分支 worktree，讨论区账本也不会随之丢失。若 `plan` 路径位于 `<prefix>/sessions/plans/...` 下，讨论区对应落在 `<主工作树>/<prefix>/sessions/reviews/<alias>/`；其余路径统一落在 `<主工作树>/sessions/reviews/<alias>/`。
 - **忽略状态检查统一调用 `git check-ignore -q <path>`**：同时覆盖 `.gitignore`、`.git/info/exclude` 与全局忽略配置；未被忽略时仅在 `stderr` 输出提示，不自动改写仓库跟踪文件或 Git 配置。
@@ -181,9 +181,9 @@ review-board open --code --base origin/main --head HEAD
 
 | 席位解析态 | 判定条件 | 参与收敛计数 | 允许结算 |
 | --- | --- | --- | --- |
-| `valid-pass` | 合法结论行「通过」（允许零条意见） | 是 | 是 |
-| `valid-issues` | 合法结论行「请求修改」且含 ≥1 条意见（或非结构化正文保底入账） | 是 | 阻塞项裁决后 |
-| `valid-judgment` | 合法结论行「需人工判断」 | 是 | **否，须先在 `verdict.md` 裁决或标记 `升级站主`** |
+| `valid-pass` | 合法结论行「通过」且不含 `blocker`/`major` 阻塞意见（允许零条意见或仅附非阻塞建议） | 是 | 是 |
+| `valid-issues` | 合法结论行「请求修改」且含 ≥1 条意见（或结论行「通过」但含 `blocker`/`major` 意见，或非结构化正文保底入账） | 是 | 阻塞项裁决后 |
+| `valid-judgment` | 合法结论行「需人工判断」 | 是 | **否，须在 `verdict.md` 填写 `已裁决`/`采纳`/`驳回` 及说明（标记 `升级站主` 表示等待拍板，未改填终局裁决前仍阻塞结算）** |
 | `incomplete` | 超时 / 非零退出 / 空输出 / 缺结论行 / 快照不匹配 / `blocked:egress` / 脱敏隔离 `quarantined` | **否** | 否 |
 
 - **结构化 JSON 转译**：默认 `codex`、`claude` 与 `agy` 席位共用 `assets/agy-review.schema.json` 结构化输出，由收割逻辑统一校验收割端必填字段（顶层 `verdict`、`snapshot`、`findings` 及条目必填字段；生成端 Schema 包含 `summary`，收割解析兼容省略 `summary`）并渲染为标准 Markdown 落盘（其中 `agy` 原始响应经脱敏后留存 `raw.json`，`codex` 与 `claude` 仅落盘转译后的 Markdown、不保留含宿主会话元数据的 `raw.json`）；`mcode`、`dsh` 或显式配置 `"format": "markdown"` 的席位直接解析 Markdown，有正文但未匹配条目头时归入 `valid-issues` 单条保底待裁决项，宁可显式暴露也不静默丢弃。
@@ -286,7 +286,7 @@ CLI 名称仅作为同通道互斥依据（与作者相同 CLI 一律降级为 `
 
 `open` 在构造快照与 `request.md` 时同步执行本地正则隐私扫描，扫描结果持久化写入 `round.json`，`dispatch` 与 `join` 共享同一门禁判定（未通过且未显式豁免时均拒绝放行）：
 
-1. **敏感键值赋值检测**：扫描形如 `(key|secret|token|password|passwd|auth|credential)...[:=]...` 的高熵赋值字面量，避免裸扫十六进制串误杀 Git commit SHA 与文档 `sha256`。
+1. **敏感键值赋值检测**：扫描键名命中 `(api[_-]?key|secret|token|password|passwd|auth[_-]?token|credential)`（支持前后缀组合，不匹配独立的裸 `key` 或 `auth`）且右侧字面量长度 ≥12 的赋值语句，避免裸扫十六进制串误杀 Git commit SHA 与文档 `sha256`。
 2. **元数据与补丁头整行豁免**：按行豁免脚本自身生成的元数据键值行（`snapshot_sha256`、`base_sha`、`head_sha`、`reviewed_head_sha`、`snapshot_id`、`board_id`）、`## 快照:` 契约头、diff `index a..b` 头，以及以 `commit <40-hex>` 或 `From <40-hex>` 开头的 Git 提交标识行（此类整行豁免会跳过该行剩余字符），其余文档与补丁正文逐行扫描。
 3. **网络地址与邮箱检测**：拦截非保留公网 IP 与真实邮箱；豁免回环、RFC 1918 私网、链路本地、RFC 5737 文档示例网段及 `*.example.com`、`*.test`、`*.invalid`、`*.localhost`、`*.local`、`*.example`。
 4. **强特征凭据拦截**：拦截 PEM 私钥块（`-----BEGIN * KEY-----`）、AWS `AKIA...`、GitHub `ghp_`/`gho_`/`ghs_`、Slack `xox[baprs]-`、`sk-...`、`DEPLOY_HOST` 及 `.pem` 密钥路径。
@@ -310,7 +310,7 @@ CLI 名称仅作为同通道互斥依据（与作者相同 CLI 一律降级为 `
 12. **`worktree` 快照零忽略文件泄漏**：未提交工作树快照不包含 `node_modules/`、`.env` 等任何被 Git 忽略的文件。
 13. **二进制补丁字节一致与安全清理**：已跟踪二进制文件修改后快照字节完全一致，`close` 后只读 worktree 干净移除；被 `git worktree lock` 锁定的工作树保留现场不强删。
 14. **继承环境净化**：父进程携带 `RUN_WITH_PROXY_BACKEND` 或 `BASH_ENV` 时，子席位启动前均已剥离。
-15. **快照与在途报告目录隔离**：在途席位可读取 `<snapshot_wt>` 内源码，`<snapshot_wt>` 不包含 `.env` 等被 Git 忽略的文件，席位默认挂载目录不包含主工作树 `<repo_root>`，且封轮前无法从 `<board>/round-NN/reviews/` 或 `logs/` 读到同轮其他席位的报告（无操作系统级读沙箱的同 UID 子进程仍保有 §3 所述的已知绝对路径直读主工作树 `.env` 与仓外目录的实测边界）。
+15. **快照与首次封轮前在途报告目录隔离**：在途席位可读取 `<snapshot_wt>` 内源码，`<snapshot_wt>` 不包含 `.env` 等被 Git 忽略的文件，席位默认挂载目录不包含主工作树 `<repo_root>`，且首次封轮发布前的正常并行评审阶段无法从 `<board>/round-NN/reviews/` 或 `logs/` 读到同轮其他席位的报告（发布至写 `sealed=True` 间的崩溃恢复窗口、同轮 `--retry-failed` 重跑失败席位时已发布报告保留可见，且无操作系统级读沙箱的同 UID 子进程仍保有 §3 所述的已知绝对路径直读主工作树 `.env` 与仓外目录的实测边界）。
 16. **同厂商不计独立票**：`code` 模式仅存在与作者同厂商或同 CLI 席位时，`check` 与 `cr-summary.md` 拒绝判定独立 CR 通过。
 17. **冻结项防重提**：已记入 `deferred.md` 的条目在后续轮次被无新证据重提时，填写 `重复 D1` 可合法放行收敛。
 18. **`auto` 与 `attended` 模式对称性**：相同评审报告下，有意见轮在 `attended` 模式强制等待一次人工 `release` 后方可结算，无意见有效轮直接校验票数收口；过期草稿写入返回 `409`，无原生会话凭 `author_gate_token` 防串轮，中途切 `auto` 保留用户明确决定，历史轮回看在清理 worktree 后仍可读取存档代码片段。
