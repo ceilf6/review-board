@@ -100,9 +100,9 @@ class Round4RegressionTests(unittest.TestCase):
 
     def test_02_board_kind_and_target_mismatch_rejected_and_chinese_plans_distinct(self) -> None:
         """Chinese-named plan docs derive distinct default aliases; reopening a board with mismatched kind or explicit plan target fails."""
-        plan_cn_a = self.repo / "site/sessions/plans/主题切换方案.md"
-        plan_cn_b = self.repo / "site/sessions/plans/权限治理方案.md"
-        plan_cn_a.write_text("# 主题切换\n", encoding="utf-8")
+        plan_cn_a = self.repo / "docs/sessions/plans/输入校验方案.md"
+        plan_cn_b = self.repo / "docs/sessions/plans/权限治理方案.md"
+        plan_cn_a.write_text("# 输入校验\n", encoding="utf-8")
         plan_cn_b.write_text("# 权限治理\n", encoding="utf-8")
 
         oa = json.loads(run_board(["open", str(plan_cn_a), "--author-model", "claude-opus-5-5-high"], state_home=self.state_home, cwd=self.repo).stdout)
@@ -205,7 +205,7 @@ class Round4RegressionTests(unittest.TestCase):
             "fallback_seats": [],
             "seats": {"codex": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(blocker)]}},
         }), encoding="utf-8")
-        o1 = json.loads(run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "j-guard", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_r1)], state_home=self.state_home, cwd=self.repo).stdout)
+        o1 = json.loads(run_board(["open", "docs/sessions/plans/input-validation.md", "--id", "j-guard", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_r1)], state_home=self.state_home, cwd=self.repo).stdout)
         bid = o1["board_id"]
         bdir = Path(o1["board_dir"])
         run_board(["dispatch", bid, "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
@@ -227,7 +227,7 @@ class Round4RegressionTests(unittest.TestCase):
             "fallback_seats": [],
             "seats": {"codex": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(judger)]}},
         }), encoding="utf-8")
-        run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "j-guard", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_r2)], state_home=self.state_home, cwd=self.repo)
+        run_board(["open", "docs/sessions/plans/input-validation.md", "--id", "j-guard", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_r2)], state_home=self.state_home, cwd=self.repo)
         run_board(["dispatch", bid, "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
         run_board(["collect", bid], state_home=self.state_home, cwd=self.repo)
         vf2 = bdir / "round-02/verdict.md"
@@ -256,7 +256,7 @@ class Round4RegressionTests(unittest.TestCase):
         }), encoding="utf-8")
 
         o = json.loads(run_board(
-            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "crash-rec", "--expect", "1", "--author-cli", "codex", "--author-session", "th-1", "--author-model", "gpt-6.3-astra", "--reviewers-config", str(cfg)],
+            ["open", "docs/sessions/plans/input-validation.md", "--id", "crash-rec", "--expect", "1", "--author-cli", "codex", "--author-session", "th-1", "--author-model", "gpt-6.3-astra", "--reviewers-config", str(cfg)],
             state_home=self.state_home,
             cwd=self.repo,
         ).stdout)
@@ -353,7 +353,7 @@ class Round4RegressionTests(unittest.TestCase):
             }), encoding="utf-8")
 
             o = json.loads(run_board(
-                ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "pid-guard", "--author-cli", "codex", "--author-session", "th-bf", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)],
+                ["open", "docs/sessions/plans/input-validation.md", "--id", "pid-guard", "--author-cli", "codex", "--author-session", "th-bf", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)],
                 state_home=self.state_home,
                 cwd=self.repo,
             ).stdout)
@@ -412,7 +412,7 @@ class Round4RegressionTests(unittest.TestCase):
             "seats": {"codex": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(stubborn)]}},
         }), encoding="utf-8")
         o_st = json.loads(run_board(
-            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "stubborn-b", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_stub)],
+            ["open", "docs/sessions/plans/input-validation.md", "--id", "stubborn-b", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_stub)],
             state_home=self.state_home,
             cwd=self.repo,
         ).stdout)
@@ -457,7 +457,7 @@ class Round4RegressionTests(unittest.TestCase):
                 "dsh": {"kind": "command", "model": "deepseek-flash", "egress": "none", "argv": [sys.executable, str(fb_passer)]},
             },
         }), encoding="utf-8")
-        o_done = json.loads(run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "noisy-ok", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_done)], state_home=self.state_home, cwd=self.repo).stdout)
+        o_done = json.loads(run_board(["open", "docs/sessions/plans/input-validation.md", "--id", "noisy-ok", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_done)], state_home=self.state_home, cwd=self.repo).stdout)
         d_done = json.loads(run_board(["dispatch", o_done["board_id"], "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo).stdout)
         self.assertEqual(len(d_done["seats"]), 1)
         self.assertFalse(fb_marker.exists())
@@ -474,7 +474,7 @@ class Round4RegressionTests(unittest.TestCase):
             },
         }), encoding="utf-8")
         for mode_args, alias in (
-            (["site/sessions/plans/2026-11-28-theme-switching.md"], "launch-fb-plan"),
+            (["docs/sessions/plans/input-validation.md"], "launch-fb-plan"),
             (["--code", "--base", "main", "--head", "HEAD"], "launch-fb-code"),
         ):
             o_m = json.loads(run_board(["open", *mode_args, "--id", alias, "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_missing)], state_home=self.state_home, cwd=self.repo).stdout)

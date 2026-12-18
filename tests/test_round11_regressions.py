@@ -97,7 +97,7 @@ class Round11RegressionTests(unittest.TestCase):
         }), encoding="utf-8")
 
         op = json.loads(run_board(
-            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "done-late-guard", "--author-model", "claude-opus-5-5-high", "--seats", "s1", "--expect", "1", "--reviewers-config", str(cfg)],
+            ["open", "docs/sessions/plans/input-validation.md", "--id", "done-late-guard", "--author-model", "claude-opus-5-5-high", "--seats", "s1", "--expect", "1", "--reviewers-config", str(cfg)],
             state_home=self.state_home,
             cwd=self.repo,
         ).stdout)
@@ -152,7 +152,7 @@ class Round11RegressionTests(unittest.TestCase):
         }), encoding="utf-8")
 
         op = json.loads(run_board(
-            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "multiline-verdict", "--author-model", "claude-opus-5-5-high", "--seats", "s1", "--reviewers-config", str(cfg)],
+            ["open", "docs/sessions/plans/input-validation.md", "--id", "multiline-verdict", "--author-model", "claude-opus-5-5-high", "--seats", "s1", "--reviewers-config", str(cfg)],
             state_home=self.state_home,
             cwd=self.repo,
         ).stdout)
@@ -231,7 +231,7 @@ class Round11RegressionTests(unittest.TestCase):
         }), encoding="utf-8")
 
         op = json.loads(run_board(
-            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "retry-stage-clean", "--author-model", "claude-opus-5-5-high", "--seats", "s1", "--reviewers-config", str(cfg)],
+            ["open", "docs/sessions/plans/input-validation.md", "--id", "retry-stage-clean", "--author-model", "claude-opus-5-5-high", "--seats", "s1", "--reviewers-config", str(cfg)],
             state_home=self.state_home,
             cwd=self.repo,
         ).stdout)

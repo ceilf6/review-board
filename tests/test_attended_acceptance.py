@@ -85,7 +85,7 @@ print({joined_md!r})
 """,
         )
         cfg = self._make_cfg()
-        plan = "site/sessions/plans/2026-11-28-theme-switching.md"
+        plan = "docs/sessions/plans/input-validation.md"
 
         # 1) Unattended (`auto`) settles directly without waiting; all 3 kept minors enter backlog.md
         op_auto = self.cli("open", plan, "--id", "cmp-minor-auto", "--wakeup", "wait", "--reviewers-config", str(cfg))
@@ -143,7 +143,7 @@ print({joined_md!r})
 
         # User confirms -> author releases, updates plan doc for minor R1, fills explanations, settles without forced extra round!
         self.cli("release", bid_h, "--round", "1", "--draft-version", str(v_saved), "--analysis-version", "1")
-        (self.repo / plan).write_text("# Theme Plan\n\n## §1 Overview\nRefined wording per R1.\n", encoding="utf-8")
+        (self.repo / plan).write_text("# Input Validation Plan\n\n## §1 Overview\nRefined wording per R1.\n", encoding="utf-8")
         vpath_h = bdir_h / "round-01/verdict.md"
         vpath_h.write_text(
             vpath_h.read_text(encoding="utf-8").replace("- 说明: 待填写", "- 说明: §1 已按确认结果处理"),
@@ -167,7 +167,7 @@ print({joined_md!r})
     def test_02_side_by_side_zero_findings_and_all_failed_seats(self) -> None:
         """Neither mode waits when there are zero findings; all-failed seats remain incomplete in both modes."""
         cfg = self._make_cfg()
-        plan = "site/sessions/plans/2026-11-28-theme-switching.md"
+        plan = "docs/sessions/plans/input-validation.md"
 
         # A) Zero findings -> neither waits
         write_fake_reviewer_script(
@@ -295,7 +295,7 @@ print(f'## 结论: 通过\n## 快照: {snap}\n### [R1] 小提示\n- 严重度: m
     def test_04_side_by_side_max_rounds_cap(self) -> None:
         """Both `auto` and `attended` enforce `--max-rounds` cap identically after round resolution."""
         cfg = self._make_cfg()
-        plan = "site/sessions/plans/2026-11-28-theme-switching.md"
+        plan = "docs/sessions/plans/input-validation.md"
         write_fake_reviewer_script(
             self.reviewer_py,
             r"""
@@ -342,7 +342,7 @@ print(f'## 结论: 请求修改\n## 快照: {snap}\n### [R1] 阻塞缺陷\n- 严
     def test_05_sessionless_mode_switch_stale_page_round_history_and_port_fallback_recovery(self) -> None:
         """End-to-end sessionless attended -> stale page 409 -> switch auto preserving choice -> round 1 history & port recovery."""
         cfg = self._make_cfg()
-        plan = "site/sessions/plans/2026-11-28-theme-switching.md"
+        plan = "docs/sessions/plans/input-validation.md"
         write_fake_reviewer_script(
             self.reviewer_py,
             r"""

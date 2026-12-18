@@ -41,10 +41,10 @@ rb() {
 
 - **评审方案文档（`plan` 模式）**：
   ```bash
-  rb open site/sessions/plans/2026-11-28-theme-switching.md \
+  rb open docs/plans/input-validation.md \
     --author-cli claude \
     --author-model claude-opus-5-5 \
-    --out-of-scope "IE/旧版 Safari;离线态"
+    --out-of-scope "批量导入接口;旧版兼容层"
   # 用户明确要求把关时追加 --attended
   ```
   - 若工作区有尚未 commit 但方案依赖核对的源码改动，追加 `--snapshot worktree`。

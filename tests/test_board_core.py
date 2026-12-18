@@ -23,18 +23,18 @@ def init_temp_git_repo(root: Path) -> None:
     root.mkdir(parents=True, exist_ok=True)
     subprocess.run(["git", "init", "-b", "main", str(root)], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     subprocess.run(["git", "-C", str(root), "config", "user.name", "Test Bot"], check=True)
-    subprocess.run(["git", "-C", str(root), "config", "user.email", "bot@example.com"], check=True)
+    subprocess.run(["git", "-C", str(root), "config", "user.email", "bot@example.invalid"], check=True)
     (root / "src").mkdir(parents=True, exist_ok=True)
     (root / "src/app.py").write_text("def add(a: int, b: int) -> int:\n    return a + b\n", encoding="utf-8")
-    (root / "site/sessions/plans").mkdir(parents=True, exist_ok=True)
-    (root / "site/sessions/plans/2026-11-28-theme-switching.md").write_text(
-        "# Theme Plan\n\n## §1 Overview\nUse `--accent` token in `src/app.py`.\n",
+    (root / "docs/sessions/plans").mkdir(parents=True, exist_ok=True)
+    (root / "docs/sessions/plans/input-validation.md").write_text(
+        "# Input Validation Plan\n\n## §1 Overview\nValidate integer bounds in `src/app.py`.\n",
         encoding="utf-8",
     )
     (root / ".gitignore").write_text("node_modules/\n.env\n", encoding="utf-8")
     exclude = root / ".git/info/exclude"
     exclude.parent.mkdir(parents=True, exist_ok=True)
-    exclude.write_text("site/sessions/\nsessions/\n", encoding="utf-8")
+    exclude.write_text("docs/sessions/\nsessions/\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(root), "add", "."], check=True)
     subprocess.run(["git", "-C", str(root), "commit", "-m", "initial commit"], check=True, stdout=subprocess.PIPE)
 
@@ -103,7 +103,7 @@ class ReviewBoardCoreAcceptanceTests(unittest.TestCase):
         r_open = run_board(
             [
                 "open",
-                "site/sessions/plans/2026-11-28-theme-switching.md",
+                "docs/sessions/plans/input-validation.md",
                 "--author-cli", "claude",
                 "--author-model", "claude-opus-5-5-high",
                 "--reviewers-config", str(cfg_file),
@@ -155,7 +155,7 @@ print(f"## 结论: 通过\\n## 快照: {snap}\\n")
         }), encoding="utf-8")
 
         for idx in range(5):
-            plan_p = self.repo / f"site/sessions/plans/race-{idx}.md"
+            plan_p = self.repo / f"docs/sessions/plans/race-{idx}.md"
             plan_p.write_text(f"# Race {idx}\n", encoding="utf-8")
             r_open = run_board(
                 ["open", str(plan_p), "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_file)],
@@ -287,7 +287,7 @@ print(f"## 结论: 请求修改\\n## 快照: {snap}\\n\\n### [R1] 缺少边界�
             "seats": {"codex": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(passer)]}},
         }), encoding="utf-8")
 
-        o1 = json.loads(run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg), "--expect", "1", "--timeout", "1"], state_home=self.state_home, cwd=self.repo).stdout)
+        o1 = json.loads(run_board(["open", "docs/sessions/plans/input-validation.md", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg), "--expect", "1", "--timeout", "1"], state_home=self.state_home, cwd=self.repo).stdout)
         bid = o1["board_id"]
         bdir = Path(o1["board_dir"])
 
@@ -303,7 +303,7 @@ print(f"## 结论: 请求修改\\n## 快照: {snap}\\n\\n### [R1] 缺少边界�
         self.assertEqual(run_board(["close", bid], state_home=self.state_home, cwd=self.repo).returncode, 0)
 
         # Round 2 is now open!
-        o2 = json.loads(run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)], state_home=self.state_home, cwd=self.repo).stdout)
+        o2 = json.loads(run_board(["open", "docs/sessions/plans/input-validation.md", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)], state_home=self.state_home, cwd=self.repo).stdout)
         self.assertEqual(o2["round"], 2)
 
         # B submits using its Round 1 ticket!
@@ -342,7 +342,7 @@ print(f"## 结论: 请求修改\\n## 快照: {snap}\\n\\n### [R1] 极端旧浏�
             "seats": {"codex": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(reviewer)]}},
         }), encoding="utf-8")
 
-        o = json.loads(run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)], state_home=self.state_home, cwd=self.repo).stdout)
+        o = json.loads(run_board(["open", "docs/sessions/plans/input-validation.md", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)], state_home=self.state_home, cwd=self.repo).stdout)
         bid = o["board_id"]
         bdir = Path(o["board_dir"])
         run_board(["dispatch", bid, "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
@@ -389,16 +389,16 @@ print(f"## 结论: 请求修改\\n## 快照: {snap}\\n\\n### [R1] 极端旧浏�
 
     def test_08_privacy_gate_allows_shas_and_blocks_deploy_host_on_open_dispatch_join(self) -> None:
         """§11.8: 正常 SHA/回环/示例邮箱通过扫描；含 DEPLOY_HOST=<IP> 时 open、dispatch、join 全部拦截。"""
-        safe_plan = self.repo / "site/sessions/plans/safe-plan.md"
+        safe_plan = self.repo / "docs/sessions/plans/safe-plan.md"
         safe_plan.write_text(
             "# Safe Plan\nCommit `636c8e79c497ed1d731243d226e417b50823b80b`, sha256 `9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08`, "
-            "dev `127.0.0.1:8000`, doc IP `192.0.2.10`, test mail `alice@example.com`.\n",
+            "dev `127.0.0.1:8000`, doc IP `192.0.2.10`, test mail `alice@example.invalid`.\n",
             encoding="utf-8",
         )
         ok_open = run_board(["open", str(safe_plan), "--author-model", "claude-opus-5-5-high"], state_home=self.state_home, cwd=self.repo)
         self.assertEqual(ok_open.returncode, 0, ok_open.stderr)
 
-        leaky_plan = self.repo / "site/sessions/plans/leaky-plan.md"
+        leaky_plan = self.repo / "docs/sessions/plans/leaky-plan.md"
         # Construct non-exempt benchmarking IP literal dynamically for scanner test
         leaky_plan.write_text("# Leaky\nDEPLOY_" + "HOST=" + "198.18" + ".0.42\n", encoding="utf-8")
         bad_open = run_board(["open", str(leaky_plan), "--id", "leaky-board", "--author-model", "claude-opus-5-5-high"], state_home=self.state_home, cwd=self.repo)
@@ -434,7 +434,7 @@ print(f"## 结论: 请求修改\\n## 快照: {snap}\\n\\n### [R1] 极端旧浏�
             },
         }), encoding="utf-8")
 
-        o = json.loads(run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)], state_home=self.state_home, cwd=self.repo).stdout)
+        o = json.loads(run_board(["open", "docs/sessions/plans/input-validation.md", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)], state_home=self.state_home, cwd=self.repo).stdout)
         bid = o["board_id"]
         bdir = Path(o["board_dir"])
         run_board(["dispatch", bid, "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
@@ -496,7 +496,7 @@ print(json.dumps(env, ensure_ascii=False))
             },
         }), encoding="utf-8")
 
-        o = json.loads(run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)], state_home=self.state_home, cwd=self.repo).stdout)
+        o = json.loads(run_board(["open", "docs/sessions/plans/input-validation.md", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)], state_home=self.state_home, cwd=self.repo).stdout)
         bid = o["board_id"]
         bdir = Path(o["board_dir"])
         run_board(["dispatch", bid, "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
@@ -671,7 +671,7 @@ print("\\n".join(lines))
         }), encoding="utf-8")
 
         # Round 1: mark item as 不触达 -> freezes as D1
-        o1 = json.loads(run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg1)], state_home=self.state_home, cwd=self.repo).stdout)
+        o1 = json.loads(run_board(["open", "docs/sessions/plans/input-validation.md", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg1)], state_home=self.state_home, cwd=self.repo).stdout)
         bid = o1["board_id"]
         bdir = Path(o1["board_dir"])
         run_board(["dispatch", bid, "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
@@ -688,7 +688,7 @@ print("\\n".join(lines))
         self.assertIn("### [D1]", (bdir / "deferred.md").read_text(encoding="utf-8"))
 
         # Round 2: 6 minor items before [R9] blocker rewording D1
-        run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg2)], state_home=self.state_home, cwd=self.repo)
+        run_board(["open", "docs/sessions/plans/input-validation.md", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg2)], state_home=self.state_home, cwd=self.repo)
         run_board(["dispatch", bid, "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
         col2 = json.loads(run_board(["collect", bid], state_home=self.state_home, cwd=self.repo).stdout)
 

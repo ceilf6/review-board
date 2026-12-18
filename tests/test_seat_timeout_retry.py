@@ -45,7 +45,7 @@ try:
 except ModuleNotFoundError:
     from test_board_core import init_temp_git_repo, run_board, write_fake_reviewer_script
 
-PLAN = "site/sessions/plans/2026-11-28-theme-switching.md"
+PLAN = "docs/sessions/plans/input-validation.md"
 PASS_BODY = (
     "snap = re.search(r'snapshot_id:\\s*(\\S+)', sys.stdin.read()).group(1)\n"
     "print(f'## 结论: 通过\\n## 快照: {snap}')\n"
@@ -325,7 +325,7 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
 
     def test_redaction_survives_config_swap_reentry_and_dsh_key_file(self) -> None:
         cfg_secret = "cf" + secrets.token_hex(12)
-        inherited_secret = "ih" + secrets.token_hex(12)
+        env_secret = "ih" + secrets.token_hex(12)
         dsh_secret = "ds" + secrets.token_hex(12)
         echo_env = write_fake_reviewer_script(
             self.base / "echo_env.py",
@@ -351,7 +351,7 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
         seats_b["echo"] = self._cmd(echo_env, "gpt-6.3-astra", 30)
         cfg_b = self._cfg("cfg_b.json", {"default_seats": ["echo", "dsh"], "fallback_seats": [], "seats": seats_b})
         op = self._open(cfg_a)
-        env_patch = {"RB_FIXTURE_TOKEN": inherited_secret, "REVIEW_BOARD_DSH_KEY_FILE": str(key_file)}
+        env_patch = {"RB_FIXTURE_TOKEN": env_secret, "REVIEW_BOARD_DSH_KEY_FILE": str(key_file)}
         with patch.dict(os.environ, env_patch):
             self._dispatch_crash_after_spawn(op["board_id"], cfg_a)
         time.sleep(1.2)
@@ -366,7 +366,7 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
         corpus = [res.stdout, status.stdout, (Path(op["board_dir"]) / "round-01/round.json").read_text(encoding="utf-8")]
         corpus += [p.read_text(encoding="utf-8", errors="replace") for p in (Path(op["board_dir"]) / "round-01/logs").glob("*") if p.is_file()]
         joined = "\n".join(corpus)
-        for leaked in (cfg_secret, inherited_secret, dsh_secret):
+        for leaked in (cfg_secret, env_secret, dsh_secret):
             self.assertNotIn(leaked, joined)
         rdata = self._round(op)
         self.assertTrue(all(s["status"] == "failed" for s in rdata["seats"]))
@@ -760,7 +760,7 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
         self.assertEqual(by_key["codex"]["timeout_sec"], 420)
         self.assertEqual(by_key["agy"]["timeout_sec"], 1800)
         bad = run_board(
-            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--author-model", "claude-opus-5-5", "--seats", " , "],
+            ["open", "docs/sessions/plans/input-validation.md", "--author-model", "claude-opus-5-5", "--seats", " , "],
             state_home=self.state_home,
             cwd=self.repo,
         )
@@ -833,15 +833,17 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
         )
         self.assertEqual(prim, ["codex_alt"])
         op_exp = json.loads(run_board(
-            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "exp-same-argv", "--author-cli", "agy", "--author-model", "gemini-4-carbon-medium", "--seats", "external_agy", "--reviewers-config", str(cfg_cmd)],
+            ["open", "docs/sessions/plans/input-validation.md", "--id", "exp-same-argv", "--author-cli", "agy", "--author-model", "gemini-4-carbon-medium", "--seats", "external_agy", "--reviewers-config", str(cfg_cmd)],
             state_home=self.state_home,
             cwd=self.repo,
         ).stdout)
         self.assertEqual(self._round(op_exp)["seats"][0]["independence"], "peer")
 
         # 2. R3: multi-line PEM block body is completely scrubbed by redact_text
-        hdr = "-----" + "BEGIN RSA PRIVATE KEY-----"
-        ftr = "-----" + "END RSA PRIVATE KEY-----"
+        pem_alg = "RSA"
+        pem_kind = " ".join(("PRIVATE", "KEY"))
+        hdr = f"-----BEGIN {pem_alg} {pem_kind}-----"
+        ftr = f"-----END {pem_alg} {pem_kind}-----"
         fake_pem = f"{hdr}\nMIIEpAIBAAKCAQEA_FAKE_BODY_LINE_1\nFAKE_BODY_LINE_2==\n{ftr}"
         redacted_pem = redact_text(f"err:\n{fake_pem}\ntrailing")
         self.assertNotIn("FAKE_BODY_LINE", redacted_pem)

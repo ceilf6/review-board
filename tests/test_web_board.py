@@ -110,7 +110,7 @@ print({items_md!r})
     def test_01_open_starts_and_reuses_loopback_server_in_both_modes_without_leaking_secrets(self) -> None:
         op1 = self.cli(
             "open",
-            "site/sessions/plans/2026-11-28-theme-switching.md",
+            "docs/sessions/plans/input-validation.md",
             "--id",
             "auto-web",
             "--author-cli",
@@ -131,7 +131,7 @@ print({items_md!r})
         # Second board (sessionless attended with gate token) reuses exact same server port
         op2 = self.cli(
             "open",
-            "site/sessions/plans/2026-11-28-theme-switching.md",
+            "docs/sessions/plans/input-validation.md",
             "--id",
             "attended-web",
             "--author-cli",
@@ -185,7 +185,7 @@ print({items_md!r})
     def test_02_security_boundaries_host_origin_custom_header_and_no_release_or_file_endpoints(self) -> None:
         op = self.cli(
             "open",
-            "site/sessions/plans/2026-11-28-theme-switching.md",
+            "docs/sessions/plans/input-validation.md",
             "--id",
             "sec-web",
             "--attended",
@@ -300,7 +300,7 @@ print({items_md!r})
     def test_03_draft_post_shares_state_with_cli_and_rejects_stale_or_frozen_writes(self) -> None:
         op = self.cli(
             "open",
-            "site/sessions/plans/2026-11-28-theme-switching.md",
+            "docs/sessions/plans/input-validation.md",
             "--id",
             "draft-sync",
             "--attended",
@@ -401,7 +401,7 @@ print({items_md!r})
     def test_04_historical_rounds_readonly_and_preserve_snippets_after_worktree_cleanup(self) -> None:
         op_r1 = self.cli(
             "open",
-            "site/sessions/plans/2026-11-28-theme-switching.md",
+            "docs/sessions/plans/input-validation.md",
             "--id",
             "hist-web",
             "--attended",
@@ -456,7 +456,7 @@ print(f'## 结论: 通过\n## 快照: {snap}')
         )
         self.cli(
             "open",
-            "site/sessions/plans/2026-11-28-theme-switching.md",
+            "docs/sessions/plans/input-validation.md",
             "--id",
             "hist-web",
             "--wakeup",
@@ -479,7 +479,7 @@ print(f'## 结论: 通过\n## 快照: {snap}')
         self.assertEqual(r1["round"], 1)
         self.assertTrue(r1["closed"])
         self.assertFalse(r1["editable"])
-        self.assertIn("Theme Plan", r1["target"]["content"])
+        self.assertIn("Input Validation Plan", r1["target"]["content"])
         self.assertIn("def add(a: int, b: int)", r1["cards"][0]["snippets"][0]["content"])
         self.assertEqual(r1["cards"][0]["items"][0]["note"], "第一轮用户备注")
         self.assertEqual(r1["cards"][0]["items"][0]["final_verdict"]["decision"], "采纳")
@@ -497,7 +497,7 @@ print(f'## 结论: 通过\n## 快照: {snap}')
         idle_env = {"REVIEW_BOARD_WEB_IDLE_SEC": "1.2"}
         op = self.cli(
             "open",
-            "site/sessions/plans/2026-11-28-theme-switching.md",
+            "docs/sessions/plans/input-validation.md",
             "--id",
             "idle-web",
             "--attended",
@@ -543,7 +543,7 @@ print(f'## 结论: 通过\n## 快照: {snap}')
         # Reopening Round 2 reuses `preferred_port` (port1) and recovers Round 1 data!
         op_r2 = self.cli(
             "open",
-            "site/sessions/plans/2026-11-28-theme-switching.md",
+            "docs/sessions/plans/input-validation.md",
             "--id",
             "idle-web",
             "--wakeup",
@@ -584,7 +584,7 @@ print(f'## 结论: 通过\n## 快照: {snap}\n### [R1] 小建议\n- 严重度: m
         # Auto mode succeeds completely when web server is unavailable
         op_a = self.cli(
             "open",
-            "site/sessions/plans/2026-11-28-theme-switching.md",
+            "docs/sessions/plans/input-validation.md",
             "--id",
             "degraded-auto",
             "--wakeup",
@@ -602,7 +602,7 @@ print(f'## 结论: 通过\n## 快照: {snap}\n### [R1] 小建议\n- 严重度: m
         # Attended mode proceeds cleanly via chat/CLI when web server is unavailable
         op_h = self.cli(
             "open",
-            "site/sessions/plans/2026-11-28-theme-switching.md",
+            "docs/sessions/plans/input-validation.md",
             "--id",
             "degraded-attended",
             "--attended",
@@ -636,7 +636,7 @@ print(f'## 结论: 通过\n## 快照: {snap}\n### [R1] 小建议\n- 严重度: m
     def test_07_mixed_optional_first_group_projection_and_code_fingerprint_reload(self) -> None:
         op = self.cli(
             "open",
-            "site/sessions/plans/2026-11-28-theme-switching.md",
+            "docs/sessions/plans/input-validation.md",
             "--id",
             "mixed-group-web",
             "--attended",
@@ -736,11 +736,11 @@ print(f'## 结论: 通过\n## 快照: {snap}\n### [R1] 小建议\n- 严重度: m
             encoding="utf-8",
         )
         self.cli("close", bid)
-        secret_plan = self.repo / "site/sessions/plans/2026-11-28-theme-switching.md"
+        secret_plan = self.repo / "docs/sessions/plans/input-validation.md"
         secret_plan.write_text("# Plan\nDEPLOY_" + "HOST=" + "198.18" + ".0.42\n", encoding="utf-8")
         self.cli(
             "open",
-            "site/sessions/plans/2026-11-28-theme-switching.md",
+            "docs/sessions/plans/input-validation.md",
             "--id",
             "mixed-group-web",
             "--wakeup",

@@ -137,7 +137,7 @@ class StructuredSchemaReviewTests(unittest.TestCase):
 
             board = cli(
                 "open",
-                "site/sessions/plans/2026-11-28-theme-switching.md",
+                "docs/sessions/plans/input-validation.md",
                 "--author-model",
                 "gemini-4-carbon-high",
                 "--reviewers-config",
@@ -186,7 +186,7 @@ class StructuredSchemaReviewTests(unittest.TestCase):
 
             board = json.loads(run_board([
                 "open",
-                "site/sessions/plans/2026-11-28-theme-switching.md",
+                "docs/sessions/plans/input-validation.md",
                 "--author-model",
                 "gpt-6",
                 "--reviewers-config",

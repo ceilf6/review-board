@@ -46,7 +46,7 @@ print(f'## 结论: 通过\n## 快照: {snap}')
         return json.loads(result.stdout) if rc == 0 else None
 
     def start(self, *args):
-        info = self.cli("open", "site/sessions/plans/2026-11-28-theme-switching.md",
+        info = self.cli("open", "docs/sessions/plans/input-validation.md",
                         "--author-cli", "codex", "--author-model", "gpt-6", "--id", "demo",
                         "--reviewers-config", str(self.config), *args)
         self.bid = info["board_id"]

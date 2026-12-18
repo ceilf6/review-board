@@ -136,7 +136,7 @@ class Round10RegressionTests(unittest.TestCase):
         }), encoding="utf-8")
 
         op = json.loads(run_board(
-            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "wake-retry", "--author-cli", "codex", "--author-session", "th-retry-1", "--author-model", "gpt-6.3-astra", "--seats", "codex_s", "--reviewers-config", str(cfg)],
+            ["open", "docs/sessions/plans/input-validation.md", "--id", "wake-retry", "--author-cli", "codex", "--author-session", "th-retry-1", "--author-model", "gpt-6.3-astra", "--seats", "codex_s", "--reviewers-config", str(cfg)],
             state_home=self.state_home,
             cwd=self.repo,
         ).stdout)
@@ -174,7 +174,7 @@ class Round10RegressionTests(unittest.TestCase):
         }), encoding="utf-8")
 
         op1 = json.loads(run_board(
-            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "late-ingest-guard", "--author-model", "claude-opus-5-5-high", "--seats", "s1", "--reviewers-config", str(cfg)],
+            ["open", "docs/sessions/plans/input-validation.md", "--id", "late-ingest-guard", "--author-model", "claude-opus-5-5-high", "--seats", "s1", "--reviewers-config", str(cfg)],
             state_home=self.state_home,
             cwd=self.repo,
         ).stdout)
@@ -212,7 +212,7 @@ class Round10RegressionTests(unittest.TestCase):
         self.assertEqual(run_board(["close", bid], state_home=self.state_home, cwd=self.repo).returncode, 0)
 
         op2 = json.loads(run_board(
-            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "late-ingest-guard", "--author-model", "claude-opus-5-5-high", "--seats", "s1", "--reviewers-config", str(cfg)],
+            ["open", "docs/sessions/plans/input-validation.md", "--id", "late-ingest-guard", "--author-model", "claude-opus-5-5-high", "--seats", "s1", "--reviewers-config", str(cfg)],
             state_home=self.state_home,
             cwd=self.repo,
         ).stdout)

@@ -20,7 +20,7 @@ class AttendedSecurityTests(AttendedTestMixin, unittest.TestCase):
         # 1) `release` on an `auto` round must fail with rc=2
         op_auto = self.cli(
             "open",
-            "site/sessions/plans/2026-11-28-theme-switching.md",
+            "docs/sessions/plans/input-validation.md",
             "--id",
             "auto-rel-guard",
             "--author-cli",
@@ -95,7 +95,7 @@ class AttendedSecurityTests(AttendedTestMixin, unittest.TestCase):
         )
         op_notok = self.cli(
             "open",
-            "site/sessions/plans/2026-11-28-theme-switching.md",
+            "docs/sessions/plans/input-validation.md",
             "--id",
             "tok-hijack-guard",
             "--author-cli",
@@ -127,7 +127,7 @@ class AttendedSecurityTests(AttendedTestMixin, unittest.TestCase):
         # Foreign session cannot inject itself via inherited-attended `open` on a gate-token board
         self.cli(
             "open",
-            "site/sessions/plans/2026-11-28-theme-switching.md",
+            "docs/sessions/plans/input-validation.md",
             "--id",
             "tok-hijack-guard",
             "--wakeup",
@@ -140,7 +140,7 @@ class AttendedSecurityTests(AttendedTestMixin, unittest.TestCase):
 
         self.cli(
             "open",
-            "site/sessions/plans/2026-11-28-theme-switching.md",
+            "docs/sessions/plans/input-validation.md",
             "--id",
             "tok-hijack-guard",
             "--decision-mode",
@@ -154,7 +154,7 @@ class AttendedSecurityTests(AttendedTestMixin, unittest.TestCase):
         )
         self.cli(
             "open",
-            "site/sessions/plans/2026-11-28-theme-switching.md",
+            "docs/sessions/plans/input-validation.md",
             "--id",
             "tok-hijack-guard",
             "--decision-mode",
@@ -170,7 +170,7 @@ class AttendedSecurityTests(AttendedTestMixin, unittest.TestCase):
         )
         op_r2_auto = self.cli(
             "open",
-            "site/sessions/plans/2026-11-28-theme-switching.md",
+            "docs/sessions/plans/input-validation.md",
             "--id",
             "tok-hijack-guard",
             "--decision-mode",
@@ -339,7 +339,7 @@ class AttendedSecurityTests(AttendedTestMixin, unittest.TestCase):
         )
         op_gt = self.cli(
             "open",
-            "site/sessions/plans/2026-11-28-theme-switching.md",
+            "docs/sessions/plans/input-validation.md",
             "--id",
             "two-step-downgrade-guard",
             "--author-cli",
@@ -382,7 +382,7 @@ class AttendedSecurityTests(AttendedTestMixin, unittest.TestCase):
         # Unauthenticated round-2 `open` (even without `--decision-mode auto`) must fail (rc=2) so two-step downgrade is blocked!
         self.cli(
             "open",
-            "site/sessions/plans/2026-11-28-theme-switching.md",
+            "docs/sessions/plans/input-validation.md",
             "--id",
             "two-step-downgrade-guard",
             "--wakeup",
@@ -395,7 +395,7 @@ class AttendedSecurityTests(AttendedTestMixin, unittest.TestCase):
         # Authorized round-2 `open --gate-token <tok_r1>` succeeds and issues fresh round-2 token
         op_gt_r2 = self.cli(
             "open",
-            "site/sessions/plans/2026-11-28-theme-switching.md",
+            "docs/sessions/plans/input-validation.md",
             "--id",
             "two-step-downgrade-guard",
             "--gate-token",
@@ -458,7 +458,7 @@ class AttendedSecurityTests(AttendedTestMixin, unittest.TestCase):
         self.cli("close", bid, rc=0)
 
         # 2) r04-R2(a): Sessionless `open --attended` aborted by privacy scan can recover and reopen once privacy hit is fixed!
-        plan_file = self.repo / "site/sessions/plans/privacy-reopen.md"
+        plan_file = self.repo / "docs/sessions/plans/privacy-reopen.md"
         fake_gh_tok = "ghp_" + ("A" * 36)
         plan_file.write_text(f"# Plan\nToken: {fake_gh_tok}\n", encoding="utf-8")
         self.cli(
