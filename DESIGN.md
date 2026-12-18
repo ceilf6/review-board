@@ -102,7 +102,7 @@ review-board open --code --base origin/main --head HEAD --author-cli agy --autho
 
 - **评审器视野隔离（仅暴露 `input/` + 仓外只读快照 + 封轮前仓外暂存）**：
   - 无头席位仅挂载 `<round_dir>/input` 与仓外只读 `<snapshot_wt>`，绝不把主工作树根 `<repo_root>` 或整个 `<round_dir>` 传给 `--add-dir` / `-C`。
-  - 在途无头与交互式评审产物在首次封轮发布前均暂存于仓外随机目录 `~/.review-board/inflight/<board_id>/round-NN/<seat>-<nonce>/`，到达全员终态或窗口截止时先原子发布至 `<board>/round-NN/reviews/` 与 `logs/` 再持久化 `sealed=True`（若在发布后写 `sealed=True` 前发生崩溃恢复，或执行 `--retry-failed` 同轮仅重跑失败席位，已发布的既有席位报告会保留在 `reviews/` 中）；完整出口校验日志（可能含真实出口 IP）始终存放在仓外 `~/.review-board/egress/<board_id>/round-NN/`，讨论区仅记录布尔校验状态与失败阶段。
+  - 在途无头与交互式评审产物在首次封轮发布前均暂存于仓外随机目录 `~/.review-board/inflight/<board_id>/round-NN/<seat>-<nonce>/`，到达全员终态或窗口截止时先原子发布至 `<board>/round-NN/reviews/` 与 `logs/` 再持久化 `sealed=True`（若单席位失败触发自动重试会将旧失败尝试产物提前脱敏归档至 `logs/`，若在发布后写 `sealed=True` 前发生崩溃恢复或执行 `--retry-failed` 同轮仅重跑失败席位，已发布的既有席位报告仍保留在 `reviews/` 中）；完整出口校验日志（可能含真实出口 IP）始终存放在仓外 `~/.review-board/egress/<board_id>/round-NN/`，讨论区仅记录布尔校验状态与失败阶段。
   - **同 UID 权限边界说明**：上述机制实现的是「默认不递交主工作树 + 封轮前不落讨论区」，而非操作系统级跨 UID 内核强隔离。所有席位与调度器以同一 OS UID 运行时，无读沙箱约束的 CLI 子进程在操作系统权限层面仍可按已知绝对路径直读同 UID 文件；读隔离强度取决于对应 CLI 自身的沙箱能力（如 `agy` 权限白名单、`mcode` Seatbelt 写沙箱）。
 - **讨论区固定落在主工作树**：通过 `dirname(git rev-parse --git-common-dir)`（及 `core.worktree`）定位主工作树根。即使在临时 linked worktree 中开发并销毁分支 worktree，讨论区账本也不会随之丢失。若 `plan` 路径位于 `<prefix>/sessions/plans/...` 下，讨论区对应落在 `<主工作树>/<prefix>/sessions/reviews/<alias>/`；其余路径统一落在 `<主工作树>/sessions/reviews/<alias>/`。
 - **忽略状态检查统一调用 `git check-ignore -q <path>`**：同时覆盖 `.gitignore`、`.git/info/exclude` 与全局忽略配置；未被忽略时仅在 `stderr` 输出提示，不自动改写仓库跟踪文件或 Git 配置。
@@ -114,7 +114,7 @@ review-board open --code --base origin/main --head HEAD --author-cli agy --autho
 
 - 交互席位在第 N 轮报名、超时封轮后第 N+1 轮已开启时，凭原凭据交稿仍准确归入第 N 轮 `late/`（并在后续轮次开启时自动带入参考），绝不会误写入第 N+1 轮名册。
 - 多个外部会话使用相同 `--as` 显示名不会互相覆盖。
-- 席位状态已为 `done` 时拒绝重复覆盖交稿，除非显式传入 `--replace`。
+- 席位状态已为 `done` 时拒绝重复覆盖交稿；仅未封轮的已完成交稿或尚未被后续轮次吸纳消费的 `late/` 迟到稿允许显式传 `--replace` 替换（已封轮的当轮正式交稿及已消费的迟到稿禁止替换）。
 
 ### 3.2 三把锁与固定锁序
 
@@ -136,7 +136,7 @@ review-board open --code --base origin/main --head HEAD --author-cli agy --autho
 | `open` | 创建或续开讨论区 + 分配轮次号 + 构造只读快照 + 隐私扫描 + 生成 `request.md` + 启动或复用本地回环看板服务 | 轮次号仅在此分配；同时只允许一个未关闭轮次（隐私拦截轮除外） |
 | `dispatch` | 保活看板服务 → 逐席位启动与出口校验（§9）→ 监管时限、自动重试与替补补位（§4.1）→ 全终态或到达整轮截止时间封轮 → 按模式触发唤醒 | 中断重跑沿用持久化窗口与席位起点，仅补未完成工作 |
 | `join` | 交互席位报名占席，返回 `ticket`、只读快照路径、输出契约与截止时间 | 已封轮或过截止时间自动分流至 `late` 模式 |
-| `submit` | 校验报告头与 `snapshot_id` → 暂存或原子发布 → 持锁更新席位状态为 `done` | 已 `done` 席位需 `--replace` 方可覆盖 |
+| `submit` | 校验报告头与 `snapshot_id` → 暂存或原子发布 → 持锁更新席位状态为 `done` | 未封轮已 `done` 席位或未消费 `late` 稿需 `--replace` 方可覆盖（已封轮正式稿禁止覆盖） |
 | `collect` | 解析各席位报告 → 生成排序截断后的 `inbox.md` + 按稳定意见 ID 增量补齐 `verdict.md` 待裁决槽位 + 计算 `awaiting_release` | 不覆盖已填裁决；支持 `--if-generation` 条件消费去重 |
 | `analyze` | 人工把关模式下校验并存档作者核实分析、同根因分组及快照源码片段（`analysis.json`） | 每次提交递增 `analysis_version` 并使旧放行失效 |
 | `draft` | 读取或持锁原子更新本轮共享把关草稿（`draft.json`），校验作用域与乐观并发版本号 | 只读查询零副作用；写入递增 `version` |
@@ -160,7 +160,7 @@ review-board open --code --base origin/main --head HEAD --author-cli agy --autho
 - **同一看板、两种模式与双层视图**：默认 `auto`（无人值守），用户要求逐轮介入时通过 `open --attended`（或 `mode --attended`）启用人工把关，跨轮继承且独立于 `--wakeup wait|queue`。两种模式均由 `open` 启动或复用 `127.0.0.1` 本地 HTTP 服务并返回 `board_url`（`auto` 只读不弹窗，`attended` 自动打开讨论区页面；服务不可用时自动降级，不阻断 CLI）。根总览页 `/board`（`/` 自动跳转 `/board`）按主仓库 `repo_root` 聚合展示全机讨论区的三档运行态（待把关、进行中、已归档）及同会话脱敏串联；单讨论区页 `/board/<board_id>` 提供返回总览链接、同仓讨论区横向切换条与轮次切换按钮，历史轮次与 `auto` 模式均为只读。
 - **单次放行闸门与共享草稿**：`attended` 模式下，只要本轮存在任何阻塞、需人工判断、非阻塞或超额意见（`awaiting_release: true`），在完成有效 `release` 前 `check` 与 `close` 均拒绝结算。网页与 CLI 共用 `round-NN/draft.json`（绑定 `board_id + round + seal_generation + report_digest + analysis_version` 与递增 `version`）；网页点选或刷新仅保存草稿、不提供网页端直接放行接口。仅当用户在原会话确认后，作者读取最新草稿版本执行 `release` 冻结决定并写入唯一结算源 `verdict.md`（无原生会话宿主凭每轮 `author_gate_token` 防串轮）。重试换代、报告摘要变化或重交 `analyze` 会令旧放行自动失效。
 - **快照片段固化与选填项记账**：`analyze` 提取源码片段时仅允许读取本轮 `round-NN/input/` 与只读 `snapshot_worktree` 内的常规文件（拒绝路径越界与软链）并存入 `analysis.json`，确保 `close` 清理工作树后历史轮仍可完整回看。被显式指定为 `采纳` 或 `驳回` 的 `minor`/`nit`/超额项在 `verdict.md` 选填区跨 `collect`/`close` 保留，幂等记入 `history.md` 并从 `backlog.md` 排除；中途 `mode --decision-mode auto` 会锁定保留草稿中用户已明确做出的非 `待讨论` 选择。
-- **本地服务安全边界**：仅使用 Python 标准库监听 `127.0.0.1`（默认状态目录 `~/.review-board` 首选端口 `18420`，支持 `REVIEW_BOARD_WEB_PORT` 覆盖，冲突时回退空闲端口；自定义 `REVIEW_BOARD_HOME` 默认随机空闲端口并在重开时优先复用 `preferred_port`），强制校验 `Host`、`Origin`、`Sec-Fetch-Site` 与 `X-Review-Board: 1` 请求头，仅开放同源 JSON 草稿写入接口，按白名单投影字段且前端纯文本转义外部内容，无任意文件读取或命令执行接口。
+- **本地服务安全边界**：仅使用 Python 标准库监听 `127.0.0.1`（默认状态目录 `~/.review-board` 首选端口 `18420`，支持 `REVIEW_BOARD_WEB_PORT` 覆盖，冲突时回退空闲端口；自定义 `REVIEW_BOARD_HOME` 默认随机空闲端口并在重开时优先复用 `preferred_port`），所有请求强制校验 `Host`（请求若携带 `Sec-Fetch-Site` 则要求为 `same-origin` 或 `none`），草稿写入 `POST` 强制校验匹配的同源 `Origin` 与 `X-Review-Board: 1` 请求头，仅开放同源 JSON 草稿写入接口，按白名单投影字段且前端纯文本转义外部内容，无任意文件读取或命令执行接口。
 
 ## 5. 输出契约与解析
 
@@ -198,7 +198,7 @@ review-board open --code --base origin/main --head HEAD --author-cli agy --autho
 4. **`不触达` 冻结账本**：针对极端低概率边界或过度设计，允许裁决为 `不触达`，但必须从三类法定理由中三选一（`无可达代码路径` / `无设备环境可复现` / `修复成本高于风险且风险已记录`）并给出依据。结算后自动写入 `deferred.md` 带入后续轮次；`code` 模式强制同步列入 `cr-summary.md` 的「已知未处理」章节。
 5. **法定票数与轮次上限**：
    - 本轮 `clean` 条件 = **无新增 `blocker`/`major`** + **满足法定票数** + **无未裁决的 `valid-judgment`**。
-   - 法定票数：`plan` 模式需 ≥1 个有效报告（`parse_state` 为 `valid-*`，不限内联是否截断）；`code` 模式需 ≥1 个非交互式（排除自报模型的 `interactive_join`）、通过模型核验（`model_verified` 不为 `false`）、跨厂商 **`independent`**、完整内联投递（`delivered == "full"`）且结论为「通过」（`valid-pass`）的席位。
+   - 法定票数：`plan` 模式需 ≥1 个有效报告（`parse_state` 为 `valid-*`，不限内联是否截断）；`code` 模式需 ≥1 个非交互式（排除自报模型的 `interactive_join`）、满足 `model_verified` 条件（`dsh` 经配置探针核验，其余席位按非空配置模型声明，见 §8.3）、跨厂商 **`independent`**、完整内联投递（`delivered == "full"`）且结论为「通过」（`valid-pass`）的席位。
    - **全员 `incomplete` 绝不判 `clean`**，固定返回 `incomplete`（退出码 `2`）。
    - 单席位因限流或网络异常失败时，其余有效席位满足法定票数即可正常推进；席位间存在分歧时摘要如实保留各方原始结论。
    - 连续 `--require-clean`（默认 `1`）轮 `clean` 判定 `converged`；达到 `--max-rounds`（默认 `4`）上限仍未收敛时停止自动派发，转交人工决断。
@@ -229,7 +229,7 @@ review-board open --code --base origin/main --head HEAD --author-cli agy --autho
 | `codex` | `codex exec -s read-only -m <model> -C <snapshot_wt> --skip-git-repo-check [--output-schema <schema>] -o <part> -` |
 | `claude` | `claude -p --model <model> --permission-mode plan --permission-prompts none --tools Read,Grep,Glob --allowedTools Read,Grep,Glob --add-dir <input_dir> --add-dir <snapshot_wt> --output-format json --json-schema <schema>` |
 | `agy` | `agy --model <model> --effort <effort> --mode plan --output-format json --json-schema <schema> --add-dir <input_dir> --add-dir <snapshot_wt> --settings <只读目录白名单> -p=<短指令>`（输出写入 `raw.json.part`，校验转译后落盘 Markdown） |
-| `mcode` | macOS 下经 `/usr/bin/sandbox-exec` 动态生成 Seatbelt 写沙箱（默认拒绝全部文件写入，仅放行每席位独立 `TMPDIR` 与运行态目录，显式封锁快照、讨论区、状态目录与 CLI 安装目录），内层执行 `mcode exec --input - --cwd <snapshot_wt> --model <model> --permission off`，并设置 `GIT_OPTIONAL_LOCKS=0`；非 macOS 平台 fail-closed 跳过或拒绝 |
+| `mcode` | macOS 下经 `/usr/bin/sandbox-exec` 动态生成 Seatbelt 写沙箱（默认拒绝全部文件写入，仅放行每席位独立 `TMPDIR` 与运行态目录，显式封锁快照、讨论区、状态目录与 CLI 安装目录），内层执行 `mcode exec --input - --cwd <snapshot_wt> --model <model> --permission off`，并设置 `GIT_OPTIONAL_LOCKS=0`；默认配置下非 macOS 平台 fail-closed 跳过或拒绝（仅在席位配置显式开启测试开关 `allow_unsandboxed=true` 时允许无 Seatbelt 沙箱直跑，此时无 OS 写隔离保护） |
 | `dsh` | 子进程环境注入 `DSH_PERMISSION_MODE=read-only`（配合 `--profile headless --approval-policy never -` 防止无头交互挂起，并通过临时 `--patch` 固定模型及 `--dump-config` 探针核验生效模型；未显式导出 `DEEPSEEK_API_KEY` 时支持从本机密钥文件注入并纳入严格脱敏清单） |
 
 ### 8.2 模型、厂商与出口校验三者解耦
@@ -251,7 +251,7 @@ review-board open --code --base origin/main --head HEAD --author-cli agy --autho
 - `deepseek-*` → `deepseek`
 - `minimax/*` / `minimax-*` / `abab*` → `minimax`
 
-CLI 名称仅作为同通道互斥依据（与作者相同 CLI 一律降级为 `peer`）；未显式固定模型或无法识别厂商前缀（`unknown`），以及未通过配置探针核验生效模型的席位，一律记为 `peer`，不能充当 `code` 模式的 `independent` 法定票。
+CLI 名称仅作为同通道互斥依据（与作者相同 CLI 一律降级为 `peer`）；未显式固定模型或无法识别厂商前缀（`unknown`）的席位，以及 `dsh` 未通过 `--dump-config` 配置探针核验生效模型的席位（其余无探针席位包括自定义 `command` 席位的 `model_verified` 仅依据配置显式声明非空模型字符串，实际调用模型一致性由配置方负责），一律记为 `peer`，不能充当 `code` 模式的 `independent` 法定票。
 
 ## 9. 住宅出口前置校验协议（`egress: "run_with_proxy"`）
 
@@ -310,7 +310,7 @@ CLI 名称仅作为同通道互斥依据（与作者相同 CLI 一律降级为 `
 12. **`worktree` 快照零忽略文件泄漏**：未提交工作树快照不包含 `node_modules/`、`.env` 等任何被 Git 忽略的文件。
 13. **二进制补丁字节一致与安全清理**：已跟踪二进制文件修改后快照字节完全一致，`close` 后只读 worktree 干净移除；被 `git worktree lock` 锁定的工作树保留现场不强删。
 14. **继承环境净化**：父进程携带 `RUN_WITH_PROXY_BACKEND` 或 `BASH_ENV` 时，子席位启动前均已剥离。
-15. **快照与首次封轮前在途报告目录隔离**：在途席位可读取 `<snapshot_wt>` 内源码，`<snapshot_wt>` 不包含 `.env` 等被 Git 忽略的文件，席位默认挂载目录不包含主工作树 `<repo_root>`，且首次封轮发布前的正常并行评审阶段无法从 `<board>/round-NN/reviews/` 或 `logs/` 读到同轮其他席位的报告（发布至写 `sealed=True` 间的崩溃恢复窗口、同轮 `--retry-failed` 重跑失败席位时已发布报告保留可见，且无操作系统级读沙箱的同 UID 子进程仍保有 §3 所述的已知绝对路径直读主工作树 `.env` 与仓外目录的实测边界）。
+15. **快照与首次封轮前在途报告目录隔离**：在途席位可读取 `<snapshot_wt>` 内源码，`<snapshot_wt>` 不包含 `.env` 等被 Git 忽略的文件，席位默认挂载目录不包含主工作树 `<repo_root>`，且首次封轮发布前无失败重试归档时无法从 `<board>/round-NN/reviews/` 读到同轮其他席位的正式报告（单席位失败触发自动重试提前脱敏归档至 `logs/` 的失败尝试产物、发布至写 `sealed=True` 间的崩溃恢复窗口、同轮 `--retry-failed` 重跑失败席位时已发布报告保留可见，且无操作系统级读沙箱的同 UID 子进程仍保有 §3 所述的已知绝对路径直读主工作树 `.env` 与仓外目录的实测边界）。
 16. **同厂商不计独立票**：`code` 模式仅存在与作者同厂商或同 CLI 席位时，`check` 与 `cr-summary.md` 拒绝判定独立 CR 通过。
 17. **冻结项防重提**：已记入 `deferred.md` 的条目在后续轮次被无新证据重提时，填写 `重复 D1` 可合法放行收敛。
 18. **`auto` 与 `attended` 模式对称性**：相同评审报告下，有意见轮在 `attended` 模式强制等待一次人工 `release` 后方可结算，无意见有效轮直接校验票数收口；过期草稿写入返回 `409`，无原生会话凭 `author_gate_token` 防串轮，中途切 `auto` 保留用户明确决定，历史轮回看在清理 worktree 后仍可读取存档代码片段。
