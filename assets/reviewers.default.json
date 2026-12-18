@@ -1,4 +1,5 @@
 {
+  "default_egress": "none",
   "candidate_seats": ["codex", "claude", "agy", "mcode", "dsh"],
   "default_seat_count": 2,
   "fallback_seats": ["dsh"],
@@ -10,14 +11,12 @@
       "kind": "codex",
       "cli": "codex",
       "model": "gpt-6.3-astra",
-      "egress": "run_with_proxy",
       "format": "codex-json"
     },
     "claude": {
       "kind": "claude",
       "cli": "claude",
       "model": "claude-opus-5-5",
-      "egress": "run_with_proxy",
       "format": "claude-json"
     },
     "agy": {
@@ -25,7 +24,6 @@
       "cli": "agy",
       "model": "gemini-4-carbon-high",
       "effort": "high",
-      "egress": "run_with_proxy",
       "format": "agy-json",
       "timeout_sec": 1800
     },
@@ -40,7 +38,6 @@
       "kind": "dsh",
       "cli": "dsh",
       "model": "deepseek-flash",
-      "egress": "run_with_proxy",
       "format": "markdown"
     }
   }

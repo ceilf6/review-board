@@ -50,7 +50,14 @@ def run_board(
     env = {
         k: v
         for k, v in os.environ.items()
-        if k not in ("ANTIGRAVITY_CONVERSATION_ID", "CODEX_THREAD_ID", "CLAUDE_SESSION_ID", "CLAUDECODE")
+        if k
+        not in (
+            "ANTIGRAVITY_CONVERSATION_ID",
+            "CODEX_THREAD_ID",
+            "CLAUDE_SESSION_ID",
+            "CLAUDECODE",
+            "REVIEW_BOARD_RWP_SCRIPT",
+        )
     }
     env["REVIEW_BOARD_HOME"] = str(state_home)
     env.setdefault("REVIEW_BOARD_NO_BROWSER", "1")

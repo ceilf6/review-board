@@ -24,29 +24,75 @@ def ensure_private_dir(path: Path) -> Path:
     return path
 
 
-def get_state_root() -> Path:
-    override = os.environ.get("REVIEW_BOARD_HOME", "").strip()
-    if override:
-        root = Path(override).expanduser().resolve()
+def resolve_state_root_path(
+    state_root: Path | None = None,
+    *,
+    env: dict[str, str] | None = None,
+    reject_leaf_symlink: bool = False,
+) -> Path:
+    """Resolve `REVIEW_BOARD_HOME` (or explicit `state_root`) consistently across runtime and `apply_preset.py`.
+
+    Walks path components left-to-right so intermediate symlinks followed by `..` match `Path.resolve()`
+    filesystem semantics rather than lexical `os.path.abspath()`, while optionally rejecting a symlink leaf.
+    """
+    cur_env = os.environ if env is None else env
+    if state_root is not None:
+        raw = Path(state_root).expanduser()
     else:
-        root = (Path.home() / ".review-board").resolve()
-    return ensure_private_dir(root)
+        override = cur_env.get("REVIEW_BOARD_HOME", "").strip()
+        raw = Path(override).expanduser() if override else (Path.home() / ".review-board")
+    if not raw.is_absolute():
+        raw = Path.cwd() / raw
+    parts = list(raw.parts)
+    cur = Path(parts[0])
+    for idx, part in enumerate(parts[1:], start=1):
+        is_last = idx == len(parts) - 1
+        if part in ("", "."):
+            continue
+        if part == "..":
+            cur = cur.resolve().parent
+            continue
+        nxt = cur / part
+        if is_last and reject_leaf_symlink and os.path.islink(nxt):
+            raise ValueError(f"拒绝在符号链接状态目录中写入配置: {nxt}")
+        if os.path.islink(nxt) or nxt.exists():
+            cur = nxt.resolve()
+        else:
+            cur = cur.resolve() / part
+    if reject_leaf_symlink and os.path.islink(cur):
+        raise ValueError(f"拒绝在符号链接状态目录中写入配置: {cur}")
+    return cur
+
+
+def get_state_root() -> Path:
+    return ensure_private_dir(resolve_state_root_path())
 
 
 def atomic_write_bytes(path: Path, data: bytes, mode: int | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     part = path.parent / f"{path.name}.{os.getpid()}.{secrets.token_hex(3)}.part"
     open_mode = mode if mode is not None else 0o666
+    fd = os.open(
+        str(part),
+        os.O_CREAT | os.O_WRONLY | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+        open_mode,
+    )
+    fd_owned = True
     try:
-        fd = os.open(str(part), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, open_mode)
-        with os.fdopen(fd, "wb") as fh:
+        fh = os.fdopen(fd, "wb")
+        fd_owned = False
+        with fh:
             fh.write(data)
             fh.flush()
+            if mode is not None and hasattr(os, "fchmod"):
+                os.fchmod(fh.fileno(), mode)
             os.fsync(fh.fileno())
-        if mode is not None:
+        if mode is not None and not hasattr(os, "fchmod"):
             os.chmod(part, mode)
         os.replace(part, path)
     finally:
+        if fd_owned:
+            os.close(fd)
         if part.exists():
             try:
                 part.unlink()

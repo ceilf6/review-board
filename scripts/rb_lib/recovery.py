@@ -9,6 +9,7 @@ import sys
 import time
 from typing import Any, Callable
 
+from .egress_config import PUBLIC_DEFAULT_EGRESS, validate_egress_value
 from .locks import utc_now_iso
 from .retry import (
     INSUFFICIENT_BUDGET,
@@ -69,6 +70,14 @@ def fallback_eligible(seat: dict[str, Any]) -> bool:
     )
 
 
+def _resolve_fallback_egress(fb_key: str, fb_cfg: dict[str, Any], rev_cfg: dict[str, Any]) -> str:
+    if "egress" in fb_cfg:
+        return validate_egress_value(fb_cfg["egress"], f"seats.{fb_key}.egress")
+    if "default_egress" in rev_cfg:
+        return validate_egress_value(rev_cfg["default_egress"], "default_egress")
+    return PUBLIC_DEFAULT_EGRESS
+
+
 def maybe_spawn_fallback_unlocked(
     rdata: dict[str, Any],
     rev_cfg: dict[str, Any],
@@ -103,7 +112,7 @@ def maybe_spawn_fallback_unlocked(
                     origin="headless",
                     model=fb_cfg.get("model"),
                     author_vendor=author_vendor,
-                    egress=str(fb_cfg.get("egress") or "run_with_proxy"),
+                    egress=_resolve_fallback_egress(fb_key, fb_cfg, rev_cfg),
                     delivered=rdata.get("delivered_default") or "full",
                     is_fallback=True,
                     same_cli=is_same_cli_seat(fb_key, fb_cfg, author_cli),
@@ -137,7 +146,7 @@ def maybe_spawn_fallback_unlocked(
         origin="headless",
         model=fb_cfg.get("model"),
         author_vendor=author_vendor,
-        egress=str(fb_cfg.get("egress") or "run_with_proxy"),
+        egress=_resolve_fallback_egress(fb_key, fb_cfg, rev_cfg),
         delivered=rdata.get("delivered_default") or "full",
         is_fallback=True,
         same_cli=is_same_cli_seat(fb_key, fb_cfg, author_cli),

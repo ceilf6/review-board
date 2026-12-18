@@ -276,11 +276,13 @@ CLI 名称仅作为同通道互斥依据（与作者相同 CLI 一律降级为 `
 - **固定使用 `/bin/bash --noprofile --norc`**：不使用 `zsh -c`（Zsh 会无条件加载 `~/.zshenv` 覆盖环境），并在启动前从子进程环境剥离 `BASH_ENV`、`ENV`、`BASH_FUNC_*`、作者会话变量以及继承的 `RUN_WITH_PROXY_BACKEND`。
 - **双重通过核验**：即使包装器子进程退出码为 `0`，收割逻辑仍会校验仓外出口日志是否包含合法的住宅校验通过横幅；缺失横幅同样 fail-closed 判定为 `blocked:egress`。
 
-### 9.3 出口策略枚举
+### 9.3 出口策略枚举与预设边界
 
-`egress` 仅接受两个合法字符串值：
+公共默认配置 `assets/reviewers.default.json` 顶层声明 `"default_egress": "none"`（`codex`、`claude`、`agy`、`dsh` 省略席位级 `egress` 继承顶层策略，`mcode` 显式声明 `"egress": "none"`）；可选预设 `presets/residential-egress.json` 通过 `python3 scripts/apply_preset.py residential-egress` 将用户状态目录 `reviewers.json` 的顶层 `default_egress` 设为 `"run_with_proxy"`（详见 [presets/README.md](presets/README.md)）。
+
+`default_egress` 与席位 `egress` 仅接受两个合法字符串值（拒绝 `null`、空串与其他类型）：
 - `"none"`：不经过住宅出口包装器，直接启动对应 CLI（其中 `mcode` 与 `dsh` 在 `"none"` 下自动剥离继承的 `http_proxy` / `https_proxy` / `all_proxy` 环境变量，其余 CLI 保持宿主原有网络环境）。
-- `"run_with_proxy"`：强制经 `run-with-proxy.sh` 前置校验；脚本缺失（触发 `EgressScriptMissingError`）或出口不达标时席位记为 `blocked:egress`，绝不自动回退直连。
+- `"run_with_proxy"`：强制经 `run-with-proxy.sh` 前置校验；脚本缺失（触发 `EgressScriptMissingError`）或出口不达标时席位记为 `blocked:egress`，绝不自动回退直连。若已配置 `REVIEW_BOARD_RWP_SCRIPT` 或作用域内 `rwp_script` 但本轮入选席位未显式声明策略，在 `open`（及显式覆盖配置的 `dispatch`）阶段立即报错阻断；若未配置上述字段与 `default_egress`、仅在默认路径 `~/.local/share/run-with-proxy/run-with-proxy.sh` 存在脚本文件，本轮保持公共默认 `"none"` 直连并向 `stderr` 输出提示（指导需校验出口的环境执行 `apply_preset.py residential-egress` 或显式声明 `"default_egress": "none"`）。
 
 ## 10. 隐私扫描门禁
 

@@ -6,6 +6,7 @@ import copy
 import time
 from typing import Any
 
+from .entrypoint import format_self_board_command
 from .privacy import redact_text
 from .scheduling import as_epoch, parse_utc_iso
 
@@ -66,13 +67,14 @@ def build_cli_upgrade_hints(alias: str, final_rdata: dict[str, Any]) -> list[dic
             continue
         name = s.get("display_name") or s.get("seat_key") or s.get("seat_id")
         model = s.get("model") or "<未指定>"
+        retry_cmd = format_self_board_command("dispatch", str(alias), "--retry-failed")
         hints.append({
             "seat_id": s.get("seat_id"),
             "display_name": name,
             "model": model,
             "message": (
                 f"席位 {name} 报告模型 `{model}` 不受支持，可能是本机 `{name}` CLI 版本过旧。"
-                f"请升级该 CLI 后执行 `review-board dispatch {alias} --retry-failed`；"
+                f"请升级该 CLI 后执行 `{retry_cmd}`；"
                 "若已是最新版，请确认账号有该模型的使用权限。"
             ),
         })

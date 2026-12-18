@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from .entrypoint import format_self_board_command
+
 
 def is_closed(directory: Path, data: dict[str, Any]) -> bool:
     return bool(data.get("closed_at") or data.get("status") == "closed" or (directory / ".closed").is_file())
@@ -36,7 +38,7 @@ def mode_summary(board: dict[str, Any], data: dict[str, Any]) -> dict[str, str]:
     decision_mode = data.get("decision_mode") or board.get("decision_mode") or "auto"
     result = {"wakeup_mode": mode, "decision_mode": decision_mode}
     if mode == "wait" and board.get("author_cli") == "codex" and board.get("author_session"):
-        result["resume_command"] = (
-            f"review-board dispatch {board['board_id']} --round {data['round']} --wakeup queue"
+        result["resume_command"] = format_self_board_command(
+            "dispatch", str(board["board_id"]), "--round", str(data["round"]), "--wakeup", "queue"
         )
     return result

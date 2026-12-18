@@ -13,6 +13,7 @@ import time
 from typing import Any
 
 from .cli_specs import (
+    _IMPORT_TIME_XDG_RWP_PATH,
     DEFAULT_XDG_RWP_PATH as _SPEC_DEFAULT_XDG_RWP_PATH,
     STRIPPED_SEAT_ENV_KEYS,
     TRANSPARENT_BODY,
@@ -23,7 +24,22 @@ from .cli_specs import (
     collect_redaction_literals,
     collect_secret_literals,
     resolve_cli_binary,
+    resolve_rwp_script_shared,
 )
+from .egress_config import (
+    LEGACY_DEFAULT_EGRESS,
+    MERGEABLE_TOP_LEVEL_KEYS,
+    PUBLIC_DEFAULT_EGRESS,
+    _merge_reviewer_cfg,
+    dispatch_config_snapshot_path,
+    load_reviewers_config,
+    load_reviewers_config_with_meta,
+    read_dispatch_config_snapshot,
+    remove_dispatch_config_snapshot,
+    validate_egress_value,
+    write_dispatch_config_snapshot,
+)
+from .entrypoint import format_self_board_command
 from .locks import atomic_write_json, atomic_write_text, utc_now_iso
 from .retry import is_model_unsupported_failure, is_transient_egress_failure
 from .parser import (
@@ -141,13 +157,22 @@ def sync_seat_config_fields(
     else:
         srec.pop("same_cli", None)
     srec["independence"] = compute_independence(author_vendor, svendor, same_cli)
-    srec["egress"] = str(scfg.get("egress") or "run_with_proxy")
+    srec["egress"] = (
+        validate_egress_value(scfg["egress"], "seat.egress")
+        if "egress" in scfg
+        else PUBLIC_DEFAULT_EGRESS
+    )
 
 
 def build_launch_spec(seat_meta: dict[str, Any], seat_cfg: dict[str, Any]) -> dict[str, Any]:
     """Single source of truth for seat `model_verified`/`independence` gating and immutable `launch_spec`."""
     kind = str(seat_cfg.get("kind") or "command")
-    egress_policy = str(seat_cfg.get("egress") or seat_meta.get("egress") or "run_with_proxy")
+    if "egress" in seat_cfg:
+        egress_policy = validate_egress_value(seat_cfg["egress"], "seat.egress")
+    elif "egress" in seat_meta:
+        egress_policy = validate_egress_value(seat_meta["egress"], "seat_meta.egress")
+    else:
+        egress_policy = PUBLIC_DEFAULT_EGRESS
     if kind == "dsh":
         seat_meta["model_verified"] = False
         seat_meta["independence"] = "peer"
@@ -168,107 +193,9 @@ def build_launch_spec(seat_meta: dict[str, Any], seat_cfg: dict[str, Any]) -> di
     return spec
 
 
-def load_reviewers_config(skill_root: Path, state_root: Path, explicit_path: Path | None = None) -> dict[str, Any]:
-    default_cfg = json.loads((skill_root / "assets/reviewers.default.json").read_text(encoding="utf-8"))
-    if explicit_path is not None:
-        override = json.loads(explicit_path.read_text(encoding="utf-8"))
-        return _merge_reviewer_cfg(default_cfg, override)
-    user_cfg_path = state_root / "reviewers.json"
-    if user_cfg_path.is_file():
-        override = json.loads(user_cfg_path.read_text(encoding="utf-8"))
-        return _merge_reviewer_cfg(default_cfg, override)
-    return default_cfg
-
-
-MERGEABLE_TOP_LEVEL_KEYS = (
-    "candidate_seats",
-    "default_seat_count",
-    "default_seats",
-    "fallback_seats",
-    "rwp_script",
-    "default_seat_timeout_sec",
-    "default_max_retries",
-    "retry_backoff_sec",
-)
-
-
-def _merge_reviewer_cfg(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
-    merged = dict(base)
-    for top_key in MERGEABLE_TOP_LEVEL_KEYS:
-        if top_key in override:
-            merged[top_key] = override[top_key]
-    if "default_seats" in override and "candidate_seats" not in override:
-        # Legacy static override: an explicit `default_seats` list disables inherited dynamic selection.
-        merged.pop("candidate_seats", None)
-    seats = {k: (dict(v) if isinstance(v, dict) else v) for k, v in (base.get("seats") or {}).items()}
-    for k, v in (override.get("seats") or {}).items():
-        base_seat = seats.get(k)
-        if isinstance(v, dict) and isinstance(base_seat, dict) and ("kind" not in v or v.get("kind") == base_seat.get("kind")):
-            combined = dict(base_seat)
-            combined.update(v)
-            seats[k] = combined
-        else:
-            seats[k] = v
-    merged["seats"] = seats
-    return merged
-
-
-def dispatch_config_snapshot_path(state_root: Path, board_id: str, round_num: int) -> Path:
-    return state_root.resolve() / "configs" / board_id / f"round-{int(round_num):02d}.dispatch-config.json"
-
-
-def write_dispatch_config_snapshot(state_root: Path, board_id: str, round_num: int, cfg: dict[str, Any]) -> Path:
-    """Freeze the effective reviewers config for this round outside the repo (0600) for crash re-entry."""
-    snap = dispatch_config_snapshot_path(state_root, board_id, round_num)
-    for d in (snap.parent.parent, snap.parent):
-        d.mkdir(parents=True, exist_ok=True)
-        os.chmod(d, 0o700)
-    atomic_write_json(snap, cfg, mode=0o600)
-    return snap
-
-
-def read_dispatch_config_snapshot(state_root: Path, board_id: str, round_num: int) -> dict[str, Any] | None:
-    snap = dispatch_config_snapshot_path(state_root, board_id, round_num)
-    if not snap.exists() and not snap.is_symlink():
-        return None
-    try:
-        data = json.loads(snap.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise ValueError(f"第 {int(round_num):02d} 轮冻结配置快照读取失败或已损坏 ({snap}): {exc}（可通过 --reviewers-config 显式覆盖恢复）") from exc
-    if not isinstance(data, dict):
-        raise ValueError(f"第 {int(round_num):02d} 轮冻结配置快照顶层不是 JSON 对象 ({snap})（可通过 --reviewers-config 显式覆盖恢复）")
-    return data
-
-
-def remove_dispatch_config_snapshot(state_root: Path, board_id: str, round_num: int) -> None:
-    snap = dispatch_config_snapshot_path(state_root, board_id, round_num)
-    try:
-        snap.unlink()
-    except FileNotFoundError:
-        pass
-    try:
-        snap.parent.rmdir()
-    except OSError:
-        pass
-
-
 def resolve_rwp_script(seat_cfg: dict[str, Any], global_rwp_script: str | None = None) -> Path:
-    candidates = [
-        os.environ.get("REVIEW_BOARD_RWP_SCRIPT", "").strip(),
-        str(seat_cfg.get("rwp_script") or "").strip(),
-        str(global_rwp_script or "").strip(),
-        str(DEFAULT_XDG_RWP_PATH),
-    ]
-    for raw in candidates:
-        if not raw:
-            continue
-        p = Path(raw).expanduser()
-        if p.is_file():
-            return p.resolve()
-    raise EgressScriptMissingError(
-        "未找到住宅出口校验脚本（已检查环境变量 REVIEW_BOARD_RWP_SCRIPT、~/.review-board/reviewers.json 的 rwp_script "
-        f"以及默认路径 {DEFAULT_XDG_RWP_PATH}）。请配置脚本路径，或在本地测试席位显式设置 egress='none'。"
-    )
+    custom_xdg = DEFAULT_XDG_RWP_PATH if DEFAULT_XDG_RWP_PATH != _IMPORT_TIME_XDG_RWP_PATH else None
+    return resolve_rwp_script_shared(seat_cfg, global_rwp_script, default_xdg_path=custom_xdg)
 
 
 def load_persisted_launch_spec(stage_dir: Path, seat_meta: dict[str, Any]) -> dict[str, Any]:
@@ -285,16 +212,27 @@ def load_persisted_launch_spec(stage_dir: Path, seat_meta: dict[str, Any]) -> di
             spec = None
     if spec is None and isinstance(seat_meta.get("launch_spec"), dict):
         spec = dict(seat_meta["launch_spec"])
-    if spec is None:
+    if spec is not None:
+        if "egress" in spec:
+            spec["egress"] = validate_egress_value(spec["egress"], "launch_spec.egress")
+        elif "egress" in seat_meta:
+            spec["egress"] = validate_egress_value(seat_meta["egress"], "seat_meta.egress")
+        else:
+            spec["egress"] = LEGACY_DEFAULT_EGRESS
+    else:
         has_raw_json = (stage_dir / f"{sid}.raw.json.part").exists() or (stage_dir / f"{sid}.raw.json").exists()
         inferred_fmt = (
             ("claude-json" if seat_meta.get("seat_key") == "claude" else "agy-json")
             if has_raw_json
             else "markdown"
         )
+        if "egress" in seat_meta:
+            legacy_egress = validate_egress_value(seat_meta["egress"], "seat_meta.egress")
+        else:
+            legacy_egress = LEGACY_DEFAULT_EGRESS
         spec = {
             "kind": "command",
-            "egress": str(seat_meta.get("egress") or "run_with_proxy"),
+            "egress": legacy_egress,
             "format": inferred_fmt,
             "model": seat_meta.get("model"),
             "vendor": seat_meta.get("vendor"),
@@ -414,11 +352,12 @@ def spawn_seat(
         collect_secret_literals(child_env),
     )
 
-    egress_policy = str(seat_cfg.get("egress") or "run_with_proxy")
-    if egress_policy not in ("run_with_proxy", "none"):
-        raise ValueError(
-            f"席位 {seat_meta['seat_id']} 配置了非法的 egress={egress_policy!r}（仅允许 'run_with_proxy' 或 'none'，§9.3）"
-        )
+    if "egress" in seat_cfg:
+        egress_policy = validate_egress_value(seat_cfg["egress"], f"席位 {seat_meta['seat_id']} egress")
+    elif "egress" in seat_meta:
+        egress_policy = validate_egress_value(seat_meta["egress"], f"席位 {seat_meta['seat_id']} egress")
+    else:
+        egress_policy = PUBLIC_DEFAULT_EGRESS
 
     handle = build_running_seat_handle(
         seat_meta=seat_meta,
@@ -715,7 +654,17 @@ def _finalize_finished_seat_with_literals(
                     seat["stderr_tail"] = tail
                     break
 
-    egress_policy = str(running.seat_cfg.get("egress") or "run_with_proxy")
+    if "egress" in running.seat_cfg:
+        egress_policy = validate_egress_value(running.seat_cfg["egress"], "seat.egress")
+    elif isinstance(seat.get("launch_spec"), dict) and "egress" in seat["launch_spec"]:
+        egress_policy = validate_egress_value(seat["launch_spec"]["egress"], "launch_spec.egress")
+    elif "egress" in seat:
+        egress_policy = validate_egress_value(seat["egress"], "seat.egress")
+    else:
+        egress_policy = validate_egress_value(
+            load_persisted_launch_spec(running.stage_dir, seat)["egress"],
+            "launch_spec.egress",
+        )
     egress_txt = running.egress_log.read_text(encoding="utf-8", errors="replace") if running.egress_log.is_file() else ""
 
     if reason is not None:
@@ -949,9 +898,12 @@ def trigger_author_wakeup(
         if attended
         else "仅成功且未跳过时读取返回的 inbox_md 并裁决。"
     )
+    collect_cmd = format_self_board_command(
+        "collect", str(board_meta["board_id"]), "--round", str(round_num), "--if-generation", str(seal_gen)
+    )
     msg = (
         f"{wakeup_token} 讨论区 {board_meta['alias']} ({board_meta['board_id']}) 第 {round_num:02d} 轮评审已全部封轮。"
-        f"请先单独执行 `review-board collect {board_meta['board_id']} --round {round_num} --if-generation {seal_gen}`。"
+        f"请先单独执行 `{collect_cmd}`。"
         f"若 skipped=true 则静默结束，不再读取或汇报。{action_tail}"
     )
     try:
