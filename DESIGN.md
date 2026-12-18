@@ -186,7 +186,7 @@ review-board open --code --base origin/main --head HEAD
 | `valid-judgment` | 合法结论行「需人工判断」 | 是 | **否，须先在 `verdict.md` 裁决或标记 `升级站主`** |
 | `incomplete` | 超时 / 非零退出 / 空输出 / 缺结论行 / 快照不匹配 / `blocked:egress` / 脱敏隔离 `quarantined` | **否** | 否 |
 
-- **结构化 JSON 转译**：默认 `codex`、`claude` 与 `agy` 席位共用 `assets/agy-review.schema.json` 结构化输出，由收割逻辑统一校验并渲染为标准 Markdown 落盘（原始响应脱敏会话/账户元数据后留档备查）；`mcode`、`dsh` 或显式配置 `"format": "markdown"` 的席位直接解析 Markdown，有正文但未匹配条目头时归入 `valid-issues` 单条保底待裁决项，宁可显式暴露也不静默丢弃。
+- **结构化 JSON 转译**：默认 `codex`、`claude` 与 `agy` 席位共用 `assets/agy-review.schema.json` 结构化输出，由收割逻辑统一校验收割端必填字段（顶层 `verdict`、`snapshot`、`findings` 及条目必填字段；生成端 Schema 包含 `summary`，收割解析兼容省略 `summary`）并渲染为标准 Markdown 落盘（其中 `agy` 原始响应经脱敏后留存 `raw.json`，`codex` 与 `claude` 仅落盘转译后的 Markdown、不保留含宿主会话元数据的 `raw.json`）；`mcode`、`dsh` 或显式配置 `"format": "markdown"` 的席位直接解析 Markdown，有正文但未匹配条目头时归入 `valid-issues` 单条保底待裁决项，宁可显式暴露也不静默丢弃。
 - **先按严重度排序再配额截断**：先按 `blocker > major > minor > nit > out-of-scope` 排序，**`blocker` 与 `major` 永不截断**，仅对超出单席位配额的 `minor`/`nit` 截断移入 `inbox.md` 末尾「超额未计入」区，避免前置小建议挤掉靠后的阻塞缺陷。
 - **显式编号判重**：`request.md` 附带历轮已冻结的 `deferred.md` 条目（`D1, D2...`），规定无新证据禁止重提、有新证据须标注 `[reopen:D1]`；违规换说法重提时，作者在 `verdict.md` 填写 `裁决: 重复 D1` 即可免改放行。
 
@@ -198,7 +198,7 @@ review-board open --code --base origin/main --head HEAD
 4. **`不触达` 冻结账本**：针对极端低概率边界或过度设计，允许裁决为 `不触达`，但必须从三类法定理由中三选一（`无可达代码路径` / `无设备环境可复现` / `修复成本高于风险且风险已记录`）并给出依据。结算后自动写入 `deferred.md` 带入后续轮次；`code` 模式强制同步列入 `cr-summary.md` 的「已知未处理」章节。
 5. **法定票数与轮次上限**：
    - 本轮 `clean` 条件 = **无新增 `blocker`/`major`** + **满足法定票数** + **无未裁决的 `valid-judgment`**。
-   - 法定票数：`plan` 模式需 ≥1 个 `valid-*` 完整席位；`code` 模式需 ≥1 个跨厂商 **`independent`** 完整投递席位结论为「通过」。
+   - 法定票数：`plan` 模式需 ≥1 个有效报告（`parse_state` 为 `valid-*`，不限内联是否截断）；`code` 模式需 ≥1 个非交互式（排除自报模型的 `interactive_join`）、通过模型核验（`model_verified` 不为 `false`）、跨厂商 **`independent`**、完整内联投递（`delivered == "full"`）且结论为「通过」（`valid-pass`）的席位。
    - **全员 `incomplete` 绝不判 `clean`**，固定返回 `incomplete`（退出码 `2`）。
    - 单席位因限流或网络异常失败时，其余有效席位满足法定票数即可正常推进；席位间存在分歧时摘要如实保留各方原始结论。
    - 连续 `--require-clean`（默认 `1`）轮 `clean` 判定 `converged`；达到 `--max-rounds`（默认 `4`）上限仍未收敛时停止自动派发，转交人工决断。
@@ -287,10 +287,10 @@ CLI 名称仅作为同通道互斥依据（与作者相同 CLI 一律降级为 `
 `open` 在构造快照与 `request.md` 时同步执行本地正则隐私扫描，扫描结果持久化写入 `round.json`，`dispatch` 与 `join` 共享同一门禁判定（未通过且未显式豁免时均拒绝放行）：
 
 1. **敏感键值赋值检测**：扫描形如 `(key|secret|token|password|passwd|auth|credential)...[:=]...` 的高熵赋值字面量，避免裸扫十六进制串误杀 Git commit SHA 与文档 `sha256`。
-2. **元数据字段精确豁免**：仅豁免脚本自身生成的 `snapshot_sha256`、`base_sha`、`head_sha` 与 diff `index a..b` 头，文档与补丁正文全量扫描。
+2. **元数据与补丁头整行豁免**：按行豁免脚本自身生成的元数据键值行（`snapshot_sha256`、`base_sha`、`head_sha`、`reviewed_head_sha`、`snapshot_id`、`board_id`）、`## 快照:` 契约头、diff `index a..b` 头，以及以 `commit <40-hex>` 或 `From <40-hex>` 开头的 Git 提交标识行（此类整行豁免会跳过该行剩余字符），其余文档与补丁正文逐行扫描。
 3. **网络地址与邮箱检测**：拦截非保留公网 IP 与真实邮箱；豁免回环、RFC 1918 私网、链路本地、RFC 5737 文档示例网段及 `*.example.com`、`*.test`、`*.invalid`、`*.localhost`、`*.local`、`*.example`。
 4. **强特征凭据拦截**：拦截 PEM 私钥块（`-----BEGIN * KEY-----`）、AWS `AKIA...`、GitHub `ghp_`/`gho_`/`ghs_`、Slack `xox[baprs]-`、`sk-...`、`DEPLOY_HOST` 及 `.pem` 密钥路径。
-5. **命中摘要脱敏**：告警与 `round.json` 中的命中摘录统一遮蔽右侧敏感实值，不在日志或状态文件中二次落盘明文秘密。
+5. **单次命中摘录遮蔽**：告警与 `round.json` 中的单条命中摘录对当前匹配项（及键值赋值的整个右侧）做遮蔽，并保留匹配位置前后最多 16 个字符的上下文窗口（仅遮蔽当前命中跨度；若同一行紧邻位置存在另一处独立敏感值，其相邻字符仍可能落入 16 字符上下文窗口）。
 
 ## 11. 核心验收不变量
 
@@ -304,13 +304,13 @@ CLI 名称仅作为同通道互斥依据（与作者相同 CLI 一律降级为 `
 6. **空闲 Codex 会话唤醒与回执**：`--wakeup queue` 在封轮后投递 `codex queue --thread … --resume`，作者条件消费后准确记录 `consumed_by`。
 7. **账本结算中断幂等**：连续重复执行 `collect` + `close`，或在写完部分账本后中断重跑，`history.md`、`deferred.md`、`backlog.md` 不重复追加且 `.closed` 正常收敛。
 8. **隐私门禁双通道生效**：正常 Git SHA 不误报；包含敏感主机或密钥时 `dispatch` 与 `join` 均被拦截。
-9. **出口拦截零泄漏**：出口校验未达标或缺少通过横幅时，席位记 `blocked:egress`、真 CLI 从未启动，且仓外出口日志完整保留 stderr 失败原因。
+9. **出口拦截与横幅核验 fail-closed**：找不到校验脚本或包装器前置校验非零退出时，真实 CLI 从未启动且席位记 `blocked:egress`；包装器以退出码 `0` 返回但出口日志缺失住宅通过横幅时，收割阶段同样拒收输出并记 `blocked:egress`（不计入有效席位与法定票数），仓外出口日志完整保留 stderr 诊断信息。
 10. **异常退出与无意见可区分**：进程崩溃或被信号终止时，`round.json` 明确记录失败状态、退出码与脱敏 `stderr` 尾部，不混同于零意见通过。
-11. **结构化输出严格校验**：JSON Schema 席位响应正确转译为契约 Markdown 并保留脱敏原文；非法 JSON 或缺字段判 `incomplete`。
+11. **结构化输出严格校验**：JSON Schema 席位响应正确转译为契约 Markdown（`agy` 保留脱敏 `raw.json`，`codex` 与 `claude` 不落盘 `raw.json`）；非法 JSON、越界字段或缺失收割端必填字段（`verdict`、`snapshot`、`findings` 等）判 `incomplete`。
 12. **`worktree` 快照零忽略文件泄漏**：未提交工作树快照不包含 `node_modules/`、`.env` 等任何被 Git 忽略的文件。
 13. **二进制补丁字节一致与安全清理**：已跟踪二进制文件修改后快照字节完全一致，`close` 后只读 worktree 干净移除；被 `git worktree lock` 锁定的工作树保留现场不强删。
 14. **继承环境净化**：父进程携带 `RUN_WITH_PROXY_BACKEND` 或 `BASH_ENV` 时，子席位启动前均已剥离。
-15. **评审器视野隔离**：在途席位既能读取 `<snapshot_wt>` 内源码，又无法从 `<board>/round-NN/reviews/` 读到同轮先完成席位的报告，也读不到主工作树未跟踪的 `.env`。
+15. **快照与在途报告目录隔离**：在途席位可读取 `<snapshot_wt>` 内源码，`<snapshot_wt>` 不包含 `.env` 等被 Git 忽略的文件，席位默认挂载目录不包含主工作树 `<repo_root>`，且封轮前无法从 `<board>/round-NN/reviews/` 或 `logs/` 读到同轮其他席位的报告（无操作系统级读沙箱的同 UID 子进程仍保有 §3 所述的已知绝对路径直读主工作树 `.env` 与仓外目录的实测边界）。
 16. **同厂商不计独立票**：`code` 模式仅存在与作者同厂商或同 CLI 席位时，`check` 与 `cr-summary.md` 拒绝判定独立 CR 通过。
 17. **冻结项防重提**：已记入 `deferred.md` 的条目在后续轮次被无新证据重提时，填写 `重复 D1` 可合法放行收敛。
 18. **`auto` 与 `attended` 模式对称性**：相同评审报告下，有意见轮在 `attended` 模式强制等待一次人工 `release` 后方可结算，无意见有效轮直接校验票数收口；过期草稿写入返回 `409`，无原生会话凭 `author_gate_token` 防串轮，中途切 `auto` 保留用户明确决定，历史轮回看在清理 worktree 后仍可读取存档代码片段。
