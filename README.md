@@ -18,23 +18,18 @@
 ./install.sh
 ```
 
-脚本会将仓库软链接至 `~/.claude/skills/review-board`、`~/.codex/skills/review-board`、`~/.agents/skills/review-board`，并将可执行入口链接至 `~/.local/bin/review-board`。
+脚本会将仓库软链接至 `~/.claude/skills/review-board`、`~/.codex/skills/review-board`、`~/.agents/skills/review-board`，并将可执行入口链接至 `~/.local/bin/review-board`（无参数运行不会修改 `~/.review-board/reviewers.json`；仅挂载技能目录而未安装全局命令的环境亦可直接调用 `python3 <skill_dir>/scripts/board.py`）。
 
-### 住宅出口前置校验配置（`egress`）
+### 双 CLI 常用配置与可选住宅出口预设（`presets/`）
 
-默认席位（`codex`、`claude`、`agy`、`dsh`）均启用 `egress: "run_with_proxy"`，通过 `/bin/bash --noprofile --norc` + `TRANSPARENT_SHELL_BODIES` 透传启动评审器并校验出口环境。国内直连席位 `mcode`（MiniMax Code，**当前仅支持 macOS**）默认设为 `egress: "none"` 并自动剥离继承的代理环境变量，在 macOS 下强制通过 `/usr/bin/sandbox-exec` 每席位独立 `TMPDIR` 只读沙箱限制写入快照、主工作树、其他席位目录与 CLI 安装目录（非 macOS 平台在选席和启动阶段均 fail-closed 跳过/拒绝）；若对直连暴露本机出口 IP 有顾虑，可在 `~/.review-board/reviewers.json` 中显式移除或覆盖（同理，如需在个人本机让 `dsh` 直连，可在 `~/.review-board/reviewers.json` 为 `dsh` 覆写 `"egress": "none"`，系统同样会自动剥离继承代理变量）。脚本按以下顺序查找 `run-with-proxy.sh`：
-
-1. 环境变量 `REVIEW_BOARD_RWP_SCRIPT`
-2. `~/.review-board/reviewers.json` 中的席位级或顶层 `"rwp_script"` 字段
-3. 默认安装路径 `~/.local/share/run-with-proxy/run-with-proxy.sh`
-
-若你的本机环境未安装住宅出口校验器，可在 `~/.review-board/reviewers.json` 中显式覆盖席位配置（仅限本地/无需出口校验的场景设为 `"egress": "none"`）：
-
-```json
-{
-  "rwp_script": "/path/to/run-with-proxy.sh"
-}
-```
+- **公共默认直连（`default_egress: "none"`）**：开箱无需私人出口包装脚本即可运行（`mcode` 仅支持 macOS `/usr/bin/sandbox-exec` 只读沙箱，在 `"none"` 下与 `dsh` 自动剥离继承代理变量）。若本机仅安装了 `claude` 与 `codex`，可将以下字段合入 `~/.review-board/reviewers.json`（默认整轮预算 `1875` 秒；单次调用也可用 `--seats <另一席> --no-fallback`）：
+  ```json
+  {
+    "candidate_seats": ["codex", "claude"],
+    "fallback_seats": []
+  }
+  ```
+- **启用住宅出口前置校验预设**：如需让外部厂商席位强制经 `run-with-proxy.sh` 校验出口，执行 `python3 scripts/apply_preset.py residential-egress`（或 `./install.sh --preset residential-egress`）写入 `"default_egress": "run_with_proxy"`。包装器透传协议、脚本查找顺序、防静默直连约束与回退步骤见 [presets/README.md](presets/README.md)。
 
 ## Codex 通知
 

@@ -30,7 +30,19 @@ from .locks import (
     utc_now_iso,
 )
 from .privacy import scan_text
-from .runners import build_launch_spec, build_seat_record, derive_vendor, load_reviewers_config, write_dispatch_config_snapshot
+from .cli_specs import dynamic_default_xdg_rwp_path
+from .egress_config import (
+    validate_egress_value,
+    validate_roster_egress_ambiguity,
+    warn_unreferenced_default_xdg_rwp,
+)
+from .runners import (
+    build_launch_spec,
+    build_seat_record,
+    derive_vendor,
+    load_reviewers_config_with_meta,
+    write_dispatch_config_snapshot,
+)
 from .scheduling import (
     SCHEDULING_VERSION,
     compute_round_budget,
@@ -229,7 +241,7 @@ def cmd_open(args: argparse.Namespace) -> int:
 
     cfg_path = Path(args.reviewers_config).resolve() if args.reviewers_config else None
     try:
-        rev_cfg = load_reviewers_config(SKILL_ROOT, state_root, cfg_path)
+        rev_cfg, inherited_public_egress = load_reviewers_config_with_meta(SKILL_ROOT, state_root, cfg_path)
     except Exception as exc:
         print(f"错误: 读取 reviewers 配置失败: {exc}", file=sys.stderr)
         return 2
@@ -376,6 +388,22 @@ def cmd_open(args: argparse.Namespace) -> int:
         if sname not in (rev_cfg.get("seats") or {}):
             print(f"错误: 未在 reviewers 配置中找到席位 `{sname}`", file=sys.stderr)
             return 2
+    try:
+        validate_roster_egress_ambiguity(
+            rev_cfg,
+            inherited_public_egress,
+            [*seat_names, *fallback_names],
+            explicit_config_path=cfg_path,
+        )
+    except ValueError as exc:
+        print(f"错误: {exc}", file=sys.stderr)
+        return 2
+    warn_unreferenced_default_xdg_rwp(
+        inherited_public_egress,
+        [*seat_names, *fallback_names],
+        dynamic_default_xdg_rwp_path(),
+        explicit_config_path=cfg_path,
+    )
     for warn in selection_warnings:
         print(f"警告: {warn}", file=sys.stderr)
     if kind == "code" and not author_model and not (existing_board_meta and existing_board_meta.get("author_model")):
@@ -617,7 +645,7 @@ def cmd_open(args: argparse.Namespace) -> int:
                     origin="headless",
                     model=scfg.get("model"),
                     author_vendor=author_vendor,
-                    egress=str(scfg.get("egress") or "run_with_proxy"),
+                    egress=validate_egress_value(scfg["egress"], f"seats.{sname}.egress"),
                     delivered=snapshot["delivered_default"],
                     same_cli=same_cli,
                     extra={"author_vendor": author_vendor, "timeout_sec": seat_timeout(rev_cfg, sname)},
@@ -671,6 +699,11 @@ def cmd_open(args: argparse.Namespace) -> int:
                 "changed_files": snapshot["changed_files"],
                 "reviewers_config": str(cfg_path) if cfg_path else None,
                 "fallback_seats": fallback_names,
+                "fallback_egress": {
+                    fb: validate_egress_value(rev_cfg["seats"][fb]["egress"], f"seats.{fb}.egress")
+                    for fb in fallback_names
+                    if fb in (rev_cfg.get("seats") or {})
+                },
                 "fallback_triggered": False,
                 "expect_external": expect_ext,
                 "join_grace_sec": join_grace,

@@ -740,10 +740,23 @@ class SeatTimeoutDispatchTests(unittest.TestCase):
 
     def test_launch_failure_reason_is_redacted(self) -> None:
         token_like = "ghp_" + "Q" * 24
-        cfg = self._cfg("cfg.json", {
+        bad_egress_cfg = self._cfg("bad_egress.json", {
             "default_seats": ["odd"],
             "fallback_seats": [],
             "seats": {"odd": {"kind": "command", "model": "gpt-6.3-astra", "egress": token_like, "argv": [sys.executable, str(self.passer)], "timeout_sec": 5}},
+        })
+        bad_open = run_board(
+            ["open", PLAN, "--author-cli", "claude", "--author-model", "claude-opus-5-5", "--reviewers-config", str(bad_egress_cfg)],
+            state_home=self.state_home,
+            cwd=self.repo,
+        )
+        self.assertEqual(bad_open.returncode, 2)
+        self.assertNotIn(token_like, bad_open.stderr + bad_open.stdout)
+
+        cfg = self._cfg("cfg.json", {
+            "default_seats": ["odd"],
+            "fallback_seats": [],
+            "seats": {"odd": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [f"/nonexistent/{token_like}/bin"], "timeout_sec": 5}},
         })
         op = self._open(cfg)
         run_board(["dispatch", op["board_id"], "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)

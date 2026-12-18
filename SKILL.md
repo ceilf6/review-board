@@ -1,6 +1,6 @@
 ---
 name: review-board
-description: "跨 CLI 多厂商方案（plan）与代码（code）协作评审讨论区技能。当用户要求『开讨论区评审方案/代码』『多模型异构评审』『执行独立 CR』『人工把关/亲自把关每轮评审意见』『打开本地评审看板』『用 review-board 派发或加入评审』『加入讨论区 <ID>』，或希望消除人工搬运多模型评审意见、自动汇聚唤醒并防死抠边界循环时使用。"
+description: "跨 CLI 多厂商方案（plan）与代码（code）协作评审讨论区技能。当用户要求『开讨论区评审方案/代码』『多模型/跨 CLI 异构会审』『人工把关/亲自把关每轮评审意见』『打开本地评审看板』『用 review-board 派发或加入评审』『加入讨论区 <ID>』，或希望消除人工搬运多模型评审意见、自动汇聚唤醒并防死抠边界循环时使用。单宿主单轮常规代码 CR、测试有效性撤销实测或 bugfix 内置 CR 节点请改用单轮审查技能（如 independent-review），避免将普通单轮 CR 默认路由到多轮会审。"
 ---
 
 # review-board：跨 CLI 方案与代码协作评审讨论区
@@ -9,21 +9,36 @@ description: "跨 CLI 多厂商方案（plan）与代码（code）协作评审�
 
 完整架构与安全规范见同目录 [DESIGN.md](DESIGN.md)。
 
-## CLI 入口定位
+## CLI 入口定位与首次配置
 
-优先调用已安装到 `PATH` 的 `review-board`；若不在 `PATH` 中，直接调用本技能目录下的 `python3 <skill_dir>/scripts/board.py`（两者等价）：
+优先通过**当前加载的本技能目录**定位 `scripts/board.py`（支持仅挂载技能目录、未安装全局命令的环境；若已安装同源全局 `review-board` 亦可等价使用）：
 
 ```bash
+# 将 RB_SKILL_DIR 设为当前加载的 SKILL.md 所在目录
+RB_SKILL_DIR="<本 SKILL.md 所在目录>"
 rb() {
-  if command -v review-board >/dev/null 2>&1; then
+  if [ -f "$RB_SKILL_DIR/scripts/board.py" ]; then
+    python3 "$RB_SKILL_DIR/scripts/board.py" "$@"
+  elif command -v review-board >/dev/null 2>&1; then
     review-board "$@"
+  elif [ -f "$HOME/.claude/skills/review-board/scripts/board.py" ]; then
+    python3 "$HOME/.claude/skills/review-board/scripts/board.py" "$@"
+  elif [ -f "$HOME/.codex/skills/review-board/scripts/board.py" ]; then
+    python3 "$HOME/.codex/skills/review-board/scripts/board.py" "$@"
   else
     python3 "$HOME/.agents/skills/review-board/scripts/board.py" "$@"
   fi
 }
 ```
 
-> **出口校验前置说明**：默认席位（`codex`、`claude`、`agy`、`dsh`）要求存在住宅出口校验脚本（按 `REVIEW_BOARD_RWP_SCRIPT` → `~/.review-board/reviewers.json` 的 `rwp_script` → `~/.local/share/run-with-proxy/run-with-proxy.sh` 查找）；未配置时席位会安全阻断为 `blocked:egress`。`mcode`（MiniMax Code，**当前仅支持 macOS**，依赖 `/usr/bin/sandbox-exec` 只读沙箱）默认配置 `egress: "none"` 并自动剥离继承的代理环境变量，直接连接无需代理包装脚本；非 macOS 平台在选席与启动阶段会自动跳过或拒绝 `mcode`。
+- **仅安装 Claude 与 Codex 双 CLI 时的首次配置**：将以下字段合入 `${REVIEW_BOARD_HOME:-$HOME/.review-board}/reviewers.json`（保留你已有的其他字段；未使用出口包装器无需填写网络字段），两种作者会各自只选对方且无替补，默认时限下整轮预算为 `1875` 秒（若不写 `"fallback_seats": []`，仍会继承 `dsh` 替补，预算为 `2775` 秒）；单次调用也可直接用 `--seats <另一席> --no-fallback`：
+  ```json
+  {
+    "candidate_seats": ["codex", "claude"],
+    "fallback_seats": []
+  }
+  ```
+- **可选住宅出口前置校验（`presets/`）**：公共默认 `default_egress: "none"`（不经过外部出口包装器；`mcode` 仅支持 macOS `/usr/bin/sandbox-exec` 只读沙箱，在 `"none"` 下与 `dsh` 自动剥离继承代理变量）。如需强制经住宅出口校验脚本启动席位（或从早期依赖默认路径脚本的环境升级），请先执行 `python3 "$RB_SKILL_DIR/scripts/apply_preset.py" residential-egress` 激活预设，详见 [presets/README.md](presets/README.md)。
 
 ---
 

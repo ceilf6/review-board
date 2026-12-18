@@ -20,14 +20,39 @@ class DirtyWorktreeError(SnapshotError):
     """Raised when code mode selects 'commits' on a dirty working tree without confirmation."""
 
 
+GIT_REPO_LOCATOR_ENV_KEYS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_PREFIX",
+)
+
+
+def _sanitized_git_probe_env() -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in GIT_REPO_LOCATOR_ENV_KEYS}
+    env["LC_ALL"] = "C"
+    env["LANG"] = "C"
+    return env
+
+
 def _run_git(cwd: Path, args: list[str], input_bytes: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
     return subprocess.run(
         ["git", "-C", str(cwd), *args],
         input=input_bytes,
+        env=_sanitized_git_probe_env(),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         check=False,
     )
+
+
+def _run_git_probe(cwd: Path, args: list[str]) -> subprocess.CompletedProcess[bytes]:
+    return _run_git(cwd, args)
 
 
 def find_repo_roots(cwd: Path) -> tuple[Path, Path]:
@@ -95,13 +120,17 @@ def state_root_tracked_worktree(state_root: Path) -> Path | None:
     probe_dir = state_root.resolve()
     top = _run_git(probe_dir, ["rev-parse", "--show-toplevel"])
     if top.returncode != 0:
-        return None
+        err_txt = top.stderr.decode("utf-8", "replace").lower()
+        if "not a git repository" in err_txt:
+            return None
+        return probe_dir
     worktree = Path(top.stdout.decode("utf-8", "replace").strip()).resolve()
     tracked = _run_git(worktree, ["ls-files", "--", str(probe_dir)])
     if tracked.returncode != 0 or tracked.stdout.strip():
         return worktree
-    # Require Git to classify the state_root directory itself as ignored, not merely selected child patterns.
-    dir_ignored = _run_git(worktree, ["check-ignore", "-q", "--no-index", str(probe_dir)])
+    # Require Git to classify the state_root directory itself as ignored (trailing `/` covers directory-only rules).
+    dir_probe = f"{probe_dir}/"
+    dir_ignored = _run_git(worktree, ["check-ignore", "-q", "--no-index", dir_probe])
     if dir_ignored.returncode != 0:
         return worktree
     tok = secrets.token_hex(6)
@@ -111,6 +140,9 @@ def state_root_tracked_worktree(state_root: Path) -> Path | None:
     probe_paths = [
         probe_dir / "boards.json",
         probe_dir / ".registry.lock",
+        probe_dir / "reviewers.json",
+        probe_dir / "reviewers.json.pre-preset.bak",
+        probe_dir / ".config.lock",
         probe_dir / f"rb-probe-{tok}",
         probe_dir / f".rb-probe-{tok}",
         configs_bd / "round-01.dispatch-config.json",

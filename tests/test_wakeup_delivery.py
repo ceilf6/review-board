@@ -3,6 +3,8 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
+import re
+import shlex
 import sys
 import tempfile
 import unittest
@@ -10,6 +12,7 @@ from unittest.mock import patch
 
 from tests.test_board_core import REPO_ROOT, init_temp_git_repo, run_board, write_fake_reviewer_script
 from rb_lib.cmd_round import _deliver_wakeup_once
+from rb_lib.entrypoint import BOARD_SCRIPT, format_self_board_command
 from rb_lib.locks import file_lock
 
 
@@ -78,7 +81,28 @@ print(f'## 结论: 通过\n## 快照: {snap}')
         self.start()
         self.dispatch()
         msg = self.log.read_text()
-        self.assertIn(f"review-board collect {self.bid} --round 1 --if-generation 1", msg)
+        cmd_match = re.search(r"`([^`]+)`", msg)
+        self.assertIsNotNone(cmd_match, msg)
+        parsed_cmd = shlex.split(cmd_match.group(1))
+        expected_tail = ["collect", self.bid, "--round", "1", "--if-generation", "1"]
+        self.assertIn(
+            parsed_cmd,
+            (
+                ["review-board", *expected_tail],
+                [sys.executable, str(BOARD_SCRIPT), *expected_tail],
+            ),
+        )
+        spaced_board = Path("/tmp/skill dir with spaces/scripts/board.py")
+        with patch("rb_lib.entrypoint.BOARD_SCRIPT", spaced_board), patch("rb_lib.entrypoint.shutil.which", return_value=None):
+            self.assertEqual(
+                shlex.split(format_self_board_command(*expected_tail)),
+                [sys.executable, str(spaced_board), *expected_tail],
+            )
+        with patch("rb_lib.entrypoint.shutil.which", return_value=str(BOARD_SCRIPT)):
+            self.assertEqual(
+                format_self_board_command(*expected_tail),
+                f"review-board collect {self.bid} --round 1 --if-generation 1",
+            )
         self.assertIn(f"[review-board:wakeup:{self.bid}:r01:g1]", msg)
         self.assertNotIn("inbox.md", msg)
         args = ("collect", self.bid, "--round", "1", "--if-generation", "1")

@@ -7,14 +7,18 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
+import shlex
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+from rb_lib.entrypoint import BOARD_SCRIPT  # noqa: E402
 from rb_lib.observability import build_cli_upgrade_hints  # noqa: E402
 from rb_lib.retry import decide_retry, is_model_unsupported_failure  # noqa: E402
 
@@ -67,10 +71,33 @@ class ModelUnsupportedDetectionTests(unittest.TestCase):
             {"seat_id": "seat-01", "display_name": "codex", "model": "gpt-6.3-astra", "model_unsupported": True},
             {"seat_id": "seat-02", "display_name": "agy", "model": "carbon-high", "status": "failed"},
         ]}
-        hints = build_cli_upgrade_hints("demo", rdata)
+        with mock.patch("rb_lib.entrypoint.shutil.which", return_value=None):
+            hints = build_cli_upgrade_hints("demo", rdata)
         self.assertEqual([h["seat_id"] for h in hints], ["seat-01"])
         self.assertIn("gpt-6.3-astra", hints[0]["message"])
-        self.assertIn("review-board dispatch demo --retry-failed", hints[0]["message"])
+        cmds_fallback = re.findall(r"`([^`]+)`", hints[0]["message"])
+        self.assertTrue(cmds_fallback)
+        self.assertEqual(
+            shlex.split(cmds_fallback[-1]),
+            [sys.executable, str(BOARD_SCRIPT), "dispatch", "demo", "--retry-failed"],
+        )
+
+        spaced_board = Path("/tmp/skill dir with spaces/scripts/board.py")
+        with (
+            mock.patch("rb_lib.entrypoint.BOARD_SCRIPT", spaced_board),
+            mock.patch("rb_lib.entrypoint.shutil.which", return_value=None),
+        ):
+            hints_spaced = build_cli_upgrade_hints("demo", rdata)
+        cmds_spaced = re.findall(r"`([^`]+)`", hints_spaced[0]["message"])
+        self.assertTrue(cmds_spaced)
+        self.assertEqual(
+            shlex.split(cmds_spaced[-1]),
+            [sys.executable, str(spaced_board), "dispatch", "demo", "--retry-failed"],
+        )
+
+        with mock.patch("rb_lib.entrypoint.shutil.which", return_value=str(BOARD_SCRIPT)):
+            hints_same = build_cli_upgrade_hints("demo", rdata)
+        self.assertIn("`review-board dispatch demo --retry-failed`", hints_same[0]["message"])
         self.assertEqual(build_cli_upgrade_hints("demo", {"seats": rdata["seats"][1:]}), [])
 
 

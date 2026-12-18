@@ -10,8 +10,15 @@ import shutil
 import sys
 from typing import Any
 
+from .egress_config import PUBLIC_DEFAULT_EGRESS, validate_egress_value
+
 TRANSPARENT_BODY = 'exec "$@" >&3 2>&4 3>&- 4>&-'
-DEFAULT_XDG_RWP_PATH = Path.home() / ".local/share/run-with-proxy/run-with-proxy.sh"
+_IMPORT_TIME_XDG_RWP_PATH = Path.home() / ".local/share/run-with-proxy/run-with-proxy.sh"
+DEFAULT_XDG_RWP_PATH = _IMPORT_TIME_XDG_RWP_PATH
+SYSTEM_FALLBACK_BIN_DIRS: tuple[Path, ...] = (
+    Path("/opt/homebrew/bin"),
+    Path("/usr/local/bin"),
+)
 STRIPPED_SEAT_ENV_KEYS = frozenset({
     "BASH_ENV",
     "ENV",
@@ -66,12 +73,22 @@ class EgressScriptMissingError(FileNotFoundError):
     """Raised when residential egress wrapper script is required (`egress == 'run_with_proxy'`) but missing."""
 
 
-def resolve_rwp_script(seat_cfg: dict[str, Any], global_rwp_script: str | None = None) -> Path:
+def dynamic_default_xdg_rwp_path() -> Path:
+    return Path.home() / ".local/share/run-with-proxy/run-with-proxy.sh"
+
+
+def resolve_rwp_script_shared(
+    seat_cfg: dict[str, Any],
+    global_rwp_script: str | None = None,
+    *,
+    default_xdg_path: Path | None = None,
+) -> Path:
+    xdg_path = default_xdg_path if default_xdg_path is not None else dynamic_default_xdg_rwp_path()
     candidates = [
         os.environ.get("REVIEW_BOARD_RWP_SCRIPT", "").strip(),
         str(seat_cfg.get("rwp_script") or "").strip(),
         str(global_rwp_script or "").strip(),
-        str(DEFAULT_XDG_RWP_PATH),
+        str(xdg_path),
     ]
     for raw in candidates:
         if not raw:
@@ -81,8 +98,13 @@ def resolve_rwp_script(seat_cfg: dict[str, Any], global_rwp_script: str | None =
             return p.resolve()
     raise EgressScriptMissingError(
         "未找到住宅出口校验脚本（已检查环境变量 REVIEW_BOARD_RWP_SCRIPT、~/.review-board/reviewers.json 的 rwp_script "
-        f"以及默认路径 {DEFAULT_XDG_RWP_PATH}）。请配置脚本路径，或在本地测试席位显式设置 egress='none'。"
+        f"以及默认路径 {xdg_path}）。请配置脚本路径，或在配置中显式设置 egress='none'。"
     )
+
+
+def resolve_rwp_script(seat_cfg: dict[str, Any], global_rwp_script: str | None = None) -> Path:
+    custom_xdg = DEFAULT_XDG_RWP_PATH if DEFAULT_XDG_RWP_PATH != _IMPORT_TIME_XDG_RWP_PATH else None
+    return resolve_rwp_script_shared(seat_cfg, global_rwp_script, default_xdg_path=custom_xdg)
 
 
 def resolve_cli_binary(cli_name: str, *, extra_dirs: tuple[Path, ...] = ()) -> str | None:
@@ -95,8 +117,7 @@ def resolve_cli_binary(cli_name: str, *, extra_dirs: tuple[Path, ...] = ()) -> s
     for fallback_dir in (
         Path.home() / ".local/bin",
         *extra_dirs,
-        Path("/opt/homebrew/bin"),
-        Path("/usr/local/bin"),
+        *SYSTEM_FALLBACK_BIN_DIRS,
     ):
         cand = fallback_dir / cli_name
         if cand.is_file() and os.access(cand, os.X_OK):
@@ -131,7 +152,12 @@ def build_sanitized_seat_env(
             path_parts.insert(0, ep)
     src["PATH"] = ":".join(path_parts)
 
-    if seat_cfg.get("kind") in ("mcode", "dsh") and str(seat_cfg.get("egress") or "run_with_proxy") == "none":
+    effective_egress = (
+        validate_egress_value(seat_cfg["egress"], "seat.egress")
+        if "egress" in seat_cfg
+        else PUBLIC_DEFAULT_EGRESS
+    )
+    if seat_cfg.get("kind") in ("mcode", "dsh") and effective_egress == "none":
         for proxy_key in (
             "http_proxy",
             "https_proxy",

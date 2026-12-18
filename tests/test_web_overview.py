@@ -353,11 +353,13 @@ if {bool(body)!r}:
         reg_path = self.state_home / "boards.json"
         reg = read_json(reg_path)
         reg["boards"][bid1]["path"] = str(sym_link)
+        reg["boards"][bid2]["created_at"] = "2099-01-01T00:00:01Z"
         atomic_write_json(reg_path, reg)
 
         b2_json = Path(op2["board_dir"]) / "board.json"
         b2_meta = read_json(b2_json)
         del b2_meta["repo_root"]
+        b2_meta["created_at"] = "2099-01-01T00:00:01Z"
         atomic_write_json(b2_json, b2_meta)
 
         idx = web_projection.build_boards_index_payload(self.state_home)

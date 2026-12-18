@@ -42,6 +42,14 @@ from .retry import (
     release_retry_plan,
     reset_manual_retry_state,
 )
+from .cli_specs import dynamic_default_xdg_rwp_path
+from .egress_config import (
+    LEGACY_DEFAULT_EGRESS,
+    load_explicit_override_reviewers_config,
+    validate_dispatch_override_no_implicit_downgrade,
+    validate_roster_egress_ambiguity,
+    warn_unreferenced_default_xdg_rwp,
+)
 from .runners import (
     RETRYABLE_FAILURE_STATUSES,
     EgressScriptMissingError,
@@ -51,7 +59,7 @@ from .runners import (
     build_launch_spec,
     finalize_finished_seat,
     kill_running_seat,
-    load_reviewers_config,
+    load_reviewers_config_with_meta,
     poll_running_seat,
     publish_persisted_staged_seats,
     read_dispatch_config_snapshot,
@@ -111,8 +119,51 @@ def _load_dispatch_reviewers_config(
 ) -> dict[str, Any]:
     """Explicit `--reviewers-config` > frozen per-round snapshot > path recorded at open (legacy rounds only)."""
     if args.reviewers_config:
-        cfg = load_reviewers_config(SKILL_ROOT, state_root, Path(args.reviewers_config).resolve())
+        explicit_cfg_path = Path(args.reviewers_config).resolve()
+        cfg, inherited_public, explicit_none = load_explicit_override_reviewers_config(
+            SKILL_ROOT, explicit_cfg_path
+        )
+        try:
+            prior_frozen = read_dispatch_config_snapshot(state_root, board_id, round_num)
+        except ValueError:
+            prior_frozen = None
+        roster_keys = [
+            (s.get("seat_key") if isinstance(s.get("seat_key"), str) else str(s.get("display_name") or ""))
+            for s in round_meta.get("seats", [])
+            if s.get("origin") == "headless"
+        ] + [(k if isinstance(k, str) else str(k)) for k in (round_meta.get("fallback_seats") or [])]
+        validate_roster_egress_ambiguity(
+            cfg,
+            inherited_public,
+            roster_keys,
+            explicit_config_path=explicit_cfg_path,
+        )
+        validate_dispatch_override_no_implicit_downgrade(
+            cfg,
+            explicit_none,
+            round_meta,
+            prior_frozen_cfg=prior_frozen,
+        )
+        warn_unreferenced_default_xdg_rwp(
+            inherited_public,
+            roster_keys,
+            dynamic_default_xdg_rwp_path(),
+            explicit_config_path=explicit_cfg_path,
+        )
         write_dispatch_config_snapshot(state_root, board_id, round_num, cfg)
+        fb_map = dict(round_meta.get("fallback_egress")) if isinstance(round_meta.get("fallback_egress"), dict) else {}
+        cfg_seats = cfg.get("seats") or {}
+        for fb_raw in round_meta.get("fallback_seats") or []:
+            fb_key = fb_raw if isinstance(fb_raw, str) else str(fb_raw or "")
+            if fb_key in cfg_seats and isinstance(cfg_seats[fb_key], dict) and "egress" in cfg_seats[fb_key]:
+                fb_map[fb_key] = cfg_seats[fb_key]["egress"]
+        round_meta["fallback_egress"] = fb_map
+        for srec in round_meta.get("seats", []):
+            if srec.get("origin") != "headless" or srec.get("status") == "done":
+                continue
+            skey = srec.get("seat_key") if isinstance(srec.get("seat_key"), str) else str(srec.get("display_name") or "")
+            if skey in cfg_seats and isinstance(cfg_seats[skey], dict) and "egress" in cfg_seats[skey]:
+                srec["egress"] = cfg_seats[skey]["egress"]
         return cfg
     frozen = read_dispatch_config_snapshot(state_root, board_id, round_num)
     if frozen is not None:
@@ -122,7 +173,12 @@ def _load_dispatch_reviewers_config(
             f"缺少第 {round_num:02d} 轮冻结配置快照（可通过 --reviewers-config 显式指定配置文件恢复）"
         )
     cfg_str = round_meta.get("reviewers_config")
-    cfg = load_reviewers_config(SKILL_ROOT, state_root, Path(str(cfg_str)).resolve() if cfg_str else None)
+    cfg, _ = load_reviewers_config_with_meta(
+        SKILL_ROOT,
+        state_root,
+        Path(str(cfg_str)).resolve() if cfg_str else None,
+        fallback_default_egress=LEGACY_DEFAULT_EGRESS,
+    )
     write_dispatch_config_snapshot(state_root, board_id, round_num, cfg)
     return cfg
 

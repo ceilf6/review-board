@@ -40,9 +40,14 @@ class TestMcodeSeat(unittest.TestCase):
         self.assertEqual(compute_independence("anthropic", derive_vendor(mcode["model"])), "independent")
         self.assertEqual(compute_independence("openai", derive_vendor(mcode["model"])), "independent")
 
-        # Existing default seats (including dsh) keep residential-proxy egress by default.
-        for proxied in ("codex", "claude", "agy", "dsh"):
-            self.assertEqual(cfg["seats"][proxied]["egress"], "run_with_proxy", proxied)
+        # Raw default omits seat-level egress on the 4 general seats so presets can switch default_egress, while mcode stays explicit "none".
+        self.assertEqual(cfg["default_egress"], "none")
+        for sname in ("codex", "claude", "agy", "dsh"):
+            self.assertNotIn("egress", cfg["seats"][sname], sname)
+        from rb_lib.runners import load_reviewers_config
+        effective = load_reviewers_config(SKILL_ROOT, Path(tempfile.gettempdir()) / "rb-nonexistent-mcode-state")
+        for sname in ("codex", "claude", "agy", "mcode", "dsh"):
+            self.assertEqual(effective["seats"][sname]["egress"], "none", sname)
 
         # On non-macOS hosts, candidate selection skips mcode and explicit --seats mcode fails fast.
         with mock.patch("rb_lib.scheduling.sys.platform", "linux"):
@@ -110,13 +115,19 @@ class TestMcodeSeat(unittest.TestCase):
             for key in ("http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
                 self.assertNotIn(key, env, f"{kind} should strip {key}")
 
-        # Omitted egress defaults to run_with_proxy (consistent with spawn_seat) and does not strip proxy vars.
+        # Omitted egress defaults to public "none" (strips proxy vars for mcode), while explicit run_with_proxy keeps them.
         mcode_default_egress = build_sanitized_seat_env(
             {"kind": "mcode", "model": "minimax/MiniMax-M4"},
             base_env=base_env,
         )
-        self.assertEqual(mcode_default_egress.get("HTTP_PROXY"), "http://127.0.0.1:7897")
+        self.assertNotIn("HTTP_PROXY", mcode_default_egress)
         self.assertIn(minimax_bin, mcode_default_egress["PATH"].split(":"))
+
+        mcode_proxied_egress = build_sanitized_seat_env(
+            {"kind": "mcode", "egress": "run_with_proxy", "model": "minimax/MiniMax-M4"},
+            base_env=base_env,
+        )
+        self.assertEqual(mcode_proxied_egress.get("HTTP_PROXY"), "http://127.0.0.1:7897")
 
         # Sibling seats must not gain ~/.minimax-code/bin in PATH or binary discovery.
         codex_env = build_sanitized_seat_env(

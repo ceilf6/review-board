@@ -372,7 +372,7 @@ class Round6RegressionTests(unittest.TestCase):
         err_buf = io.StringIO()
         try:
             os.chdir(self.repo)
-            with patch.dict(os.environ, {"REVIEW_BOARD_HOME": str(self.state_home)}), patch(
+            with patch.dict(os.environ, {"REVIEW_BOARD_HOME": str(self.state_home), "REVIEW_BOARD_RWP_SCRIPT": ""}), patch(
                 "rb_lib.snapshots.chmod_readonly_recursive",
                 side_effect=OSError("simulated readonly chmod error"),
             ), patch("sys.stderr", err_buf):
