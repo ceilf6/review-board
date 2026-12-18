@@ -83,7 +83,7 @@ subprocess.run([{sys.executable!r}, {str(BOARD_PY)!r}, 'collect', bid], env=env,
         o = json.loads(run_board(
             [
                 "open",
-                "site/sessions/plans/2026-11-28-theme-switching.md",
+                "docs/sessions/plans/input-validation.md",
                 "--author-cli", "codex",
                 "--author-model", "gpt-6.3-astra",
                 "--author-session", session_uuid,
@@ -150,7 +150,7 @@ subprocess.run([{sys.executable!r}, {str(BOARD_PY)!r}, 'collect', bid], env=env,
         }), encoding="utf-8")
 
         o = json.loads(run_board(
-            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)],
+            ["open", "docs/sessions/plans/input-validation.md", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)],
             state_home=self.state_home,
             cwd=self.repo,
         ).stdout)
@@ -231,7 +231,7 @@ subprocess.run([{sys.executable!r}, {str(BOARD_PY)!r}, 'collect', bid], env=env,
                 "RUN_WITH_PROXY_EXPECTED_IP": "203.0.113.99",
             })
             o2 = json.loads(run_board(
-                ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)],
+                ["open", "docs/sessions/plans/input-validation.md", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)],
                 state_home=self.state_home,
                 cwd=self.repo,
             ).stdout)
@@ -294,7 +294,7 @@ open(out_file, 'w', encoding='utf-8').write(
         }), encoding="utf-8")
 
         o = json.loads(run_board(
-            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)],
+            ["open", "docs/sessions/plans/input-validation.md", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)],
             state_home=self.state_home,
             cwd=self.repo,
         ).stdout)
@@ -323,8 +323,8 @@ open(out_file, 'w', encoding='utf-8').write(
 
         dev_wt = self.base / "short_lived_worktree"
         subprocess.run(["git", "-C", str(self.repo), "worktree", "add", "-b", "feat/iso", str(dev_wt), "main"], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        (dev_wt / "site/sessions/plans").mkdir(parents=True, exist_ok=True)
-        (dev_wt / "site/sessions/plans/2026-11-28-theme-switching.md").write_text(
+        (dev_wt / "docs/sessions/plans").mkdir(parents=True, exist_ok=True)
+        (dev_wt / "docs/sessions/plans/input-validation.md").write_text(
             "# Linked Worktree Plan\nVerify `src/app.py`.\n",
             encoding="utf-8",
         )
@@ -396,7 +396,7 @@ print(json.dumps({{'status': 'SUCCESS', 'structured_output': {{'verdict': '通�
         }), encoding="utf-8")
 
         for mode_args in (
-            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "iso-plan"],
+            ["open", "docs/sessions/plans/input-validation.md", "--id", "iso-plan"],
             ["open", "--code", "--base", "main", "--head", "HEAD", "--id", "iso-code"],
         ):
             o = json.loads(run_board(
@@ -460,7 +460,7 @@ print(f'## 结论: 通过\\n## 快照: {snap}')
         }), encoding="utf-8")
 
         o_fb = json.loads(run_board(
-            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "fb-test", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_fb)],
+            ["open", "docs/sessions/plans/input-validation.md", "--id", "fb-test", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_fb)],
             state_home=self.state_home,
             cwd=self.repo,
         ).stdout)

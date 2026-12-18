@@ -137,7 +137,7 @@ class Round9RegressionTests(unittest.TestCase):
         }), encoding="utf-8")
 
         op = json.loads(run_board(
-            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "pgid-recover", "--author-model", "claude-opus-5-5-high", "--seats", "codex", "--reviewers-config", str(cfg)],
+            ["open", "docs/sessions/plans/input-validation.md", "--id", "pgid-recover", "--author-model", "claude-opus-5-5-high", "--seats", "codex", "--reviewers-config", str(cfg)],
             state_home=self.state_home,
             cwd=self.repo,
         ).stdout)
@@ -239,7 +239,7 @@ class Round9RegressionTests(unittest.TestCase):
         op = json.loads(run_board(
             [
                 "open",
-                "site/sessions/plans/2026-11-28-theme-switching.md",
+                "docs/sessions/plans/input-validation.md",
                 "--id",
                 "wake-dedupe",
                 "--author-cli",

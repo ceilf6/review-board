@@ -75,7 +75,7 @@ class Round8RegressionTests(unittest.TestCase):
         }), encoding="utf-8")
 
         op = json.loads(run_board(
-            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "mid-batch", "--author-model", "claude-opus-5-5-high", "--seats", "s1,s2", "--reviewers-config", str(cfg)],
+            ["open", "docs/sessions/plans/input-validation.md", "--id", "mid-batch", "--author-model", "claude-opus-5-5-high", "--seats", "s1,s2", "--reviewers-config", str(cfg)],
             state_home=self.state_home,
             cwd=self.repo,
         ).stdout)
@@ -130,7 +130,7 @@ class Round8RegressionTests(unittest.TestCase):
             },
         }), encoding="utf-8")
         op2 = json.loads(run_board(
-            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "egress-iso", "--author-model", "claude-opus-5-5-high", "--seats", "s1", "--reviewers-config", str(cfg_retry)],
+            ["open", "docs/sessions/plans/input-validation.md", "--id", "egress-iso", "--author-model", "claude-opus-5-5-high", "--seats", "s1", "--reviewers-config", str(cfg_retry)],
             state_home=self.state_home,
             cwd=self.repo,
         ).stdout)
@@ -177,7 +177,7 @@ class Round8RegressionTests(unittest.TestCase):
         }), encoding="utf-8")
 
         op_rej = json.loads(run_board(
-            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "dsh-egress-block", "--author-model", "claude-opus-5-5-high", "--seats", "dsh", "--reviewers-config", str(cfg_rej)],
+            ["open", "docs/sessions/plans/input-validation.md", "--id", "dsh-egress-block", "--author-model", "claude-opus-5-5-high", "--seats", "dsh", "--reviewers-config", str(cfg_rej)],
             state_home=self.state_home,
             cwd=self.repo,
         ).stdout)
@@ -228,7 +228,7 @@ class Round8RegressionTests(unittest.TestCase):
         }), encoding="utf-8")
 
         op_ok = json.loads(run_board(
-            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "dsh-egress-pass", "--author-model", "claude-opus-5-5-high", "--seats", "dsh", "--reviewers-config", str(cfg_ok)],
+            ["open", "docs/sessions/plans/input-validation.md", "--id", "dsh-egress-pass", "--author-model", "claude-opus-5-5-high", "--seats", "dsh", "--reviewers-config", str(cfg_ok)],
             state_home=self.state_home,
             cwd=self.repo,
         ).stdout)

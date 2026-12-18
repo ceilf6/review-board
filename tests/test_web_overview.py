@@ -113,7 +113,7 @@ if {bool(body)!r}:
         self._set_reviewer("通过", "")
         op_b = self.cli(
             "open",
-            "site/sessions/plans/2026-11-28-theme-switching.md",
+            "docs/sessions/plans/input-validation.md",
             "--id",
             "beta-plan",
             "--author-cli",
@@ -137,7 +137,7 @@ if {bool(body)!r}:
         self._set_reviewer("请求修改", "### [R1] 方案边界\n- 严重度: major\n- 依据: §1\n- 影响: 偏差\n- 建议: 补充")
         op_a1 = self.cli(
             "open",
-            "site/sessions/plans/2026-11-28-theme-switching.md",
+            "docs/sessions/plans/input-validation.md",
             "--id",
             "alpha-plan",
             "--author-cli",
@@ -193,7 +193,7 @@ if {bool(body)!r}:
         # 4) Repo A Board 3: unsealed board with singleton session (pending -> running -> unsealed timeout fallback)
         op_a3 = self.cli(
             "open",
-            "site/sessions/plans/2026-11-28-theme-switching.md",
+            "docs/sessions/plans/input-validation.md",
             "--id",
             "alpha-extra",
             "--author-cli",
@@ -304,7 +304,7 @@ if {bool(body)!r}:
         self._set_reviewer("通过", "")
         op1 = self.cli(
             "open",
-            "site/sessions/plans/2026-11-28-theme-switching.md",
+            "docs/sessions/plans/input-validation.md",
             "--id",
             "sib-plan",
             "--author-cli",
@@ -400,7 +400,7 @@ if {bool(body)!r}:
         self._set_reviewer("通过", "")
         op_ok = self.cli(
             "open",
-            "site/sessions/plans/2026-11-28-theme-switching.md",
+            "docs/sessions/plans/input-validation.md",
             "--id",
             "healthy-board",
             "--author-cli",
@@ -623,7 +623,7 @@ print(f'## 结论: 通过\n## 快照: {snap}')
         # 5) Open plan + code boards in same session -> verify /api/boards, /api/boards/<id>, and /board/<id> HTML
         op_plan = self.cli(
             "open",
-            "site/sessions/plans/2026-11-28-theme-switching.md",
+            "docs/sessions/plans/input-validation.md",
             "--id",
             "ov-plan",
             "--author-cli",

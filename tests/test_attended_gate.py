@@ -94,7 +94,7 @@ print({items_md!r})
     def open_plan(self, *extra: str, session: str | None = "owner-sess", rc: int = 0) -> dict | None:
         return self.cli(
             "open",
-            "site/sessions/plans/2026-11-28-theme-switching.md",
+            "docs/sessions/plans/input-validation.md",
             "--id",
             "att-demo",
             "--author-cli",
@@ -125,7 +125,7 @@ class AttendedGateTests(AttendedTestMixin, unittest.TestCase):
         # Conflicting flags rejected
         self.cli(
             "open",
-            "site/sessions/plans/2026-11-28-theme-switching.md",
+            "docs/sessions/plans/input-validation.md",
             "--id",
             "conflict-board",
             "--attended",
@@ -139,7 +139,7 @@ class AttendedGateTests(AttendedTestMixin, unittest.TestCase):
         # Open a new attended board (via `human` alias) with queue wakeup and require-clean=2 to test round 2 inheritance
         op_r1 = self.cli(
             "open",
-            "site/sessions/plans/2026-11-28-theme-switching.md",
+            "docs/sessions/plans/input-validation.md",
             "--id",
             "inh-board",
             "--author-cli",
@@ -169,7 +169,7 @@ class AttendedGateTests(AttendedTestMixin, unittest.TestCase):
         # Round 2 omits --decision-mode and switches --wakeup wait -> inherits attended!
         op_r2 = self.cli(
             "open",
-            "site/sessions/plans/2026-11-28-theme-switching.md",
+            "docs/sessions/plans/input-validation.md",
             "--id",
             "inh-board",
             "--wakeup",
@@ -201,7 +201,7 @@ class AttendedGateTests(AttendedTestMixin, unittest.TestCase):
         write_fake_reviewer_script(self.reviewer_py, "sys.exit(1)")
         op_fail = self.cli(
             "open",
-            "site/sessions/plans/2026-11-28-theme-switching.md",
+            "docs/sessions/plans/input-validation.md",
             "--id",
             "att-all-fail",
             "--attended",
@@ -293,7 +293,7 @@ class AttendedGateTests(AttendedTestMixin, unittest.TestCase):
         # Case B: Host without native session ID -> generates per-round author_gate_token
         op2 = self.cli(
             "open",
-            "site/sessions/plans/2026-11-28-theme-switching.md",
+            "docs/sessions/plans/input-validation.md",
             "--id",
             "no-native-sess",
             "--author-cli",
@@ -335,7 +335,7 @@ class AttendedGateTests(AttendedTestMixin, unittest.TestCase):
         # Round 2 requires round 1's gate token on open, then issues a distinct round 2 gate token
         self.cli(
             "open",
-            "site/sessions/plans/2026-11-28-theme-switching.md",
+            "docs/sessions/plans/input-validation.md",
             "--id",
             "no-native-sess",
             "--wakeup",
@@ -347,7 +347,7 @@ class AttendedGateTests(AttendedTestMixin, unittest.TestCase):
         )
         op2_r2 = self.cli(
             "open",
-            "site/sessions/plans/2026-11-28-theme-switching.md",
+            "docs/sessions/plans/input-validation.md",
             "--id",
             "no-native-sess",
             "--gate-token",

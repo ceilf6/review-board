@@ -96,7 +96,7 @@ class Round2RegressionTests(unittest.TestCase):
 
     def test_r3_and_rg1_rg2_privacy_scans_beyond_inline_limit_and_recovers_on_reopen(self) -> None:
         """R3 + Repo Guard #1 & #2: 超出 max-inline-bytes 尾部的敏感串仍被拦截，且修复后同一讨论区可原地重开无死锁、无残留 worktree。"""
-        big_plan = self.repo / "site/sessions/plans/big-plan.md"
+        big_plan = self.repo / "docs/sessions/plans/big-plan.md"
         padding = "Safe architectural paragraph line.\n" * 120  # > 3000 bytes
         leaky_tail = "DEPLOY_" + "HOST=" + "198.18" + ".0.77\n"
         big_plan.write_text("# Big Plan\n\n" + padding + leaky_tail, encoding="utf-8")
@@ -150,7 +150,7 @@ class Round2RegressionTests(unittest.TestCase):
         }), encoding="utf-8")
 
         o = json.loads(run_board(
-            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--expect", "1", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)],
+            ["open", "docs/sessions/plans/input-validation.md", "--expect", "1", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)],
             state_home=self.state_home,
             cwd=self.repo,
         ).stdout)
@@ -253,7 +253,7 @@ class Round2RegressionTests(unittest.TestCase):
 
         # R7: require_clean=2 across two distinct rounds
         o_clean = json.loads(run_board(
-            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "streak2", "--require-clean", "2", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_open)],
+            ["open", "docs/sessions/plans/input-validation.md", "--id", "streak2", "--require-clean", "2", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_open)],
             state_home=self.state_home,
             cwd=self.repo,
         ).stdout)
@@ -268,7 +268,7 @@ class Round2RegressionTests(unittest.TestCase):
         self.assertFalse(cls_again["converged"])
 
         # Open & run Round 2 -> reaches 2/2 and converges!
-        run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "streak2", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_open)], state_home=self.state_home, cwd=self.repo)
+        run_board(["open", "docs/sessions/plans/input-validation.md", "--id", "streak2", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_open)], state_home=self.state_home, cwd=self.repo)
         run_board(["dispatch", bid_s, "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
         cls_r2 = json.loads(run_board(["close", bid_s], state_home=self.state_home, cwd=self.repo).stdout)
         self.assertTrue(cls_r2["converged"])
@@ -314,7 +314,7 @@ class Round2RegressionTests(unittest.TestCase):
         }), encoding="utf-8")
 
         o_jit = json.loads(run_board(
-            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "jit-board", "--timeout", "1", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_jit)],
+            ["open", "docs/sessions/plans/input-validation.md", "--id", "jit-board", "--timeout", "1", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_jit)],
             state_home=self.state_home,
             cwd=self.repo,
         ).stdout)

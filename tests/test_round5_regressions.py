@@ -70,7 +70,7 @@ class Round5RegressionTests(unittest.TestCase):
 
         # Case A: Kill dispatch mid-flight (at 0.3s) and immediately re-run dispatch while seat is STILL running
         oa = json.loads(run_board(
-            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "exec-mid", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)],
+            ["open", "docs/sessions/plans/input-validation.md", "--id", "exec-mid", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)],
             state_home=self.state_home,
             cwd=self.repo,
         ).stdout)
@@ -100,7 +100,7 @@ class Round5RegressionTests(unittest.TestCase):
         # Case B: Kill dispatch mid-flight, wait for seat to finish completely (`exit.rc` written), THEN re-run dispatch
         run_count_file.write_text("", encoding="utf-8")
         ob = json.loads(run_board(
-            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "exec-post", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)],
+            ["open", "docs/sessions/plans/input-validation.md", "--id", "exec-post", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)],
             state_home=self.state_home,
             cwd=self.repo,
         ).stdout)
@@ -138,12 +138,12 @@ class Round5RegressionTests(unittest.TestCase):
         }), encoding="utf-8")
 
         # 1. Simulate interrupted first open: `board.pending.json` + `round-01/round.json` exist, `board.json` missing
-        bdir = self.repo / "site/sessions/reviews/orphan-open"
+        bdir = self.repo / "docs/sessions/reviews/orphan-open"
         (bdir / "round-01/input").mkdir(parents=True, exist_ok=True)
         (bdir / "board.pending.json").write_text(json.dumps({"board_id": "abcd1234", "pending_round": 1}), encoding="utf-8")
         (bdir / "round-01/round.json").write_text(json.dumps({"board_id": "abcd1234", "round": 1}), encoding="utf-8")
 
-        r1 = run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "orphan-open", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)], state_home=self.state_home, cwd=self.repo)
+        r1 = run_board(["open", "docs/sessions/plans/input-validation.md", "--id", "orphan-open", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)], state_home=self.state_home, cwd=self.repo)
         self.assertEqual(r1.returncode, 0, r1.stderr)
         o1 = json.loads(r1.stdout)
         self.assertEqual(o1["round"], 1)
@@ -157,7 +157,7 @@ class Round5RegressionTests(unittest.TestCase):
         (bdir / "board.pending.json").write_text(json.dumps({"board_id": o1["board_id"], "pending_round": 2}), encoding="utf-8")
         (bdir / "round-02/round.json").write_text(json.dumps({"board_id": o1["board_id"], "round": 2}), encoding="utf-8")
 
-        r2 = run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "orphan-open", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)], state_home=self.state_home, cwd=self.repo)
+        r2 = run_board(["open", "docs/sessions/plans/input-validation.md", "--id", "orphan-open", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)], state_home=self.state_home, cwd=self.repo)
         self.assertEqual(r2.returncode, 0, r2.stderr)
         self.assertEqual(json.loads(r2.stdout)["round"], 2)
 
@@ -188,14 +188,14 @@ class Round5RegressionTests(unittest.TestCase):
         self.assertNotIn("本地工作区评审完成", cr_txt)
         self.assertIn("未收敛", cr_txt)
 
-        # Finding 4: Two plan docs in same repo under `site/sessions/plans/dup-stem.md` and `sessions/plans/dup-stem.md` auto-disambiguate
-        p_site = self.repo / "site/sessions/plans/dup-stem.md"
+        # Finding 4: Two plan docs in same repo under `docs/sessions/plans/dup-stem.md` and `sessions/plans/dup-stem.md` auto-disambiguate
+        p_docs = self.repo / "docs/sessions/plans/dup-stem.md"
         p_root = self.repo / "sessions/plans/dup-stem.md"
-        p_site.parent.mkdir(parents=True, exist_ok=True)
+        p_docs.parent.mkdir(parents=True, exist_ok=True)
         p_root.parent.mkdir(parents=True, exist_ok=True)
-        p_site.write_text("# Site Plan\n", encoding="utf-8")
+        p_docs.write_text("# Docs Plan\n", encoding="utf-8")
         p_root.write_text("# Root Plan\n", encoding="utf-8")
-        o_s = json.loads(run_board(["open", str(p_site), "--expect", "1", "--author-model", "claude-opus-5-5-high"], state_home=self.state_home, cwd=self.repo).stdout)
+        o_s = json.loads(run_board(["open", str(p_docs), "--expect", "1", "--author-model", "claude-opus-5-5-high"], state_home=self.state_home, cwd=self.repo).stdout)
         o_r = json.loads(run_board(["open", str(p_root), "--expect", "1", "--author-model", "claude-opus-5-5-high"], state_home=self.state_home, cwd=self.repo).stdout)
         self.assertNotEqual(o_s["alias"], o_r["alias"])
         # Both aliases resolve unambiguously via `join`!
@@ -263,7 +263,7 @@ class Round5RegressionTests(unittest.TestCase):
                 "dsh": {"kind": "dsh", "cli": str(fake_dsh), "model": "deepseek-flash", "egress": "run_with_proxy"},
             },
         }), encoding="utf-8")
-        o_ad = json.loads(run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "agy-dsh-adopt", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_ad)], state_home=self.state_home, cwd=self.repo).stdout)
+        o_ad = json.loads(run_board(["open", "docs/sessions/plans/input-validation.md", "--id", "agy-dsh-adopt", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_ad)], state_home=self.state_home, cwd=self.repo).stdout)
         env = os.environ.copy()
         env["REVIEW_BOARD_HOME"] = str(self.state_home)
         p_disp = subprocess.Popen(
@@ -325,7 +325,7 @@ class Round5RegressionTests(unittest.TestCase):
             "fallback_seats": [],
             "seats": {"codex": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(jb_script)]}},
         }), encoding="utf-8")
-        o_jb = json.loads(run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "jb-both", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_jb)], state_home=self.state_home, cwd=self.repo).stdout)
+        o_jb = json.loads(run_board(["open", "docs/sessions/plans/input-validation.md", "--id", "jb-both", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_jb)], state_home=self.state_home, cwd=self.repo).stdout)
         bid_jb = o_jb["board_id"]
         bdir_jb = Path(o_jb["board_dir"])
         run_board(["dispatch", bid_jb, "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
@@ -419,7 +419,7 @@ class Round5RegressionTests(unittest.TestCase):
                 "bad": {"kind": "command", "model": "deepseek-flash", "egress": "none", "argv": [sys.executable, str(bad_md)]},
             },
         }), encoding="utf-8")
-        oj = json.loads(run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "judg-conv", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_j)], state_home=self.state_home, cwd=self.repo).stdout)
+        oj = json.loads(run_board(["open", "docs/sessions/plans/input-validation.md", "--id", "judg-conv", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg_j)], state_home=self.state_home, cwd=self.repo).stdout)
         bdir_j = Path(oj["board_dir"])
         run_board(["dispatch", oj["board_id"], "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
         # Invalid output preserved in logs/seat-02.invalid.md!

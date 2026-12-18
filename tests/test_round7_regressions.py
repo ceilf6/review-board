@@ -153,7 +153,7 @@ class Round7RegressionTests(unittest.TestCase):
         }), encoding="utf-8")
 
         op = json.loads(run_board(
-            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "launch-spec", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(orig_cfg)],
+            ["open", "docs/sessions/plans/input-validation.md", "--id", "launch-spec", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(orig_cfg)],
             state_home=self.state_home,
             cwd=self.repo,
         ).stdout)

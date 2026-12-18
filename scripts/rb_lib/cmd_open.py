@@ -310,7 +310,7 @@ def cmd_open(args: argparse.Namespace) -> int:
                     board_dir = (reviews_base / alias).resolve()
                     existing_board_meta = read_json(board_dir / "board.json") if (board_dir / "board.json").is_file() else None
 
-    # Check global registry for same-repo same-alias collision across different base dirs (e.g. site/sessions/reviews vs sessions/reviews)
+    # Check global registry for same-repo same-alias collision across different base dirs (e.g. docs/sessions/reviews vs sessions/reviews)
     with registry_lock(state_root) as reg_file:
         reg_snapshot = load_registry_unlocked(reg_file)
     for reg_bid, reg_entry in (reg_snapshot.get("boards") or {}).items():

@@ -422,7 +422,7 @@ class TestMcodeSeat(unittest.TestCase):
             repo.mkdir()
             state_home.mkdir()
             subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
-            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=repo, check=True)
             subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
             plan = repo / "plan.md"
             plan.write_text("# Demo Plan\n\nBody.\n", encoding="utf-8")

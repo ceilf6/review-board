@@ -44,17 +44,17 @@
 
 ```bash
 # 1. 作者侧开启方案评审讨论区并后台派发
-review-board open site/sessions/plans/my-plan.md --author-cli claude --author-model claude-opus-5-5
-review-board dispatch my-plan
+review-board open docs/plans/input-validation.md --author-cli claude --author-model claude-opus-5-5
+review-board dispatch input-validation
 
 # 2. 另一终端的交互式 Agent 临时加入评审
-review-board join my-plan --as claude-b --model claude-opus-5-5
+review-board join input-validation --as claude-b --model claude-opus-5-5
 review-board submit --ticket "<ticket>" --file /tmp/review.md
 
 # 3. 作者被唤醒后汇总、填写 verdict.md 裁决并结算收敛
-review-board collect my-plan
-review-board check my-plan
-review-board close my-plan
+review-board collect input-validation
+review-board check input-validation
+review-board close input-validation
 ```
 
 不传 `--seats` 时会自动避开与作者同 CLI、同厂商的席位；每个席位有独立时限（agy 默认 1800s，其他 900s），超时只终止该席位，先自动重试一次、再在预算允许时补位替补；不传 `--timeout` 时整轮预算自动推导，`open` 输出的 `round_budget_sec` 可作为宿主后台任务的超时参考（若家目录本身受 Git 管理，请将 `.review-board/` 加入忽略规则或设置环境变量 `REVIEW_BOARD_HOME` 指向工作树外路径）。
@@ -78,18 +78,18 @@ review-board close pr-42   # 产出可直接贴入 PR 的 cr-summary.md
 
 ```bash
 # 开启人工把关模式（自动打开本机看板页面）
-review-board open site/sessions/plans/my-plan.md --attended --author-cli claude --author-model claude-opus-5-5 --wakeup wait
-review-board dispatch my-plan --wakeup wait
-review-board collect my-plan
+review-board open docs/plans/input-validation.md --attended --author-cli claude --author-model claude-opus-5-5 --wakeup wait
+review-board dispatch input-validation --wakeup wait
+review-board collect input-validation
 
 # 作者提交核实分析与预填建议后结束回合等待用户确认
-review-board analyze my-plan --round 1 --file /tmp/analysis.json
+review-board analyze input-validation --round 1 --file /tmp/analysis.json
 
 # 用户在原会话回复「继续」后：读取最新草稿 -> 登记放行 -> 补齐 verdict.md 说明 -> 结算
-review-board draft my-plan --round 1
-review-board release my-plan --round 1 --draft-version 1 --analysis-version 1
-review-board check my-plan
-review-board close my-plan
+review-board draft input-validation --round 1
+review-board release input-validation --round 1 --draft-version 1 --analysis-version 1
+review-board check input-validation
+review-board close input-validation
 ```
 
 ## 测试与隐私自检

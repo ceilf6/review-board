@@ -96,7 +96,7 @@ class Round6RegressionTests(unittest.TestCase):
         }), encoding="utf-8")
 
         op = json.loads(run_board(
-            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "fd-lock", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)],
+            ["open", "docs/sessions/plans/input-validation.md", "--id", "fd-lock", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)],
             state_home=self.state_home,
             cwd=self.repo,
         ).stdout)
@@ -165,7 +165,7 @@ class Round6RegressionTests(unittest.TestCase):
         }), encoding="utf-8")
 
         op = json.loads(run_board(
-            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "idem-crash", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)],
+            ["open", "docs/sessions/plans/input-validation.md", "--id", "idem-crash", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)],
             state_home=self.state_home,
             cwd=self.repo,
         ).stdout)
@@ -230,7 +230,7 @@ class Round6RegressionTests(unittest.TestCase):
         prev_umask = os.umask(0o022)
         try:
             op = json.loads(run_board(
-                ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "perm-check", "--author-cli", "codex", "--author-model", "gpt-6.3-astra", "--author-session", "secret-author-sess"],
+                ["open", "docs/sessions/plans/input-validation.md", "--id", "perm-check", "--author-cli", "codex", "--author-model", "gpt-6.3-astra", "--author-session", "secret-author-sess"],
                 state_home=self.state_home,
                 cwd=self.repo,
             ).stdout)
@@ -285,7 +285,7 @@ class Round6RegressionTests(unittest.TestCase):
     def test_04_staged_dir_ownership_blocks_inflight_root_and_cross_seat(self) -> None:
         """`publish`, `submit`, and `dispatch` adopt reject `staged_dir == inflight_base` and cross-seat `seat-02-<nonce>` without rmtree."""
         op = json.loads(run_board(
-            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "stage-own", "--author-model", "claude-opus-5-5-high"],
+            ["open", "docs/sessions/plans/input-validation.md", "--id", "stage-own", "--author-model", "claude-opus-5-5-high"],
             state_home=self.state_home,
             cwd=self.repo,
         ).stdout)
@@ -407,12 +407,12 @@ class Round6RegressionTests(unittest.TestCase):
         )
 
         oa = json.loads(run_board(
-            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "dup-alias", "--author-model", "claude-opus-5-5-high"],
+            ["open", "docs/sessions/plans/input-validation.md", "--id", "dup-alias", "--author-model", "claude-opus-5-5-high"],
             state_home=self.state_home,
             cwd=self.repo,
         ).stdout)
         ob = json.loads(run_board(
-            ["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "dup-alias", "--author-model", "claude-opus-5-5-high"],
+            ["open", "docs/sessions/plans/input-validation.md", "--id", "dup-alias", "--author-model", "claude-opus-5-5-high"],
             state_home=self.state_home,
             cwd=repo_b,
         ).stdout)

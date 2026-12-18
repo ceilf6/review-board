@@ -26,7 +26,7 @@ try:
 except ModuleNotFoundError:
     from test_board_core import init_temp_git_repo, run_board, write_fake_reviewer_script
 
-PLAN = "site/sessions/plans/2026-11-28-theme-switching.md"
+PLAN = "docs/sessions/plans/input-validation.md"
 PASS_BODY = (
     "snap = re.search(r'snapshot_id:\\s*(\\S+)', sys.stdin.read()).group(1)\n"
     "print(f'## 结论: 通过\\n## 快照: {snap}')\n"

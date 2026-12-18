@@ -84,7 +84,7 @@ class Round3RegressionTests(unittest.TestCase):
             "seats": {"codex": {"kind": "command", "model": "gpt-6.3-astra", "egress": "run_with_proxy", "argv": [sys.executable, str(passer)]}},
         }), encoding="utf-8")
 
-        o = json.loads(run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)], state_home=self.state_home, cwd=self.repo).stdout)
+        o = json.loads(run_board(["open", "docs/sessions/plans/input-validation.md", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)], state_home=self.state_home, cwd=self.repo).stdout)
         bid = o["board_id"]
         disp = json.loads(run_board(["dispatch", bid, "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo, extra_env={"REVIEW_BOARD_RWP_SCRIPT": str(silent_rwp)}).stdout)
         self.assertEqual(disp["seats"][0]["status"], "blocked:egress")
@@ -107,7 +107,7 @@ class Round3RegressionTests(unittest.TestCase):
             "seats": {"codex": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(passer)]}},
         }), encoding="utf-8")
 
-        o = json.loads(run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)], state_home=self.state_home, cwd=self.repo).stdout)
+        o = json.loads(run_board(["open", "docs/sessions/plans/input-validation.md", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)], state_home=self.state_home, cwd=self.repo).stdout)
         bid = o["board_id"]
         run_board(["dispatch", bid, "--poll-interval", "0.05"], state_home=self.state_home, cwd=self.repo)
 
@@ -140,13 +140,13 @@ class Round3RegressionTests(unittest.TestCase):
     def test_r2_1_to_r2_7_alias_safety_missing_review_truncated_join_dup_ref_old_cr_redact_and_unignored_repo(self) -> None:
         """Covers codex Round 2 R1, R2, R3, R4, R5, R6, and R7 end-to-end."""
         # R1: Path traversal alias rejected; pre-existing non-board directory preserved
-        bad_alias = run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "../escape", "--author-model", "claude-opus-5-5-high"], state_home=self.state_home, cwd=self.repo)
+        bad_alias = run_board(["open", "docs/sessions/plans/input-validation.md", "--id", "../escape", "--author-model", "claude-opus-5-5-high"], state_home=self.state_home, cwd=self.repo)
         self.assertEqual(bad_alias.returncode, 2)
 
-        preexisting = self.repo / "site/sessions/reviews/user-folder/round-01/input"
+        preexisting = self.repo / "docs/sessions/reviews/user-folder/round-01/input"
         preexisting.mkdir(parents=True, exist_ok=True)
         (preexisting / "user_notes.txt").write_text("KEEP_USER_FILE\n", encoding="utf-8")
-        refused = run_board(["open", "site/sessions/plans/2026-11-28-theme-switching.md", "--id", "user-folder", "--author-model", "claude-opus-5-5-high"], state_home=self.state_home, cwd=self.repo)
+        refused = run_board(["open", "docs/sessions/plans/input-validation.md", "--id", "user-folder", "--author-model", "claude-opus-5-5-high"], state_home=self.state_home, cwd=self.repo)
         self.assertEqual(refused.returncode, 2)
         self.assertTrue((preexisting / "user_notes.txt").is_file())
 
@@ -161,7 +161,7 @@ class Round3RegressionTests(unittest.TestCase):
         clean_repo.mkdir(parents=True, exist_ok=True)
         subprocess.run(["git", "init", "-b", "main", str(clean_repo)], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         subprocess.run(["git", "-C", str(clean_repo), "config", "user.name", "Bot"], check=True)
-        subprocess.run(["git", "-C", str(clean_repo), "config", "user.email", "bot@example.com"], check=True)
+        subprocess.run(["git", "-C", str(clean_repo), "config", "user.email", "bot@example.invalid"], check=True)
         (clean_repo / "a.py").write_text("A = " + repr("x" * 2000) + "\n", encoding="utf-8")
         subprocess.run(["git", "-C", str(clean_repo), "add", "a.py"], check=True)
         subprocess.run(["git", "-C", str(clean_repo), "commit", "-m", "init"], check=True, stdout=subprocess.PIPE)
