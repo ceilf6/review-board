@@ -60,10 +60,18 @@ def build_request_markdown(
             "- **核对铁律（plan 模式）**：方案中凡是对现有代码结构、变量用途、调用链或行为现状的断言，请在上述只读源码快照目录中抽样核对真实源码后再下判断，切勿盲信方案自述。"
         )
         lines.append("- 落点要求：每条意见请指明方案章节（如 `§3.2`）及核对过的源码 `文件:行`。")
+        if round_num >= 2:
+            lines.append(
+                "- **全量复审铁律（第 2 轮及以后）**：本轮交付的是最新**完整方案全文快照**（而非仅上一轮修改片段）。请对整份方案通盘独立审查（含各章节交互一致性与修复引入的连锁影响），切勿只盯住历轮裁决摘要提到的局部段落；已冻结的 `deferred.md` 条目与无新证据的已驳回观点仍按防纠缠规则禁止重提。"
+            )
     else:
         lines.append(
             "- **核对铁律（code 模式）**：请结合下方 diff 与上述只读源码快照目录检查调用方、边界路径与已有测试，给出精确 `文件:行` 或测试名作为依据。"
         )
+        if round_num >= 2:
+            lines.append(
+                "- **全量复审铁律（第 2 轮及以后）**：本轮交付的是从锁定基准提交到当前目标状态的**最新完整全量 diff**（而非仅上一轮增量改动）。请对下方完整变更集与只读源码通盘审查（包括本轮修复是否引入新回归、跨文件交互风险或前序轮次遗漏的真实缺陷），切勿只看上一轮修复行；已冻结的 `deferred.md` 条目与无新证据的已驳回观点仍按防纠缠规则禁止重提。"
+            )
 
     lines.extend([
         "",
@@ -101,7 +109,7 @@ def build_request_markdown(
     if history_md.strip():
         lines.extend([
             "",
-            "## 历轮裁决摘要（供核对修复是否到位，勿重复已驳回观点）",
+            "## 历轮裁决摘要（仅用于核对已采纳项与避免无新证据重复已驳回观点；本轮仍须通盘审查下方完整快照）",
             "",
             history_md.strip(),
         ])
@@ -446,14 +454,19 @@ def render_cr_summary_markdown(
         and len(indep_disagree) == 0
     )
 
+    base_sha_for_cr = round_meta.get("effective_base_sha") or round_meta.get("base_sha")
     lines: list[str] = [
         f"## 独立代码评审摘要（Review Board `{board_meta['board_id']}` / Round {int(round_meta['round']):02d}）",
         "",
         f"- 评审快照类型: `{snapshot_type}`",
+    ]
+    if base_sha_for_cr:
+        lines.append(f"- base_sha: `{base_sha_for_cr}`")
+    lines.extend([
         f"- reviewed_head_sha: `{reviewed_sha or 'local-worktree-only'}`",
         f"- 当前仓库 HEAD: `{current_head_sha}`",
         f"- 作者模型/厂商: `{board_meta.get('author_model') or 'unknown'}` (`{board_meta.get('author_vendor', 'unknown')}`)",
-    ]
+    ])
 
     if can_endorse_pr:
         lines.append("- **总体结论: 独立 CR 通过**")

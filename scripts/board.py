@@ -14,6 +14,7 @@ if str(SCRIPT_DIR) not in sys.path:
 from rb_lib.cmd_attended import cmd_analyze, cmd_draft, cmd_mode, cmd_release  # noqa: E402
 from rb_lib.cmd_round import cmd_dispatch, cmd_join, cmd_open, cmd_submit  # noqa: E402
 from rb_lib.cmd_settle import cmd_check, cmd_close, cmd_collect, cmd_self_scan, cmd_status  # noqa: E402
+from rb_lib.snapshots import DEFAULT_MAX_INLINE_BYTES  # noqa: E402
 from rb_lib.web_server import cmd_serve  # noqa: E402
 
 
@@ -24,8 +25,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_open = sub.add_parser("open", help="创建或开启新一轮讨论区与只读快照")
     p_open.add_argument("targets", nargs="*", help="plan 模式的方案 md 文档路径")
     p_open.add_argument("--code", action="store_true", help="开启 code (diff) 评审模式")
-    p_open.add_argument("--base", default="origin/main", help="code 模式的基准分支/提交 (默认 origin/main)")
+    p_open.add_argument("--base", default=None, help="code 模式的基准分支/提交 (首轮默认 origin/main；跨轮省略则自动沿用首轮锁定基准)")
     p_open.add_argument("--head", default="HEAD", help="code 模式的目标提交 (默认 HEAD)")
+    p_open.add_argument("--allow-base-change", action="store_true",
+                        help="code 模式跨轮复审时显式确认更新锁定基准 (如 rebase 后切换新 base，生效后重置连续 clean 计数)")
+    p_open.add_argument("--allow-truncated", action="store_true",
+                        help="code 模式允许内联 diff 超出 --max-inline-bytes 时以截断模式开启 (截断席位不计入 code 模式独立法定票)")
+    p_open.add_argument("--allow-seat-drop", action="store_true",
+                        help="跨轮复审时显式确认允许移除已锁定的必选评审席位 (仅当用户主动更换评审阵容时使用；严禁因单轮配额受限踢出席位)")
     p_open.add_argument("--snapshot", choices=["docs", "commits", "worktree"], help="显式指定快照类型")
     p_open.add_argument("--allow-dirty", action="store_true", help="工作区 dirty 时仍确认使用 commits 快照")
     p_open.add_argument("--id", help="显式指定人类可读讨论区别名")
@@ -51,7 +58,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_open.add_argument("--author-session", help="作者原生会话 ID（用于 codex queue 唤醒与消费回执）")
     p_open.add_argument("--skip-scan", action="store_true", help="跳过隐私扫描拦截（记入 round.json）")
     p_open.add_argument("--i-know", action="store_true", help="code 模式配合 --skip-scan 的二次确认")
-    p_open.add_argument("--max-inline-bytes", type=int, default=250_000, help="内联进 request.md 的最大字节数")
+    p_open.add_argument("--max-inline-bytes", type=int, default=DEFAULT_MAX_INLINE_BYTES,
+                        help=f"内联进 request.md 的最大字节数 (默认 {DEFAULT_MAX_INLINE_BYTES})")
     p_open.add_argument("--probe-instruction", help="附加到 request.md 末尾的验证指令")
     p_open.add_argument("--cwd", help="指定仓库工作目录")
     p_open.set_defaults(func=cmd_open)

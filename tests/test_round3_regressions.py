@@ -180,9 +180,9 @@ class Round3RegressionTests(unittest.TestCase):
             "seats": {"codex": {"kind": "command", "model": "gpt-6.3-astra", "egress": "none", "argv": [sys.executable, str(passer)]}},
         }), encoding="utf-8")
 
-        # R3 + R7: Open with small max-inline-bytes (512) on unignored repo -> succeeds (only warns about gitignore), and interactive join inherits `truncated:512`!
+        # R3 + R7: Open with small max-inline-bytes (512) + --allow-truncated on unignored repo -> succeeds (only warns about gitignore + truncation), and interactive join inherits `truncated:512`!
         r_unig = run_board(
-            ["open", "--code", "--base", "main", "--head", "HEAD", "--id", "pr-unig", "--max-inline-bytes", "512", "--expect", "1", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)],
+            ["open", "--code", "--base", "main", "--head", "HEAD", "--id", "pr-unig", "--max-inline-bytes", "512", "--allow-truncated", "--expect", "1", "--author-model", "claude-opus-5-5-high", "--reviewers-config", str(cfg)],
             state_home=self.state_home,
             cwd=clean_repo,
         )

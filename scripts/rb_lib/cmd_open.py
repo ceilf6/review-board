@@ -15,6 +15,14 @@ import sys
 from typing import Any
 
 from .attended import ensure_round_gate_token, normalize_decision_mode, verify_author_gate_access
+from .base_lock import (
+    ResolvedCodeBase,
+    discover_default_code_alias,
+    resolve_locked_snapshot_type,
+    resolve_pinned_seats,
+    resolve_round_code_base,
+    validate_open_args,
+)
 from .wakeup import mode_summary
 from .locks import (
     allocate_board_id,
@@ -54,6 +62,7 @@ from .scheduling import (
 )
 from .snapshots import (
     DirtyWorktreeError,
+    InlineLimitExceededError,
     SnapshotError,
     canonical_snapshot_worktree,
     cleanup_snapshot_worktree,
@@ -228,16 +237,35 @@ def cmd_open(args: argparse.Namespace) -> int:
         print(f"错误: code 模式仅支持 commits 或 worktree 快照，收到 {snapshot_type}", file=sys.stderr)
         return 2
 
-    explicit_id = bool(args.id and args.id.strip())
-    alias = (args.id or _derive_default_alias(kind, plan_paths, live_top, args.base, args.head)).strip()
     try:
-        _validate_safe_alias(alias)
+        vargs = validate_open_args(args, kind)
     except ValueError as exc:
         print(f"错误: {exc}", file=sys.stderr)
         return 2
 
     reviews_base = compute_board_base_dir(main_root, live_top, kind, plan_paths)
     exclude_prefixes = _compute_exclude_prefixes(live_top, reviews_base)
+
+    explicit_id = bool(args.id and args.id.strip())
+    default_alias_key: str | None = None
+    matched_legacy_default = False
+    try:
+        if explicit_id:
+            alias = args.id.strip()
+        elif kind == "code":
+            alias, default_alias_key, matched_legacy_default = discover_default_code_alias(
+                reviews_base=reviews_base,
+                main_root=main_root,
+                live_top=live_top,
+                snapshot_type=snapshot_type,
+                raw_head_arg=vargs.raw_head_arg,
+            )
+        else:
+            alias = _derive_default_alias(kind, plan_paths, live_top, "origin/main", vargs.raw_head_arg).strip()
+        _validate_safe_alias(alias)
+    except ValueError as exc:
+        print(f"错误: {exc}", file=sys.stderr)
+        return 2
 
     cfg_path = Path(args.reviewers_config).resolve() if args.reviewers_config else None
     try:
@@ -258,13 +286,7 @@ def cmd_open(args: argparse.Namespace) -> int:
     if args.timeout is not None and int(args.timeout) <= 0:
         print("错误: --timeout 必须为正整数秒（省略则按席位时限自动推导整轮预算）", file=sys.stderr)
         return 2
-    explicit_seats: list[str] | None = None
-    if args.seats is not None:
-        explicit_seats = [s.strip() for s in args.seats.split(",") if s.strip()]
-        if not explicit_seats:
-            print("错误: 至少需要配置一个有效的评审席位", file=sys.stderr)
-            return 2
-    for sname in explicit_seats or []:
+    for sname in vargs.explicit_seats or []:
         if sname not in (rev_cfg.get("seats") or {}):
             print(f"错误: 未在 reviewers 配置中找到席位 `{sname}`", file=sys.stderr)
             return 2
@@ -359,6 +381,27 @@ def cmd_open(args: argparse.Namespace) -> int:
             return 2
         pending_meta = {"board_id": read_json(r1_file).get("board_id"), "pending_round": 1}
 
+    if existing_board_meta is None and pending_meta is None and vargs.allow_base_change:
+        print(
+            f"错误: 讨论区 '{alias}' 为首次开启（Round 01），无需使用 --allow-base-change；请核对 --id 是否拼写正确。",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        preflight_seats, _ = resolve_pinned_seats(
+            alias=alias,
+            existing_board_meta=existing_board_meta,
+            explicit_seats=vargs.explicit_seats,
+            allow_seat_drop=vargs.allow_seat_drop,
+        )
+    except ValueError as exc:
+        print(f"错误: {exc}", file=sys.stderr)
+        return 2
+    for sname in preflight_seats or []:
+        if sname not in (rev_cfg.get("seats") or {}):
+            print(f"错误: 未在 reviewers 配置中找到席位 `{sname}`", file=sys.stderr)
+            return 2
+
     if not is_git_ignored(main_root, board_dir / "board.json"):
         print(
             f"警告: 讨论区路径未被 Git 忽略 ({board_dir})。建议加入 .git/info/exclude 或 .gitignore（本技能不会自动修改仓库文件）。",
@@ -373,7 +416,7 @@ def cmd_open(args: argparse.Namespace) -> int:
     try:
         seat_names, fallback_names, selection_warnings = select_round_seats(
             rev_cfg,
-            explicit_seats=explicit_seats,
+            explicit_seats=preflight_seats,
             no_fallback=bool(args.no_fallback),
             author_cli=effective_author_cli,
             author_vendor=effective_author_vendor,
@@ -413,6 +456,8 @@ def cmd_open(args: argparse.Namespace) -> int:
         )
     out_of_scope_new = _parse_out_of_scope(args.out_of_scope)
 
+    had_reviews_parent = reviews_base.parent.exists()
+    had_reviews_base = reviews_base.exists()
     had_board_dir = board_dir.exists()
     had_board_json = (board_dir / "board.json").is_file()
     recovered_bid = str(pending_meta.get("board_id") or "") if isinstance(pending_meta, dict) else ""
@@ -428,14 +473,16 @@ def cmd_open(args: argparse.Namespace) -> int:
         with board_lock(board_dir):
             reuse_aborted_round = False
             prev_rmeta: dict[str, Any] = {}
-            if (board_dir / "board.json").is_file():
+            resolved_base: ResolvedCodeBase | None = None
+            had_locked_board_json = (board_dir / "board.json").is_file()
+            if had_locked_board_json:
                 board_meta = read_json(board_dir / "board.json")
                 board_id = str(board_meta["board_id"])
                 if board_meta.get("kind") != kind:
                     print(f"错误: 讨论区 '{alias}' 类型不匹配 ({board_meta.get('kind')} != {kind})", file=sys.stderr)
                     return 2
                 cur_round = int(board_meta.get("current_round", 0))
-                prev_rmeta: dict[str, Any] = {}
+                prev_rmeta = {}
                 if cur_round >= 1:
                     cur_rdir = board_dir / f"round-{cur_round:02d}"
                     cur_rfile = cur_rdir / "round.json"
@@ -451,11 +498,6 @@ def cmd_open(args: argparse.Namespace) -> int:
                             )
                             return 2
                 prev_mode = str(board_meta.get("decision_mode") or "auto")
-                requested_mode = normalize_decision_mode(
-                    getattr(args, "decision_mode", None),
-                    attended_flag=bool(getattr(args, "attended", False)),
-                    fallback=prev_mode,
-                )
                 if prev_mode == "attended":
                     try:
                         verify_author_gate_access(
@@ -477,6 +519,94 @@ def cmd_open(args: argparse.Namespace) -> int:
                         file=sys.stderr,
                     )
                     return 1
+            else:
+                cur_round = 0
+                next_round = 1
+                max_rounds = int(args.max_rounds if args.max_rounds is not None else 4)
+                board_meta = {
+                    "board_id": board_id,
+                    "alias": alias,
+                    "kind": kind,
+                    "repo_root": str(main_root),
+                    "source_worktree": str(live_top),
+                    "targets": _normalized_plan_targets(plan_paths) if kind == "plan" else {},
+                    "author_cli": author_cli,
+                    "author_model": author_model,
+                    "author_vendor": derive_vendor(author_model),
+                    "author_session": author_session,
+                    "current_round": 0,
+                    "clean_streak": 0,
+                    "require_clean": int(args.require_clean if args.require_clean is not None else 1),
+                    "max_rounds": max_rounds,
+                    "out_of_scope": out_of_scope_new,
+                    "ingested_late_files": [],
+                    "created_at": utc_now_iso(),
+                }
+
+            try:
+                locked_seats_arg, new_pinned_seats = resolve_pinned_seats(
+                    alias=alias,
+                    existing_board_meta=board_meta if had_locked_board_json else None,
+                    explicit_seats=vargs.explicit_seats,
+                    allow_seat_drop=vargs.allow_seat_drop,
+                )
+                for sname in locked_seats_arg or []:
+                    if sname not in (rev_cfg.get("seats") or {}):
+                        raise ValueError(f"未在 reviewers 配置中找到席位 `{sname}`")
+                locked_author_cli = author_cli or str(board_meta.get("author_cli") or "")
+                locked_author_vendor = (
+                    derive_vendor(author_model)
+                    if author_model
+                    else str(board_meta.get("author_vendor") or "unknown")
+                )
+                seat_names, fallback_names, _ = select_round_seats(
+                    rev_cfg,
+                    explicit_seats=locked_seats_arg,
+                    no_fallback=bool(args.no_fallback),
+                    author_cli=locked_author_cli,
+                    author_vendor=locked_author_vendor,
+                )
+                if not seat_names:
+                    raise ValueError("至少需要配置一个有效的评审席位")
+                for sname in seat_names:
+                    if sname not in (rev_cfg.get("seats") or {}):
+                        raise ValueError(f"未在 reviewers 配置中找到席位 `{sname}`")
+                validate_roster_egress_ambiguity(
+                    rev_cfg,
+                    inherited_public_egress,
+                    [*seat_names, *fallback_names],
+                    explicit_config_path=cfg_path,
+                )
+                if kind == "code":
+                    resolve_locked_snapshot_type(
+                        alias=alias,
+                        board_dir=board_dir,
+                        board_meta=board_meta,
+                        cur_round=cur_round,
+                        next_round=next_round,
+                        reuse_aborted_round=reuse_aborted_round,
+                        requested_snapshot_type=snapshot_type,
+                    )
+                    resolved_base = resolve_round_code_base(
+                        alias=alias,
+                        live_top=live_top,
+                        board_dir=board_dir,
+                        board_meta=board_meta if had_locked_board_json else None,
+                        had_board_json=had_locked_board_json,
+                        cur_round=cur_round,
+                        next_round=next_round,
+                        reuse_aborted_round=reuse_aborted_round,
+                        snapshot_type=snapshot_type,
+                        cleaned_base_arg=vargs.cleaned_base_arg,
+                        raw_head_arg=vargs.raw_head_arg,
+                        allow_base_change=vargs.allow_base_change,
+                    )
+            except (ValueError, SnapshotError) as exc:
+                rollback_new_board_dir = not had_board_json and not had_locked_board_json
+                print(f"错误: {exc}", file=sys.stderr)
+                return 2
+
+            if had_locked_board_json:
                 merged_oos = list(board_meta.get("out_of_scope") or [])
                 for item in out_of_scope_new:
                     if item not in merged_oos:
@@ -484,8 +614,6 @@ def cmd_open(args: argparse.Namespace) -> int:
                 board_meta["out_of_scope"] = merged_oos
                 board_meta["max_rounds"] = max_rounds
                 board_meta["source_worktree"] = str(live_top)
-                if kind == "code":
-                    board_meta["targets"] = {"base": args.base, "head": args.head}
                 if args.require_clean is not None:
                     board_meta["require_clean"] = int(args.require_clean)
                 if author_cli:
@@ -495,27 +623,6 @@ def cmd_open(args: argparse.Namespace) -> int:
                     board_meta["author_vendor"] = derive_vendor(author_model)
                 if author_session:
                     board_meta["author_session"] = author_session
-            else:
-                next_round = 1
-                board_meta = {
-                    "board_id": board_id,
-                    "alias": alias,
-                    "kind": kind,
-                    "repo_root": str(main_root),
-                    "source_worktree": str(live_top),
-                    "targets": _normalized_plan_targets(plan_paths) if kind == "plan" else {"base": args.base, "head": args.head},
-                    "author_cli": author_cli,
-                    "author_model": author_model,
-                    "author_vendor": derive_vendor(author_model),
-                    "author_session": author_session,
-                    "current_round": 0,
-                    "clean_streak": 0,
-                    "require_clean": int(args.require_clean if args.require_clean is not None else 1),
-                    "max_rounds": int(args.max_rounds if args.max_rounds is not None else 4),
-                    "out_of_scope": out_of_scope_new,
-                    "ingested_late_files": [],
-                    "created_at": utc_now_iso(),
-                }
 
             decision_mode = normalize_decision_mode(
                 getattr(args, "decision_mode", None),
@@ -564,20 +671,21 @@ def cmd_open(args: argparse.Namespace) -> int:
                     round_num=next_round,
                     round_input_dir=round_input_dir,
                     plan_paths=plan_paths,
-                    base_ref=args.base,
-                    head_ref=args.head,
+                    base_ref=resolved_base.effective_base_ref if (kind == "code" and resolved_base is not None) else "origin/main",
+                    head_ref=vargs.raw_head_arg,
                     allow_dirty=bool(args.allow_dirty),
-                    max_inline_bytes=int(args.max_inline_bytes),
+                    max_inline_bytes=vargs.max_inline_bytes,
+                    allow_truncated=True if kind == "plan" else vargs.allow_truncated,
                     exclude_rel_prefixes=exclude_prefixes,
                 )
-            except (DirtyWorktreeError, SnapshotError, OSError) as exc:
+            except (DirtyWorktreeError, InlineLimitExceededError, SnapshotError, OSError) as exc:
                 canonical_wt = canonical_snapshot_worktree(state_root, board_id, next_round)
                 cleanup_snapshot_worktree(main_root, canonical_wt, canonical_wt, trusted_worktrees_root=wt_base)
                 if created_round_dir and round_dir.exists():
                     shutil.rmtree(round_dir, ignore_errors=True)
                 if pending_marker.exists():
                     pending_marker.unlink()
-                rollback_new_board_dir = not had_board_json and not (board_dir / "board.json").exists()
+                rollback_new_board_dir = not had_board_json and not had_locked_board_json and not (board_dir / "board.json").exists()
                 print(f"错误: {exc}", file=sys.stderr)
                 return 2
 
@@ -680,13 +788,19 @@ def cmd_open(args: argparse.Namespace) -> int:
                 print(f"警告: {warn}", file=sys.stderr)
             provisional_deadline = datetime.now(timezone.utc).timestamp() + timeout_sec
 
-            round_meta = {
+            prior_clean_streak = (
+                0
+                if (kind == "code" and resolved_base is not None and resolved_base.base_sha_changed)
+                else int(board_meta.get("clean_streak", 0))
+            )
+
+            round_meta: dict[str, Any] = {
                 "board_id": board_id,
                 "round": next_round,
                 "status": "aborted:privacy" if blocked_by_privacy else "open",
                 "kind": kind,
                 "source_worktree": str(live_top),
-                "prior_clean_streak": int(board_meta.get("clean_streak", 0)),
+                "prior_clean_streak": prior_clean_streak,
                 "snapshot_type": snapshot["snapshot_type"],
                 "snapshot_id": snapshot["snapshot_id"],
                 "snapshot_sha256": snapshot["snapshot_sha256"],
@@ -695,6 +809,8 @@ def cmd_open(args: argparse.Namespace) -> int:
                 "reviewed_head_sha": snapshot.get("reviewed_head_sha"),
                 "endorsement_scope": snapshot["endorsement_scope"],
                 "delivered_default": snapshot["delivered_default"],
+                "payload_bytes": snapshot["payload_bytes"],
+                "max_inline_bytes": snapshot["max_inline_bytes"],
                 "snapshot_worktree": None if blocked_by_privacy else snapshot["snapshot_worktree"],
                 "changed_files": snapshot["changed_files"],
                 "reviewers_config": str(cfg_path) if cfg_path else None,
@@ -734,6 +850,43 @@ def cmd_open(args: argparse.Namespace) -> int:
                 "late_submissions": [],
                 "created_at": utc_now_iso(),
             }
+            if kind == "code" and resolved_base is not None:
+                round_meta["base_ref"] = resolved_base.display_base_ref
+                round_meta["effective_base_ref"] = resolved_base.effective_base_ref
+                round_meta["effective_base_sha"] = snapshot.get("effective_base_sha")
+                round_meta["head_anc_sha"] = snapshot.get("head_anc_sha")
+                if resolved_base.base_changed_from is not None:
+                    round_meta["base_changed_from"] = resolved_base.base_changed_from
+
+            if not (blocked_by_privacy and had_locked_board_json):
+                board_meta["pinned_seats"] = new_pinned_seats
+                if kind == "code" and resolved_base is not None:
+                    if not blocked_by_privacy:
+                        board_meta["snapshot_type"] = snapshot_type
+                        board_meta["targets"] = {
+                            "base": resolved_base.display_base_ref,
+                            "base_sha": snapshot.get("base_sha"),
+                            "effective_base_sha": snapshot.get("effective_base_sha"),
+                            "head_anc_sha": snapshot.get("head_anc_sha"),
+                            "head": vargs.raw_head_arg,
+                        }
+                        if resolved_base.base_sha_changed:
+                            board_meta["clean_streak"] = 0
+                        if not had_locked_board_json:
+                            board_meta["explicit_id"] = explicit_id
+                            if not explicit_id and default_alias_key:
+                                board_meta["default_alias_key"] = default_alias_key
+                        elif matched_legacy_default and not explicit_id and default_alias_key:
+                            board_meta["explicit_id"] = False
+                            board_meta["default_alias_key"] = default_alias_key
+                    else:
+                        board_meta["targets"] = {
+                            "base": resolved_base.display_base_ref,
+                            "head": vargs.raw_head_arg,
+                        }
+                        board_meta["explicit_id"] = explicit_id
+                        if not explicit_id and default_alias_key:
+                            board_meta["default_alias_key"] = default_alias_key
 
             if blocked_by_privacy:
                 generated_gate_token = None
@@ -762,12 +915,26 @@ def cmd_open(args: argparse.Namespace) -> int:
                     pass
             if not had_board_dir and not any(board_dir.iterdir()):
                 shutil.rmtree(board_dir, ignore_errors=True)
+            if not had_reviews_base and reviews_base.is_dir() and not any(reviews_base.iterdir()):
+                shutil.rmtree(reviews_base, ignore_errors=True)
+            if not had_reviews_parent and reviews_base.parent.is_dir() and not any(reviews_base.parent.iterdir()):
+                shutil.rmtree(reviews_base.parent, ignore_errors=True)
 
     if blocked_by_privacy:
         print(f"隐私闸门拦截: 快照内容命中 {len(hits)} 处敏感模式，已清理快照并中止本轮（修复后可直接重新运行 open）：", file=sys.stderr)
         for h in hits[:20]:
             print(f"  - {h['source']}:{h['line']} [{h['rule']}]: {h['excerpt']}", file=sys.stderr)
         return 2
+
+    truncation_warning: str | None = None
+    if str(snapshot["delivered_default"]).startswith("truncated:"):
+        rec_bytes = ((int(snapshot["payload_bytes"]) // 100_000) + 1) * 100_000
+        truncation_warning = (
+            f"内联载荷 ({snapshot['payload_bytes']} 字节) 超出上限 ({snapshot['max_inline_bytes']} 字节)，"
+            f"交付范围降级为 {snapshot['delivered_default']}（在 code 模式下截断席位不计入跨厂商独立 CR 法定票；"
+            f"如需全量内联可传 `--max-inline-bytes {rec_bytes}`）。"
+        )
+        print(f"警告: {truncation_warning}", file=sys.stderr)
 
     from .web_server import ensure_board_server, maybe_open_board_browser
 
@@ -789,10 +956,20 @@ def cmd_open(args: argparse.Namespace) -> int:
         "request_md": str(request_md_path),
         "snapshot_worktree": snapshot["snapshot_worktree"],
         "seats": [s["seat_id"] + ":" + s["display_name"] for s in seats_roster],
+        "pinned_seats": list(board_meta.get("pinned_seats") or []),
         "fallback_seats": fallback_names,
+        "delivered_default": snapshot["delivered_default"],
+        "payload_bytes": snapshot["payload_bytes"],
+        "max_inline_bytes": snapshot["max_inline_bytes"],
         "timeout_mode": timeout_mode,
         "round_budget_sec": timeout_sec,
     }
+    if kind == "code" and resolved_base is not None:
+        out_payload["base_ref"] = resolved_base.display_base_ref
+        out_payload["base_sha"] = snapshot.get("base_sha")
+        out_payload["effective_base_sha"] = snapshot.get("effective_base_sha")
+    if truncation_warning is not None:
+        out_payload["truncation_warning"] = truncation_warning
     if generated_gate_token:
         out_payload["author_gate_token"] = generated_gate_token
     print(json.dumps(out_payload, ensure_ascii=False, indent=2))

@@ -10,8 +10,8 @@ from typing import Any
 
 EXEMPT_LINE_PATTERNS = (
     re.compile(
-        r"^\s*[-*]?\s*(?:`)?(?:snapshot_sha256|base_sha|head_sha|reviewed_head_sha|snapshot_id|board_id)(?:`)?\s*:\s*"
-        r"(?:[0-9a-fA-F]{7,64}|[0-9a-f]{8}|(?:docs|commits|worktree)-r\d{2}-[0-9a-fA-F-]+|None|null|local-worktree-only)\s*$"
+        r"^\s*[-*]?\s*(?:`)?(?:snapshot_sha256|effective_base_sha|base_sha|head_sha|reviewed_head_sha|snapshot_id|board_id)(?:`)?\s*:\s*"
+        r"(?:`)?(?:[0-9a-fA-F]{7,64}|[0-9a-f]{8}|(?:docs|commits|worktree)-r\d{2}-[0-9a-fA-F-]+|None|null|local-worktree-only)(?:`)?\s*$"
     ),
     re.compile(r"^##\s*快照\s*:\s*(?:docs|commits|worktree)-r\d{2}-[0-9a-fA-F-]+\s*$"),
     re.compile(r"^index\s+[0-9a-fA-F]{7,64}\.\.[0-9a-fA-F]{7,64}(?:\s+\d+)?\s*$"),
