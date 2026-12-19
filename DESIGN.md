@@ -71,11 +71,13 @@ review-board open --code --base origin/main --head HEAD --author-cli agy --autho
 
 - `open --code` 选择 `commits` 快照但检测到工作区存在未提交变更时，必须阻断告警并要求显式 `--allow-dirty` 或改用 `--snapshot worktree`，防止漏评尚未提交的代码。
 
-### 2.2 评审结果的版本绑定
+### 2.2 评审结果的版本绑定、跨轮全量基准锁定与截断护栏
 
-- `round.json` 记录 `snapshot_id` 与 `reviewed_head_sha`；评审器必须在报告首部原样回填 `snapshot_id`，不匹配即判 `incomplete`。
-- **`cr-summary.md` 必须记录 `reviewed_head_sha` 并在生成时核对当前仓库 `HEAD`。** 若评审通过提交 A 后本地又产生了新提交 B，旧报告不能为 B 背书：当前 `HEAD != reviewed_head_sha` 时保留原始意见与结论，同时显式标注「新提交尚待复审」，且不输出「独立 CR 通过」。
-- 逐席位记录 `delivered` 投递范围（`full` / `truncated:<N>` / 仅路径清单）。仅收到截断补丁的席位，其「通过」结论不能单独满足整份代码变更的法定独立票。
+- `round.json` 记录 `snapshot_id`、`base_sha`、`effective_base_sha` 与 `reviewed_head_sha`；评审器必须在报告首部原样回填 `snapshot_id`，不匹配即判 `incomplete`。
+- **`cr-summary.md` 必须记录 `base_sha`（取有效基准 `effective_base_sha`）与 `reviewed_head_sha` 并在生成时核对当前仓库 `HEAD`。** 若评审通过提交 A 后本地又产生了新提交 B，旧报告不能为 B 背书：当前 `HEAD != reviewed_head_sha` 时保留原始意见与结论，同时显式标注「新提交尚待复审」，且不输出「独立 CR 通过」。
+- **跨轮全量 diff 基准锁定（`--allow-base-change`）**：为保证每一轮代码复审始终审视分支相对基准的最新完整全量变更（而非仅上一轮局部增量 commit），`code` 讨论区在首轮落盘时锁定有效基准（`commits` 三点比较锁定 `merge_base(base_sha, head_sha)`，`worktree` 两点比较锁定 `base_sha` 与分叉共同祖先 `head_anc_sha`，且同一讨论区禁止跨轮混用 `commits` 与 `worktree`）。未传 `--id` 时默认别名采用与 `--base` 解耦的 `<branch>-<snapshot_type>-<head>`（写入 `default_alias_key`，兼容精确回溯升级前的旧版 `<branch>-<base>-<head>` 讨论区）。第 2 轮及以后省略 `--base` 自动继承锁定基准；若显式 `--base` 导致有效基准改变（如误传上一轮 `HEAD`/`HEAD~1`）或检测到分支已 `rebase`，默认 fail-closed 报错阻断（`rc=2`）；仅显式携带 `--allow-base-change` 时允许更新基准并将 `clean_streak` 重置为 `0`（若该轮被隐私门禁拦截 `aborted:privacy`，`board.json` 中已锁定的基准、`clean_streak` 与 `pinned_seats` 保持冻结不变）。
+- **第 2 轮及以后的全量复审提示词锚定**：`round >= 2` 时，`request.md` 在 `plan` 与 `code` 模式下自动注入「全量复审铁律」，明确要求评审席位通盘审查下方完整快照（检查修复引入的新回归与跨模块连锁影响），并将历轮裁决摘要限定为核对已采纳项与避免无新证据重复已驳回观点。
+- **内联上限 `400,000` 字节与 `code` 截断 fail-closed（`--allow-truncated`）**：默认 `--max-inline-bytes` 为 `400000`（须为正整数）。逐席位记录 `delivered` 投递范围（`full` / `truncated:<N>`）。由于仅收到截断补丁的席位在 `code` 模式下不能充当法定独立通过票，当 `code` 全量 diff 超出 `max_inline_bytes` 且未显式传 `--allow-truncated` 时，`open` 在落盘 `round.json`/`board.json` 前立即清理临时快照工作树并报错阻断（`rc=2`，提示推荐的 `--max-inline-bytes` 值）；显式传 `--allow-truncated`（或 `plan` 模式超大文档）才降级为 `truncated:<N>` 并同步在 `stderr` 与 JSON 输出 `truncation_warning`。
 
 ## 3. 讨论区布局、双层 ID 与并发锁序
 
@@ -148,7 +150,7 @@ review-board open --code --base origin/main --head HEAD --author-cli agy --autho
 
 ### 4.1 选席、席位时限、自动重试与整轮预算（`scheduling_version: 2`）
 
-- **动态异构选席**：未传 `--seats` 时从 `candidate_seats` 过滤掉与作者同 CLI（匹配席位键、`kind`、`cli` 或 `command` 席位 `argv[0]` 可执行文件名）或同模型厂商的席位，并跳过当前平台不支持的沙箱席位（如非 macOS 下的 `mcode`），取前 `default_seat_count` 个作为主席位；覆盖配置仅声明 `default_seats` 且未声明 `candidate_seats` 时使用静态名册。替补席位从 `fallback_seats` 过滤同源与已入选项，被滤空时从 `candidate_seats` 剩余异构项递补。显式 `--seats` 包含同 CLI 席位时强制标记 `independence: peer`（随 `launch.json` 冻结）。
+- **动态异构选席与跨轮必选席位锁定（`pinned_seats` / `--allow-seat-drop`）**：未传 `--seats` 且讨论区未锁定 `pinned_seats` 时，从 `candidate_seats` 过滤掉与作者同 CLI（匹配席位键、`kind`、`cli` 或 `command` 席位 `argv[0]` 可执行文件名）或同模型厂商的席位，并跳过当前平台不支持的沙箱席位（如非 macOS 下的 `mcode`），取前 `default_seat_count` 个作为主席位；覆盖配置仅声明 `default_seats` 且未声明 `candidate_seats` 时使用静态名册。替补席位从 `fallback_seats` 过滤同源与已入选项，被滤空时从 `candidate_seats` 剩余异构项递补。显式 `--seats` 包含同 CLI 席位时强制标记 `independence: peer`（随 `launch.json` 冻结）。当 `open` 显式传入 `--seats` 时，去重保序列表作为必选席位持久化写入 `board.json["pinned_seats"]`：后续轮次省略 `--seats` 自动继承 `pinned_seats`；显式传入包含全部 `pinned_seats` 超集的 `--seats` 时允许当轮临时扩容（不覆盖原 `pinned_seats`）；若缺失任一已锁定席位（例如误因前序轮次限流试图踢出用户点名席位），在创建轮次目录前直接 fail-closed 报错阻断（`rc=2`），除非显式传入 `--allow-seat-drop` 更新锁定列表。
 - **席位独立时限**：每次尝试启动前成对采样墙钟与单调钟，先将 `started_epoch`、`seat_deadline_epoch`、`attempt_round_deadline_epoch` 持久化再调用 `Popen`。在线监管按单调钟判定超时（`seat_timeout`），崩溃恢复按持久化墙钟与 `.exit.rc` 的 `mtime` 还原真实完成时点；不设无输出空闲超时（适配结束前零输出的 JSON 批处理 CLI）。
 - **自动重试与单次补位**：主席位发生 `seat_timeout`、非零退出或瞬时出口传输错误（未命中确定性策略拒绝标记且含 `curl` 传输错误码或 TLS 超时）时，先进入 `retrying` 状态，退避 `retry_backoff_sec`（默认 15s）后自动重拉同一席位（默认 `default_max_retries=1`，替补不重试）。重拉前在锁内复核整轮剩余时间不少于该席位时限，预算不足或席位配置缺失时经 `release_retry_plan` 回滚并记录 `retry_skipped`，随即进入替补判定。启动前确定性异常（缺可执行文件、非法配置、缺出口脚本等）标记 `non_retryable=True` 直接转判补位；整轮截止超时（`deadline_timeout`）不重试。每轮最多触发一次替补补位，且仅在剩余窗口不少于替补席位时限时启动，否则记 `fallback_skipped`。`--retry-failed` 开启新一代次窗口并重置重试计数。
 - **模型不支持识别**：非零退出且错误输出命中模型不支持特征时，记录 `model_unsupported=True`，跳过同席位无意义重试并转判补位，同时在 `dispatch` JSON 摘要的 `cli_upgrade_hints` 与 `stderr` 输出升级提示（不自动修改或升级用户全局 CLI 二进制）。
@@ -289,7 +291,7 @@ CLI 名称仅作为同通道互斥依据（与作者相同 CLI 一律降级为 `
 `open` 在构造快照与 `request.md` 时同步执行本地正则隐私扫描，扫描结果持久化写入 `round.json`，`dispatch` 与 `join` 共享同一门禁判定（未通过且未显式豁免时均拒绝放行）：
 
 1. **敏感键值赋值检测**：扫描键名命中 `(api[_-]?key|secret|token|password|passwd|auth[_-]?token|credential)`（支持前后缀组合，不匹配独立的裸 `key` 或 `auth`）且右侧字面量长度 ≥12 的赋值语句，避免裸扫十六进制串误杀 Git commit SHA 与文档 `sha256`。
-2. **元数据与补丁头整行豁免**：按行豁免脚本自身生成的元数据键值行（`snapshot_sha256`、`base_sha`、`head_sha`、`reviewed_head_sha`、`snapshot_id`、`board_id`）、`## 快照:` 契约头、diff `index a..b` 头，以及以 `commit <40-hex>` 或 `From <40-hex>` 开头的 Git 提交标识行（此类整行豁免会跳过该行剩余字符），其余文档与补丁正文逐行扫描。
+2. **元数据与补丁头整行豁免**：按行豁免脚本自身生成的元数据键值行（`snapshot_sha256`、`effective_base_sha`、`base_sha`、`head_sha`、`reviewed_head_sha`、`snapshot_id`、`board_id`，兼容键值两侧可选 Markdown 反引号）、`## 快照:` 契约头、diff `index a..b` 头，以及以 `commit <40-hex>` 或 `From <40-hex>` 开头的 Git 提交标识行（此类整行豁免会跳过该行剩余字符），其余文档与补丁正文逐行扫描。
 3. **网络地址与邮箱检测**：拦截非保留公网 IP 与真实邮箱；豁免回环、RFC 1918 私网、链路本地、RFC 5737 文档示例网段及 `*.example.com`、`*.test`、`*.invalid`、`*.localhost`、`*.local`、`*.example`。
 4. **强特征凭据拦截**：拦截 PEM 私钥块（`-----BEGIN * KEY-----`）、AWS `AKIA...`、GitHub `ghp_`/`gho_`/`ghs_`、Slack `xox[baprs]-`、`sk-...`、`DEPLOY_HOST` 及 `.pem` 密钥路径。
 5. **单次命中摘录遮蔽**：告警与 `round.json` 中的单条命中摘录对当前匹配项（及键值赋值的整个右侧）做遮蔽，并保留匹配位置前后最多 16 个字符的上下文窗口（仅遮蔽当前命中跨度；若同一行紧邻位置存在另一处独立敏感值，其相邻字符仍可能落入 16 字符上下文窗口）。
@@ -316,6 +318,7 @@ CLI 名称仅作为同通道互斥依据（与作者相同 CLI 一律降级为 `
 16. **同厂商不计独立票**：`code` 模式仅存在与作者同厂商或同 CLI 席位时，`check` 与 `cr-summary.md` 拒绝判定独立 CR 通过。
 17. **冻结项防重提**：已记入 `deferred.md` 的条目在后续轮次被无新证据重提时，填写 `重复 D1` 可合法放行收敛。
 18. **`auto` 与 `attended` 模式对称性**：相同评审报告下，有意见轮在 `attended` 模式强制等待一次人工 `release` 后方可结算，无意见有效轮直接校验票数收口；过期草稿写入返回 `409`，无原生会话凭 `author_gate_token` 防串轮，中途切 `auto` 保留用户明确决定，历史轮回看在清理 worktree 后仍可读取存档代码片段。
+19. **跨轮全量基准锁定、点名席位防踢出与代码截断阻断**：`code` 模式跨轮省略 `--base` 自动继承首轮锁定基准输出完整全量 diff，无 `--allow-base-change` 时拒绝将 `--base` 漂移为上一轮 `HEAD` 或未确认的变基新基准（确认换基后自动清零 `clean_streak`）；无 `--allow-seat-drop` 时拒绝跨轮移除 `pinned_seats` 中已锁定的必选席位（同时支持临时扩容与省略自动继承）；`code` 全量 diff 超出 `--max-inline-bytes`（默认 `400000`）且未传 `--allow-truncated` 时在落盘前清理临时工作树并报错阻断。
 
 ## 12. 安装与状态目录边界
 

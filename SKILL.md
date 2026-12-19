@@ -67,17 +67,22 @@ rb() {
 
 - **评审代码变更（`code` 模式，对齐 Harness Loop 第 4 步）**：
   ```bash
-  # 评审已提交的分支变更（默认 --snapshot commits，生成可用于 PR 的 cr-summary.md）
+  # 首轮评审已提交的分支变更（默认 --snapshot commits、--base origin/main，生成带 base_sha 的 cr-summary.md）
   rb open --code --base origin/main --head HEAD \
     --id pr-88 \
     --author-cli agy \
     --author-model gemini-4-carbon-high
+
+  # 第 2 轮及以后复审：省略 --base 即可自动沿用首轮锁定的有效基准，始终评审最新完整全量 diff！
+  rb open --code --id pr-88 --author-cli agy --author-model gemini-4-carbon-high
 
   # 评审尚未 commit 的本地改动（仅对本地工作区背书，不为 PR 提交背书）
   rb open --code --snapshot worktree --base HEAD \
     --author-cli claude \
     --author-model claude-opus-5-5
   ```
+  - **跨轮全量 diff 基准锁定（禁止退化为局部增量 diff）**：`code` 模式每轮必须评审从分支基准到当前目标状态的**最新完整全量 diff**（便于发现修复引入的新回归与跨文件交互问题）。讨论区首轮落盘后即锁定有效基准（`commits` 三点比较锁定 `merge-base`，`worktree` 两点比较锁定 `base_sha` 与分叉祖先）；后续轮次省略 `--base` 会自动继承该锁定基准（即使不传 `--id`，默认别名 `<branch>-<snapshot_type>-<head>` 也会跨轮稳定命中同一讨论区）。**严禁**在后续轮次把 `--base` 改成上一轮 `HEAD` 或 `HEAD~1` 试图只评局部增量——任何导致有效基准漂移或分支 `rebase` 换基的调用都会直接报错阻断（退出码 `2`）；仅在确实执行了 `git rebase` 需切换新基准时，显式传入 `--base <新基准> --allow-base-change`（将更新锁定基准并将 `clean_streak` 清零重算）。
+  - **内联体积上限与 `code` 截断护栏（默认 `400000` 字节）**：`--max-inline-bytes` 默认 `400000`（约 400KB，兼顾 `128k` 替补与 `200k~1M` 主力模型上下文）。由于 `code` 模式下收到截断补丁（`truncated:<N>`）的席位不计入跨厂商独立法定票，当全量 diff 超出上限时 `open --code` 默认在落盘前**直接报错阻断**并给出推荐的 `--max-inline-bytes <N>` 参数；仅在超大重构确需截断内联（由评审席位自行去只读 `snapshot_worktree` 与 `input/target.diff` 查阅完整补丁）时才显式传 `--allow-truncated`（或调大 `--max-inline-bytes`）。
 
 `open` 会自动执行隐私扫描并输出 `board_id`、`board_url`、`decision_mode`、`request_md` 与 `snapshot_worktree`（无原生会话的人工轮还会输出 `author_gate_token`）。若首次使用或需核对上下文，可先阅读 `request_md` 确认派发内容。
 
@@ -96,7 +101,11 @@ rb dispatch "$board" --wakeup wait
 
 **等待中断**时，可继续使用 wait 主动恢复，或在该轮关闭前把 open 输出的 `resume_command` 交给独立的宿主后台任务。命令为 `rb dispatch "$board" --round "$n" --wakeup queue`，需有已登记的 Codex 作者会话，勿附加重试、时限或配置覆盖。它会等待原派发释放锁，再恢复监管或为已封轮补送通知。不要在前台阻塞等待接力。后台进程须能存活到整轮结束及通知发送完成。切换到 wait 不能撤回已排队消息。
 
-- 未传 `--seats` 时按 `candidate_seats`（默认 `codex, claude, agy, mcode, dsh`；非 macOS 自动跳过 `mcode`）自动选出 2 个与作者**不同 CLI、不同厂商**的主席位：作者 `claude` → `codex + agy`；作者 `agy` → `codex + claude`；作者 `codex` → `claude + agy`；作者 `mcode` → `codex + claude`；作者 `dsh` → `codex + claude`。替补默认 `dsh`（作者为 `dsh` 时在 macOS 改为 `agy`、`mcode`，非 macOS 为 `agy`）。显式 `--seats` 保留同 CLI 席位时一律记为 `peer`，不计入 `code` 模式的跨厂商独立票。
+- 未传 `--seats` 且讨论区尚未锁定必选席位时，按 `candidate_seats`（默认 `codex, claude, agy, mcode, dsh`；非 macOS 自动跳过 `mcode`）自动选出 2 个与作者**不同 CLI、不同厂商**的主席位：作者 `claude` → `codex + agy`；作者 `agy` → `codex + claude`；作者 `codex` → `claude + agy`；作者 `mcode` → `codex + claude`；作者 `dsh` → `codex + claude`。替补默认 `dsh`（作者为 `dsh` 时在 macOS 改为 `agy`、`mcode`，非 macOS 为 `agy`）。显式 `--seats` 保留同 CLI 席位时一律记为 `peer`，不计入 `code` 模式的跨厂商独立票。
+- **点名评审席位跨轮必拉起与防踢出护栏（`pinned_seats` / `--allow-seat-drop`）**：一旦在 `open` 时显式传入 `--seats`（例如用户要求用 `claude,codex` 评审），讨论区会将这批席位持久化锁定为 `pinned_seats`：
+  - 后续轮次省略 `--seats` 时**自动沿用** `pinned_seats`；
+  - **严禁因中途某轮配额耗尽（429 / usage limit）或超时在下一轮把已指定席位从 `--seats` 中踢出**（额度随时会刷新！若当轮仍限流，保留 `fallback_seats` 自动补位，或在保留全部必选席位的基础上临时追加席位如 `--seats claude,codex,agy-opus`；临时追加不会把额外席位永久焊死进 `pinned_seats`）；
+  - 任何试图移除 `pinned_seats` 中席位的跨轮 `open` 都会直接报错阻断（退出码 `2`）；仅当用户本人明确要求更换评审阵容时，才可显式追加 `--allow-seat-drop` 更新锁定席位。
 - **每个席位有自己的时限**（`seats.<key>.timeout_sec`，缺省 `default_seat_timeout_sec`=900s；`agy` 默认 1800s）。席位超时只终止该席位并记 `failure_reason: seat_timeout`。主席位超时、异常退出或出口探测瞬时网络错误（`curl=28/35` 等）后，先退避 `retry_backoff_sec`（默认 15s）**自动重试**同一席位（`default_max_retries`=1，可按席位配 `max_retries`，替补不重试）；重试用尽、启动即失败（缺 CLI/可执行文件/配置）或出口被策略拒绝时，只要整轮剩余时间够替补跑完就补位一次，否则记 `retry_skipped`/`fallback_skipped`。每次尝试都记入席位的 `attempts`。
 - 不传 `--timeout` 时整轮预算按「最慢主席位 × (1 + 重试次数) + 退避 + 首个替补时限 + 60s」自动推导（默认作者 `claude` 最坏约 76 分钟；常态全部交稿即封轮）。显式 `--timeout` 是整轮硬上限，小于席位时限时会输出 `timeout_warnings`。
 - 宿主后台任务若有自身超时，请设得不低于整轮预算（`open` 输出的 `round_budget_sec`）。dispatch 中途退出后直接重跑 `dispatch` 会沿用原截止时间与各席位起点继续（含退避与重试计数）；`--retry-failed` 开启新窗口并重置各席位的自动重试次数。
@@ -197,7 +206,7 @@ rb close <board_id_or_alias>
 
 - `check` 返回 `status = "converged"`（退出码 `0`）时，说明已满足法定票数且连续 `--require-clean`（默认 `1`）轮无新增阻塞项，`close` 后本讨论区定稿完成（`code` 模式在讨论区根目录生成可直接贴入 PR 的 `cr-summary.md`）。显式指定为 `采纳`/`驳回` 的非阻塞与超额项由 `close` 幂等记入 `history.md` 并从 `backlog.md` 排除；其余默认 `归档` 的非阻塞建议进入 `backlog.md`。
 - **两种模式共用同一套收敛与复审规则**：
-  - 若本轮存在阻塞项（`blocker`/`major`），或 `code` 模式产生了新 commit 改变了 `HEAD`（`cr-summary.md` 标注 `新提交尚待复审`），`close` 本轮后**无需再次询问用户是否复审**，直接复用首次 `open` 返回的同一个 `--id "<alias>"`（或省略 `--id` 沿用同一默认别名；**切勿把 8 位十六进制 `board_id` 传给 `--id`**，否则会新建另一个讨论区）执行 `open` → `dispatch` 开启下一轮增量复审（跨轮自动继承当前 `decision_mode`；无原生会话的人工讨论区跨轮 `open` 须携带上一轮 `--gate-token`；默认最多 `--max-rounds 4` 轮，到顶自动停止派发转人工决断）。
+  - 若本轮存在阻塞项（`blocker`/`major`），或 `code` 模式产生了新 commit 改变了 `HEAD`（`cr-summary.md` 标注 `新提交尚待复审`），`close` 本轮后**无需再次询问用户是否复审**，直接复用首次 `open` 返回的同一个 `--id "<alias>"`（或省略 `--id` 沿用同一默认别名；**切勿把 8 位十六进制 `board_id` 传给 `--id`**，否则会新建另一个讨论区）执行 `open` → `dispatch` 开启下一轮**最新完整全量快照/全量 diff 复审**（跨轮自动继承首轮锁定基准、`pinned_seats` 必选席位与当前 `decision_mode`，并在第 2 轮及以后的 `request.md` 自动注入「全量复审铁律」要求席位通盘审查整份快照而非只看上轮改动行；无原生会话的人工讨论区跨轮 `open` 须携带上一轮 `--gate-token`；默认最多 `--max-rounds 4` 轮，到顶自动停止派发转人工决断）。
   - 若本轮仅有 `minor`/`nit`/超额建议，人工模式下只在本轮修改前等用户放行这一次；放行后若未产生新 `HEAD` 提交（例如 `plan` 文档微调或驳回小建议）且已满足原有票数与连续干净轮条件，`check`/`close` 直接判定 `converged: true` 收口，**小建议的采纳本身不强制额外增加一轮复审**。
 
 ---

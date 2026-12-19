@@ -61,8 +61,13 @@ review-board open --code --base origin/main --head HEAD --id pr-42 --author-cli 
 review-board dispatch pr-42
 review-board collect pr-42
 review-board check pr-42
-review-board close pr-42   # 产出可直接贴入 PR 的 cr-summary.md
+review-board close pr-42   # 产出可直接贴入 PR 的 cr-summary.md（含 base_sha 与 reviewed_head_sha）
+
+# 修复意见产生新提交后开启第 2 轮：省略 --base 与 --seats 即可自动沿用首轮锁定基准与必选席位，对最新完整全量 diff 复审
+review-board open --code --id pr-42 --author-cli agy --author-model gemini-4-carbon-high
 ```
+
+- **跨轮全量 diff 锁定与点名席位防踢出**：`code` 模式跨轮复审默认锁定首轮有效基准提交（防止 `--base` 误漂移为上一轮 `HEAD` 退化为局部增量评审；`git rebase` 换基后须显式传 `--base <新基准> --allow-base-change` 并重算连续干净轮）。显式 `--seats` 指定的评审席位会跨轮持久化锁定（`pinned_seats`），严禁因单轮配额受限在后续轮次踢出（仅支持保留原席位追加或用户更换阵容时显式传 `--allow-seat-drop`）。`--max-inline-bytes` 默认 `400000` 字节，`code` 模式超出上限默认报错阻断（可按提示调大 `--max-inline-bytes` 或显式传 `--allow-truncated`）。
 
 ## 本地评审看板与人工把关模式（`--attended`）
 
@@ -94,4 +99,4 @@ python3 -m unittest discover -s tests -t . -v
 python3 scripts/board.py self-scan .
 ```
 
-详细架构设计与 18 项验收标准见 [DESIGN.md](DESIGN.md)，Agent 调用规程见 [SKILL.md](SKILL.md)。
+详细架构设计与 19 项验收标准见 [DESIGN.md](DESIGN.md)，Agent 调用规程见 [SKILL.md](SKILL.md)。

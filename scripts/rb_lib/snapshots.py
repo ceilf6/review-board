@@ -5,11 +5,17 @@ from __future__ import annotations
 import hashlib
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import stat
 import subprocess
 from typing import Any
+
+DEFAULT_MAX_INLINE_BYTES = 400_000
+INLINE_HEADROOM_BYTES = 65_536
+_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+_HEAD_REL_REF_RE = re.compile(r"^(?:HEAD|@)(?:[~^].*)?$")
 
 
 class SnapshotError(RuntimeError):
@@ -18,6 +24,22 @@ class SnapshotError(RuntimeError):
 
 class DirtyWorktreeError(SnapshotError):
     """Raised when code mode selects 'commits' on a dirty working tree without confirmation."""
+
+
+class InlineLimitExceededError(SnapshotError):
+    """Raised in code mode when diff exceeds `--max-inline-bytes` without `--allow-truncated`."""
+
+    def __init__(self, payload_bytes: int, max_inline_bytes: int, alias: str = "") -> None:
+        self.payload_bytes = int(payload_bytes)
+        self.max_inline_bytes = int(max_inline_bytes)
+        self.recommended_bytes = int(payload_bytes) + INLINE_HEADROOM_BYTES
+        super().__init__(
+            f"本轮完整 diff 共 {self.payload_bytes} 字节，超出 --max-inline-bytes {self.max_inline_bytes} 上限；"
+            "code 模式下截断投递的席位不计入跨厂商 independent 法定收敛票。\n"
+            f"请在原 open 命令追加 `--max-inline-bytes {self.recommended_bytes}` 重试"
+            "（注意超过 400000 字节或含大段 --binary 二进制补丁时留意 128k 窗口席位上限），或拆分过大变更；"
+            "若确需仅做截断预审，请显式追加 `--allow-truncated`。"
+        )
 
 
 GIT_REPO_LOCATOR_ENV_KEYS = (
@@ -409,6 +431,43 @@ def get_current_head_sha(repo_dir: Path) -> str:
     return res.stdout.decode("utf-8").strip()
 
 
+def is_head_relative_ref(ref: str) -> bool:
+    return bool(_HEAD_REL_REF_RE.fullmatch(str(ref or "").strip()))
+
+
+def resolve_commit_sha(cwd: Path, ref: str, label: str = "base") -> str:
+    cleaned = str(ref or "").strip()
+    if not cleaned or cleaned.startswith("-"):
+        raise SnapshotError(f"非法的 {label} 引用 {ref!r}（不得为空或以 '-' 开头）")
+    res = _run_git(cwd, ["rev-parse", "--verify", "--quiet", f"{cleaned}^{{commit}}"])
+    out = res.stdout.decode("utf-8", "replace").strip().lower()
+    if res.returncode != 0 or not _HEX40_RE.fullmatch(out):
+        detail = res.stderr.decode("utf-8", "replace").strip() or "未找到对应提交对象"
+        hint = "（如本地无远端分支，请显式传 `--base HEAD` 或有效本地分支名）" if label == "base" else ""
+        raise SnapshotError(f"无法解析 {label} 引用 {cleaned}: {detail}{hint}")
+    return out
+
+
+def try_resolve_merge_base_sha(cwd: Path, sha_a: str, sha_b: str) -> str | None:
+    res = _run_git(cwd, ["merge-base", sha_a, sha_b])
+    out = res.stdout.decode("utf-8", "replace").strip().lower()
+    if res.returncode == 0 and _HEX40_RE.fullmatch(out):
+        return out
+    return None
+
+
+def resolve_merge_base_sha(cwd: Path, base_sha: str, head_sha: str) -> str:
+    mb = try_resolve_merge_base_sha(cwd, base_sha, head_sha)
+    if mb is None:
+        raise SnapshotError(f"无法计算 {base_sha[:8]} 与 {head_sha[:8]} 的共同祖先 (merge-base)")
+    return mb
+
+
+def is_commit_ancestor(cwd: Path, ancestor_sha: str, descendant_sha: str) -> bool:
+    res = _run_git(cwd, ["merge-base", "--is-ancestor", ancestor_sha, descendant_sha])
+    return res.returncode == 0
+
+
 def is_working_tree_dirty(repo_dir: Path, exclude_rel_prefixes: tuple[str, ...] = ()) -> bool:
     res = _run_git(repo_dir, ["status", "--porcelain", "-z", "-uall"])
     if res.returncode != 0:
@@ -446,7 +505,8 @@ def create_round_snapshot(
     base_ref: str = "origin/main",
     head_ref: str = "HEAD",
     allow_dirty: bool = False,
-    max_inline_bytes: int = 250_000,
+    max_inline_bytes: int = DEFAULT_MAX_INLINE_BYTES,
+    allow_truncated: bool = True,
     exclude_rel_prefixes: tuple[str, ...] = ("sessions/reviews",),
 ) -> dict[str, Any]:
     """Create immutable snapshot + detached read-only worktree for round-NN (§2.1, §2.2, §8.1)."""
@@ -505,9 +565,11 @@ def create_round_snapshot(
         wt_resolved = wt_dir.resolve()
         snapshot_id = f"docs-r{round_num:02d}-{combined_sha[:12]}"
         full_inline = "\n\n---\n\n".join(inline_parts)
-        truncated = len(full_inline.encode("utf-8")) > max_inline_bytes
+        full_inline_bytes = full_inline.encode("utf-8")
+        payload_bytes = len(full_inline_bytes)
+        truncated = payload_bytes > max_inline_bytes
         if truncated:
-            encoded = full_inline.encode("utf-8")[:max_inline_bytes]
+            encoded = full_inline_bytes[:max_inline_bytes]
             inline_body = encoded.decode("utf-8", "ignore") + "\n\n[... 文档超出内联上限，完整副本位于 input/docs/ ...]"
             delivered = f"truncated:{max_inline_bytes}"
         else:
@@ -528,6 +590,8 @@ def create_round_snapshot(
             "inline_body": inline_body,
             "changed_files": [d["path"] for d in docs_info],
             "delivered_default": delivered,
+            "payload_bytes": payload_bytes,
+            "max_inline_bytes": max_inline_bytes,
             "full_scan_sources": full_scan_sources,
         }
 
@@ -538,14 +602,10 @@ def create_round_snapshot(
                 "检测到工作区存在未提交改动，但当前选择了 `--snapshot commits`（仅评审已提交的 base...head）。\n"
                 "请先 git commit，或改用 `--snapshot worktree` 评审本地未提交改动，或显式传 `--allow-dirty` 确认只评已提交部分。"
             )
-        p_base = _run_git(live_top, ["rev-parse", base_ref])
-        if p_base.returncode != 0:
-            raise SnapshotError(f"无法解析 base 引用 {base_ref}: {p_base.stderr.decode('utf-8', 'replace').strip()}")
-        p_head = _run_git(live_top, ["rev-parse", head_ref])
-        if p_head.returncode != 0:
-            raise SnapshotError(f"无法解析 head 引用 {head_ref}: {p_head.stderr.decode('utf-8', 'replace').strip()}")
-        base_sha = p_base.stdout.decode("utf-8").strip()
-        head_sha = p_head.stdout.decode("utf-8").strip()
+        base_sha = resolve_commit_sha(live_top, base_ref, "base")
+        head_sha = resolve_commit_sha(live_top, head_ref, "head")
+        head_anc_sha: str | None = resolve_merge_base_sha(live_top, base_sha, head_sha)
+        effective_base_sha = head_anc_sha
 
         r_diff_bin = _run_git(live_top, ["diff", "--binary", f"{base_sha}...{head_sha}"])
         if r_diff_bin.returncode != 0:
@@ -555,6 +615,8 @@ def create_round_snapshot(
             raise SnapshotError(f"无法读取变更文件清单: {r_names.stderr.decode('utf-8', 'replace').strip()}")
 
         raw_diff_bytes = r_diff_bin.stdout
+        if len(raw_diff_bytes) > max_inline_bytes and not allow_truncated:
+            raise InlineLimitExceededError(len(raw_diff_bytes), max_inline_bytes)
         diff_txt = raw_diff_bytes.decode("utf-8", "replace")
         changed_files = [ln.strip() for ln in r_names.stdout.decode("utf-8", "replace").splitlines() if ln.strip()]
 
@@ -575,14 +637,10 @@ def create_round_snapshot(
         reviewed_head_sha: str | None = head_sha
 
     elif snapshot_type == "worktree":
-        p_base = _run_git(live_top, ["rev-parse", base_ref])
-        if p_base.returncode != 0:
-            raise SnapshotError(
-                f"无法解析 base 引用 {base_ref}: {p_base.stderr.decode('utf-8', 'replace').strip()} "
-                "（如本地无远端分支，请显式传 `--base HEAD` 或有效本地分支名）"
-            )
-        base_sha = p_base.stdout.decode("utf-8").strip()
+        base_sha = resolve_commit_sha(live_top, base_ref, "base")
         head_sha = get_current_head_sha(live_top)
+        head_anc_sha = try_resolve_merge_base_sha(live_top, base_sha, head_sha)
+        effective_base_sha = base_sha
 
         add_res = _run_git(live_top, ["worktree", "add", "--detach", str(wt_dir), head_sha])
         if add_res.returncode != 0:
@@ -625,6 +683,9 @@ def create_round_snapshot(
                     f"# [untracked symlink skipped without dereferencing target: {srel}]\n".encode("utf-8")
                 )
 
+            raw_diff_bytes = b"".join((c if c.endswith(b"\n") else c + b"\n") for c in patch_chunks if c)
+            if len(raw_diff_bytes) > max_inline_bytes and not allow_truncated:
+                raise InlineLimitExceededError(len(raw_diff_bytes), max_inline_bytes)
             chmod_readonly_recursive(wt_dir)
         except SnapshotError:
             cleanup_snapshot_worktree(main_root, wt_dir, wt_dir, trusted_worktrees_root=wt_base)
@@ -633,7 +694,6 @@ def create_round_snapshot(
             cleanup_snapshot_worktree(main_root, wt_dir, wt_dir, trusted_worktrees_root=wt_base)
             raise SnapshotError(f"初始化 worktree 快照失败: {exc}") from exc
 
-        raw_diff_bytes = b"".join((c if c.endswith(b"\n") else c + b"\n") for c in patch_chunks if c)
         diff_txt = raw_diff_bytes.decode("utf-8", "replace")
         hasher = hashlib.sha256()
         hasher.update(b"worktree-v1\x00" + base_sha.encode("utf-8") + b"\x00" + head_sha.encode("utf-8") + b"\x00" + raw_diff_bytes)
@@ -673,6 +733,8 @@ def create_round_snapshot(
         "base_ref": base_ref,
         "head_ref": head_ref,
         "base_sha": base_sha,
+        "effective_base_sha": effective_base_sha,
+        "head_anc_sha": head_anc_sha,
         "head_sha": head_sha,
         "reviewed_head_sha": reviewed_head_sha,
         "endorsement_scope": endorsement_scope,
@@ -680,5 +742,7 @@ def create_round_snapshot(
         "inline_body": inline_body,
         "changed_files": changed_files,
         "delivered_default": delivered,
+        "payload_bytes": len(raw_diff_bytes),
+        "max_inline_bytes": max_inline_bytes,
         "full_scan_sources": [("input/target.diff", diff_txt)],
     }
