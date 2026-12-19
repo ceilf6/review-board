@@ -289,7 +289,7 @@ def resolve_round_code_base(
     allow_base_change: bool,
 ) -> ResolvedCodeBase:
     if next_round == 1:
-        if not had_board_json and allow_base_change:
+        if allow_base_change:
             raise ValueError(f"讨论区 '{alias}' 为首次开启（Round 01），无需使用 --allow-base-change；请核对 --id 是否拼写正确。")
         prev_t = (board_meta or {}).get("targets")
         fallback_base = str(prev_t.get("base") or "origin/main") if isinstance(prev_t, dict) else "origin/main"
@@ -312,6 +312,13 @@ def resolve_round_code_base(
         locked_base_sha = resolve_commit_sha(live_top, locked_base_ref, "base")
 
     prev_settled_head_sha = str((prev_settled or {}).get("head_sha") or "").strip() or curr_head_sha
+    history_rewritten = not is_commit_ancestor(live_top, prev_settled_head_sha, curr_head_sha)
+    if history_rewritten and not allow_base_change:
+        raise ValueError(
+            f"讨论区 '{alias}' 检测到当前分支历史已变基或重写"
+            f"（上一轮目标提交 {prev_settled_head_sha[:12]} 不再是当前目标 {curr_head_sha[:12]} 的祖先）；"
+            "为防止静默混入上游或兄弟分支提交，请显式传入 `--base <新基准> --allow-base-change`（将更新锁定基准并重置连续 clean 计数）。"
+        )
     if "head_anc_sha" in prev_targets:
         raw_h_anc = prev_targets.get("head_anc_sha")
         locked_head_anc_sha: str | None = str(raw_h_anc) if raw_h_anc else None
@@ -360,10 +367,9 @@ def resolve_round_code_base(
 
         cand_base_sha = resolve_commit_sha(live_top, cleaned_base_arg, "base")
         cand_eff_sha = _anc(cand_base_sha)
-        if cand_eff_sha == locked_effective_base_sha:
-            disp = locked_base_ref if cleaned_base_arg in (locked_base_ref, locked_effective_base_sha) else cleaned_base_arg
-            return ResolvedCodeBase(cleaned_base_arg, disp, False, None)
         if not allow_base_change:
+            if cand_eff_sha == locked_effective_base_sha:
+                return ResolvedCodeBase(cleaned_base_arg, locked_base_ref, False, None)
             raise ValueError(
                 f"讨论区 '{alias}' 已锁定有效基准提交 {locked_effective_base_sha[:12]}（首轮 `--base {locked_base_ref}`），"
                 f"但当前 `--base {cleaned_base_arg}` 的有效基准为 {cand_eff_sha[:12]}。\n"
@@ -371,12 +377,18 @@ def resolve_round_code_base(
                 f"- 常规修复复审：请省略 `--base`（自动沿用锁定基准 {locked_effective_base_sha[:12]}），或传回原基准；\n"
                 "- 变基（rebase）切换新基准：请显式追加 `--allow-base-change`（将更新锁定基准并重置连续 clean 计数）。"
             )
-        return ResolvedCodeBase(
-            cleaned_base_arg,
-            cleaned_base_arg,
-            True,
-            {"base": locked_base_ref, "base_sha": locked_base_sha, "effective_base_sha": locked_effective_base_sha},
+        changed = cand_eff_sha != locked_effective_base_sha or history_rewritten
+        changed_from = (
+            {
+                "base": locked_base_ref,
+                "base_sha": locked_base_sha,
+                "effective_base_sha": locked_effective_base_sha,
+                "prev_head_sha": prev_settled_head_sha,
+            }
+            if changed
+            else None
         )
+        return ResolvedCodeBase(cleaned_base_arg, cleaned_base_arg, changed, changed_from)
 
     # snapshot_type == "worktree" (two-dot diff against base_sha)
     def _try_anc(sha: str) -> str | None:
@@ -417,8 +429,7 @@ def resolve_round_code_base(
 
     if not allow_base_change:
         if cand_base_sha == locked_effective_base_sha and cand_anc == locked_head_anc_sha:
-            disp = locked_base_ref if cleaned_base_arg in (locked_base_ref, locked_effective_base_sha) else cleaned_base_arg
-            return ResolvedCodeBase(cleaned_base_arg, disp, False, None)
+            return ResolvedCodeBase(cleaned_base_arg, locked_base_ref, False, None)
         if (
             cand_base_sha != locked_effective_base_sha
             and not is_head_relative_ref(cleaned_base_arg)
@@ -436,9 +447,14 @@ def resolve_round_code_base(
             "- 若已变基或确需切换两点比较基准：请显式追加 `--allow-base-change`（将更新基准并重置连续 clean 计数）。"
         )
 
-    changed = cand_base_sha != locked_effective_base_sha or cand_anc != locked_head_anc_sha
+    changed = cand_base_sha != locked_effective_base_sha or cand_anc != locked_head_anc_sha or history_rewritten
     changed_from = (
-        {"base": locked_base_ref, "base_sha": locked_base_sha, "effective_base_sha": locked_effective_base_sha}
+        {
+            "base": locked_base_ref,
+            "base_sha": locked_base_sha,
+            "effective_base_sha": locked_effective_base_sha,
+            "prev_head_sha": prev_settled_head_sha,
+        }
         if changed
         else None
     )

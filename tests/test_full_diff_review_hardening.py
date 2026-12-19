@@ -903,6 +903,63 @@ class FullDiffReviewHardeningTests(unittest.TestCase):
                 line_count = len(py_path.read_text(encoding="utf-8").splitlines())
                 self.assertLess(line_count, 1000, f"{py_path.relative_to(REPO_ROOT)} has {line_count} lines (>= 1000)")
 
+    def test_09_cr_regressions_preserve_locked_ref_on_equiv_alias_block_fixed_or_sibling_rebase_and_r1_privacy_flag(self) -> None:
+        """CR Round 1 R1 & R2: equivalent --base HEAD~1 must not overwrite locked ref; fixed-SHA & sibling-branch rebases fail closed; aborted R1 rejects --allow-base-change."""
+        fork_f = self._git("rev-parse", "HEAD")
+        self._git("branch", "sib", fork_f)
+        self._git("checkout", "sib")
+        (self.repo / "src/sib.py").write_text("SIB = 1\n", encoding="utf-8")
+        self._git("add", "src/sib.py")
+        self._git("commit", "-m", "sib commit")
+
+        # 1) R2: Round 01 aborted:privacy must still reject --allow-base-change on Round 01 retry
+        self._git("checkout", "-b", "feat/r1-priv", fork_f)
+        leaky = "DEPLOY_" + "HOST=" + "198.18" + ".0.88\n"
+        (self.repo / "src/p.py").write_text(leaky, encoding="utf-8")
+        self._git("add", "src/p.py")
+        self._git("commit", "-m", "leak r1")
+        r_p1 = run_board(["open", "--code", "--base", "main", "--id", "r1-priv", "--reviewers-config", str(self.cfg)], state_home=self.state_home, cwd=self.repo)
+        self.assertEqual(r_p1.returncode, 2)
+        (self.repo / "src/p.py").write_text("CLEAN = 1\n", encoding="utf-8")
+        self._git("commit", "-am", "fix leak r1")
+        r_p1_bad = run_board(["open", "--code", "--base", "main", "--allow-base-change", "--id", "r1-priv", "--reviewers-config", str(self.cfg)], state_home=self.state_home, cwd=self.repo)
+        self.assertEqual(r_p1_bad.returncode, 2)
+        self.assertIn("--allow-base-change", r_p1_bad.stderr)
+
+        # 2) R1a + R1c: Equivalent `--base HEAD~1` must NOT overwrite `targets.base == "main"`, AND rebasing onto sibling `sib` (same merge-base F) must fail closed!
+        r1 = run_board(["open", "--code", "--base", "main", "--id", "eq-sib", "--require-clean", "3", "--author-cli", "agy", "--author-model", "gemini-4-carbon-high", "--reviewers-config", str(self.cfg)], state_home=self.state_home, cwd=self.repo)
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        o1 = json.loads(r1.stdout)
+        self._dispatch_and_close(o1["board_id"])
+
+        # Round 2 passes equivalent `--base HEAD~2` (2 commits on branch -> resolves to fork_f): succeeds but keeps `targets.base == "main"`!
+        r2 = run_board(["open", "--code", "--base", "HEAD~2", "--id", "eq-sib", "--reviewers-config", str(self.cfg)], state_home=self.state_home, cwd=self.repo)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        bmeta2 = json.loads((Path(o1["board_dir"]) / "board.json").read_text(encoding="utf-8"))
+        self.assertEqual(bmeta2["targets"]["base"], "main")
+        self._dispatch_and_close(o1["board_id"])
+
+        # Rebase onto sibling `sib` (where `merge_base(main, HEAD)` is STILL `fork_f`, but `prev_settled_head_sha` was rewritten!)
+        self._git("rebase", "sib")
+        self.assertEqual(run_board(["open", "--code", "--id", "eq-sib", "--reviewers-config", str(self.cfg)], state_home=self.state_home, cwd=self.repo).returncode, 2)
+        self.assertEqual(run_board(["open", "--code", "--base", "main", "--id", "eq-sib", "--reviewers-config", str(self.cfg)], state_home=self.state_home, cwd=self.repo).returncode, 2)
+        r3_ok = run_board(["open", "--code", "--base", "main", "--allow-base-change", "--id", "eq-sib", "--reviewers-config", str(self.cfg)], state_home=self.state_home, cwd=self.repo)
+        self.assertEqual(r3_ok.returncode, 0, r3_ok.stderr)
+        rj3 = json.loads((Path(o1["board_dir"]) / "round-03/round.json").read_text(encoding="utf-8"))
+        self.assertEqual(rj3["prior_clean_streak"], 0)
+
+        # 3) R1b: Fixed-SHA `--base <fork_f>` followed by rebase onto descendant `sib` must also fail closed without `--allow-base-change`!
+        self._git("checkout", "-b", "feat/fixed-sha", fork_f)
+        (self.repo / "src/fx.py").write_text("FX = 1\n", encoding="utf-8")
+        self._git("add", "src/fx.py")
+        self._git("commit", "-m", "fx1")
+        rf1 = run_board(["open", "--code", "--base", fork_f, "--id", "fx-sha", "--author-cli", "agy", "--author-model", "gemini-4-carbon-high", "--reviewers-config", str(self.cfg)], state_home=self.state_home, cwd=self.repo)
+        self.assertEqual(rf1.returncode, 0, rf1.stderr)
+        self._dispatch_and_close(json.loads(rf1.stdout)["board_id"])
+        self._git("rebase", "sib")
+        self.assertEqual(run_board(["open", "--code", "--id", "fx-sha", "--reviewers-config", str(self.cfg)], state_home=self.state_home, cwd=self.repo).returncode, 2)
+        self.assertEqual(run_board(["open", "--code", "--base", fork_f, "--id", "fx-sha", "--reviewers-config", str(self.cfg)], state_home=self.state_home, cwd=self.repo).returncode, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
