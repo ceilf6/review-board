@@ -255,6 +255,7 @@ class Round6RegressionTests(unittest.TestCase):
             "PATH": "/usr/bin:/bin",
             "HOME": str(self.base),
             "CODEX_THREAD_ID": "author-codex-thread-123",
+            "CLAUDE_CODE_SESSION_ID": "author-claude-sess-456",
             "CLAUDE_SESSION_ID": "author-claude-sess-456",
             "ANTIGRAVITY_CONVERSATION_ID": "author-agy-conv-789",
             "REVIEW_BOARD_AUTHOR_SESSION": "author-rb-sess-000",
@@ -273,6 +274,7 @@ class Round6RegressionTests(unittest.TestCase):
         )
         for forbidden in (
             "CODEX_THREAD_ID",
+            "CLAUDE_CODE_SESSION_ID",
             "CLAUDE_SESSION_ID",
             "ANTIGRAVITY_CONVERSATION_ID",
             "REVIEW_BOARD_AUTHOR_SESSION",

@@ -2,6 +2,8 @@
 
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
+import subprocess
 from pathlib import Path
 import re
 import shlex
@@ -165,6 +167,23 @@ print(f'## 结论: 通过\n## 快照: {snap}')
                 self.cli("collect", self.bid)
                 self.cli("close", self.bid)
                 self.assertTrue(self.dispatch(*flags)["skipped"])
+
+    def test_documented_anonymous_collect_clears_both_claude_ids(self):
+        from argparse import Namespace
+        from rb_lib.cmd_open import detect_author_defaults
+        ids = {"CLAUDE_CODE_SESSION_ID": "native", "CLAUDE_SESSION_ID": "legacy"}
+        with patch.dict(os.environ, ids, clear=True):
+            self.assertEqual(detect_author_defaults(Namespace()), ("claude", "", "native"))
+        self.start("--wakeup", "wait")
+        self.dispatch()
+        line = next(x for x in (REPO_ROOT / "SKILL.md").read_text().splitlines()
+                    if x.startswith("env -u ") and "review-board collect" in x)
+        command = shlex.split(line.split("review-board collect")[0])
+        result = subprocess.run([*command, sys.executable, str(BOARD_SCRIPT), "collect", self.bid, "--round", "1"],
+                                cwd=self.repo, env={**os.environ, **ids, "REVIEW_BOARD_HOME": str(self.base / "state")},
+                                capture_output=True, text=True, check=True)
+        self.assertIsNone(json.loads(result.stdout)["consumed_by"])
+        self.assertIsNone(json.loads(self.meta.read_text())["consumed_by"])
 
     def test_legacy_round_and_anonymous_reread(self):
         self.start("--require-clean", "2")

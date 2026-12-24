@@ -30,6 +30,13 @@ else:
 snap = re.search(r'snapshot_id:\s*(\S+)', request)[1]
 out = Path.home()/tool
 out.write_text(json.dumps(args))
+if (Path.home()/"unsupported").exists():
+    error = "Unknown model: " + sid
+    envelope = {"codex": dict(type="turn.failed", error=dict(message=error)),
+                "claude": dict(type="result", is_error=True, result=error),
+                "agy": dict(status="ERROR", error=error)}[tool]
+    print(json.dumps(dict(envelope, history="private_marker")))
+    sys.exit(1)
 print("diagnostic " + sid, file=sys.stderr)
 if tool == 'agy':
     assert snap in arg and "JSON Schema" not in arg and "--json-schema" not in args
@@ -211,7 +218,9 @@ args.func(args)
                 info = self.start("codex", "--seats", "claude", "--id", alias)
                 env = dict(os.environ, HOME=str(self.home), REVIEW_BOARD_HOME=str(self.state),
                            CLAUDE_CONFIG_DIR=str(self.home / ".claude"))
-                env.pop("CODEX_THREAD_ID", None)
+                for key in ("CODEX_THREAD_ID", "CLAUDE_SESSION_ID", "CLAUDE_CODE_SESSION_ID",
+                            "CLAUDECODE", "ANTIGRAVITY_CONVERSATION_ID", "REVIEW_BOARD_AUTHOR_SESSION"):
+                    env.pop(key, None)
                 if variant == "prefork":
                     env["BEFORE"] = "1"
                 marker = self.home / variant
@@ -225,3 +234,15 @@ args.func(args)
                 self.assertFalse((self.home / "claude").exists())
                 seat = read_json(Path(info["board_dir"]) / "round-01/round.json")["seats"][0]
                 self.assertEqual(seat["status"], "done" if variant == "normal" else "failed", seat)
+
+    def test_native_stdout_failure_is_actionable_and_redacted(self):
+        (self.home / "unsupported").touch()
+        for author in ("codex", "claude"):
+            info = self.start(author)
+            result = self.rb("dispatch", author, "--poll-interval", "0.05")
+            self.assertTrue(result["cli_upgrade_hints"])
+            data = read_json(Path(info["board_dir"]) / "round-01/round.json")
+            for seat in data["seats"]:
+                self.assertTrue(seat["model_unsupported"])
+                self.assertNotIn(self.ids[seat["seat_key"]], json.dumps([result, data]))
+            self.assertNotIn("private_marker", json.dumps([result, data]))

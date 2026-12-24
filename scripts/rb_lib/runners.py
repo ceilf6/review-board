@@ -40,7 +40,7 @@ from .egress_config import (
     write_dispatch_config_snapshot,
 )
 from .entrypoint import format_self_board_command
-from .session_review import fingerprint, session_markdown
+from .session_review import fingerprint, session_error, session_markdown
 from .locks import atomic_write_json, atomic_write_text, utc_now_iso
 from .retry import is_model_unsupported_failure, is_transient_egress_failure
 from .parser import (
@@ -660,7 +660,10 @@ def _finalize_finished_seat_with_literals(
     seat["finished_at"] = utc_now_iso()
     fmt = seat_output_format(running.seat_cfg)
     seat["stderr_tail"] = _tail_text(running.staged_stderr, literals=literals)
-    if rc != 0 and not seat["stderr_tail"] and not seat.get("session_fingerprint"):
+    if rc != 0 and seat.get("session_fingerprint"):
+        error = session_error(running.seat_cfg.get("kind", ""), running.fd3_part)
+        seat["stderr_tail"] = (seat["stderr_tail"] + "\n" + redact_text(error, literals)).strip()[-1200:]
+    elif rc != 0 and not seat["stderr_tail"]:
         if fmt == "claude-json":
             seat["stderr_tail"] = _claude_json_error_tail(running.fd3_part, literals=literals)
         else:

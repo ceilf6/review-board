@@ -115,3 +115,31 @@ def check_frozen_context(cfg: dict, board: dict, metadata: dict) -> None:
         if (scfg.get("format") != "session-markdown" or scfg.get("max_retries") != 0
                 or fingerprint(sessions[name]) != seat.get("session_fingerprint")):
             raise ValueError("续评会话或输出格式与冻结配置不一致")
+
+
+def session_error(kind: str, stdout: Path) -> str:
+    """Extract error fields only. Do not pass event streams or envelopes to diagnostics."""
+    fallback = "原会话 CLI 退出，未返回可识别的错误信息"
+    try:
+        with stdout.open(encoding="utf-8") as stream:
+            events = map(json.loads, stream) if kind == "codex" else [json.load(stream)]
+            for event in events:
+                if not isinstance(event, dict):
+                    continue
+                if kind == "codex" and event.get("type") in ("error", "turn.failed"):
+                    fields = ("message", "error")
+                elif kind == "claude" and event.get("type") == "result" and event.get("is_error") is True:
+                    fields = ("error", "message", "result")
+                elif kind == "agy" and event.get("status") and event["status"] != "SUCCESS":
+                    fields = ("error", "message")
+                else:
+                    continue
+                for field in fields:
+                    value = event.get(field)
+                    if isinstance(value, dict):
+                        value = value.get("message")
+                    if isinstance(value, str) and value.strip():
+                        return value.strip()
+    except (OSError, ValueError):
+        pass
+    return fallback
