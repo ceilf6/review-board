@@ -73,6 +73,7 @@ from .snapshots import (
     is_working_tree_dirty,
     state_root_tracked_worktree,
 )
+from .session_review import bind_sessions, fingerprint
 from .templates import build_request_markdown
 
 SKILL_ROOT = Path(__file__).resolve().parents[2]
@@ -88,22 +89,23 @@ def detect_author_defaults(args: argparse.Namespace, preferred_cli: str = "") ->
     pref = (cli or preferred_cli).lower()
     if pref == "codex" and os.environ.get("CODEX_THREAD_ID"):
         return "codex", model, session or os.environ["CODEX_THREAD_ID"].strip()
-    if pref == "claude" and os.environ.get("CLAUDE_SESSION_ID"):
-        return "claude", model, session or os.environ["CLAUDE_SESSION_ID"].strip()
+    claude_session = os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("CLAUDE_SESSION_ID")
+    if pref == "claude" and claude_session:
+        return "claude", model, session or claude_session.strip()
     if pref == "agy" and os.environ.get("ANTIGRAVITY_CONVERSATION_ID"):
         return "agy", model, session or os.environ["ANTIGRAVITY_CONVERSATION_ID"].strip()
 
     if not cli:
         if os.environ.get("CODEX_THREAD_ID"):
             cli = "codex"
-        elif os.environ.get("CLAUDE_SESSION_ID") or os.environ.get("CLAUDECODE"):
+        elif claude_session or os.environ.get("CLAUDECODE"):
             cli = "claude"
         elif os.environ.get("ANTIGRAVITY_CONVERSATION_ID"):
             cli = "agy"
     if not session:
         session = (
             os.environ.get("CODEX_THREAD_ID")
-            or os.environ.get("CLAUDE_SESSION_ID")
+            or claude_session
             or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
             or ""
         ).strip()
@@ -220,6 +222,7 @@ def cmd_open(args: argparse.Namespace) -> int:
         print(f"错误: {exc}", file=sys.stderr)
         return 2
 
+    contextual = bool(getattr(args, "with_context", False))
     kind = "code" if args.code else "plan"
     plan_paths = [Path(p if Path(p).is_absolute() else (cwd / p)).resolve() for p in (args.targets or [])]
     if kind == "plan" and not plan_paths:
@@ -247,6 +250,9 @@ def cmd_open(args: argparse.Namespace) -> int:
     exclude_prefixes = _compute_exclude_prefixes(live_top, reviews_base)
 
     explicit_id = bool(args.id and args.id.strip())
+    if contextual and not explicit_id:
+        print("错误: --with-context 需要用 --id 指定独立讨论区别名", file=sys.stderr)
+        return 2
     default_alias_key: str | None = None
     matched_legacy_default = False
     try:
@@ -417,7 +423,7 @@ def cmd_open(args: argparse.Namespace) -> int:
         seat_names, fallback_names, selection_warnings = select_round_seats(
             rev_cfg,
             explicit_seats=preflight_seats,
-            no_fallback=bool(args.no_fallback),
+            no_fallback=contextual or bool(args.no_fallback),
             author_cli=effective_author_cli,
             author_vendor=effective_author_vendor,
         )
@@ -562,7 +568,7 @@ def cmd_open(args: argparse.Namespace) -> int:
                 seat_names, fallback_names, _ = select_round_seats(
                     rev_cfg,
                     explicit_seats=locked_seats_arg,
-                    no_fallback=bool(args.no_fallback),
+                    no_fallback=contextual or bool(args.no_fallback),
                     author_cli=locked_author_cli,
                     author_vendor=locked_author_vendor,
                 )
@@ -571,6 +577,14 @@ def cmd_open(args: argparse.Namespace) -> int:
                 for sname in seat_names:
                     if sname not in (rev_cfg.get("seats") or {}):
                         raise ValueError(f"未在 reviewers 配置中找到席位 `{sname}`")
+                if had_locked_board_json and bool(board_meta.get("with_context")) != contextual:
+                    raise ValueError("同一讨论区不得切换续评模式，请核对 --with-context 或另选 --id")
+                if contextual:
+                    if not (author_session or board_meta.get("author_session")):
+                        print("警告: 无作者会话 ID，续评仅按 CLI 和模型厂商排除自审。", file=sys.stderr)
+                    bind_sessions(state_root, main_root, rev_cfg, seat_names, locked_author_cli,
+                                  locked_author_vendor, author_session or board_meta.get("author_session") or "")
+                    board_meta["with_context"] = True
                 validate_roster_egress_ambiguity(
                     rev_cfg,
                     inherited_public_egress,
@@ -758,6 +772,8 @@ def cmd_open(args: argparse.Namespace) -> int:
                     same_cli=same_cli,
                     extra={"author_vendor": author_vendor, "timeout_sec": seat_timeout(rev_cfg, sname)},
                 )
+                if contextual:
+                    rec["session_fingerprint"] = fingerprint(rev_cfg["review_sessions"][sname])
                 build_launch_spec(rec, scfg)
                 if same_cli:
                     print(f"警告: 席位 `{sname}` 与作者使用同一 CLI ({board_author_cli})，记为 peer，不计入跨厂商独立票。", file=sys.stderr)
@@ -846,6 +862,7 @@ def cmd_open(args: argparse.Namespace) -> int:
                     "hits": hits,
                 },
                 "seats": seats_roster,
+                **({"with_context": True} if contextual else {}),
                 "late_tickets": {},
                 "late_submissions": [],
                 "created_at": utc_now_iso(),
@@ -956,6 +973,7 @@ def cmd_open(args: argparse.Namespace) -> int:
         "request_md": str(request_md_path),
         "snapshot_worktree": snapshot["snapshot_worktree"],
         "seats": [s["seat_id"] + ":" + s["display_name"] for s in seats_roster],
+        **({"with_context": True} if contextual else {}),
         "pinned_seats": list(board_meta.get("pinned_seats") or []),
         "fallback_seats": fallback_names,
         "delivered_default": snapshot["delivered_default"],

@@ -55,6 +55,8 @@ def build_request_markdown(
         f"- 只读源码快照目录: `{wt}`",
         "- **直接输出铁律**：当前请求为一次性快照评审，请直接按下方输出契约输出完整评审结果；**严禁加载 `review-board` 技能，严禁执行 `review-board` 任何子命令（如 `open`/`dispatch`/`join`/`submit`）**。核对源码时请围绕具体章节或变更涉及的文件定向抽样，切勿盲目遍历全仓以免超时。",
     ])
+    if board_meta.get("with_context"):
+        lines.append("- 本轮在原会话中续评。历史只作背景，暂停先前任务，不复述私有对话。仅核对本轮只读快照，按 Markdown 契约直接回复。")
     if kind == "plan":
         lines.append(
             "- **核对铁律（plan 模式）**：方案中凡是对现有代码结构、变量用途、调用链或行为现状的断言，请在上述只读源码快照目录中抽样核对真实源码后再下判断，切勿盲信方案自述。"
@@ -125,7 +127,9 @@ def build_request_markdown(
     lines.extend([
         "",
         "## 输出契约（机器解析，必须严格遵守）",
-        "若当前 CLI 已启用 JSON Schema 结构化输出（如 `codex` / `claude` / `agy`），请忽略下方 Markdown 模板，直接按 JSON Schema 填报：`snapshot` 原样回填本轮 `snapshot_id`，所有评审意见写入 `findings`（无意见填空数组 `[]`），`summary` 填空字符串或简短核对说明（切勿将缺陷或修改要求写入 `summary`）。",
+        *([] if board_meta.get("with_context") else [
+            "若当前 CLI 已启用 JSON Schema 结构化输出（如 `codex` / `claude` / `agy`），请忽略下方 Markdown 模板，直接按 JSON Schema 填报：`snapshot` 原样回填本轮 `snapshot_id`，所有评审意见写入 `findings`（无意见填空数组 `[]`），`summary` 填空字符串或简短核对说明（切勿将缺陷或修改要求写入 `summary`）。",
+        ]),
         "纯文本席位的最终输出必须严格以如下两行开头（快照行必须原样回填本轮 `snapshot_id`），随后列出 `0..8` 条结构化意见（若结论为 `通过` 且无问题，只输出结论和快照两行，省略核对过程）：",
         "",
         "```markdown",
@@ -170,6 +174,7 @@ def render_inbox_markdown(
         f"- board_id: `{board_meta['board_id']}`",
         f"- snapshot_id: `{round_meta['snapshot_id']}`",
         "",
+        *(["原会话续评，独立性仅指跨厂商。", ""] if round_meta.get("with_context") else []),
         "## 席位状态总览",
         "",
         "| 席位 | 显示名 | 模型 | 厂商 | 独立性 | 交付范围 | 解析状态 | 原始结论 |",
@@ -465,6 +470,7 @@ def render_cr_summary_markdown(
     lines.extend([
         f"- reviewed_head_sha: `{reviewed_sha or 'local-worktree-only'}`",
         f"- 当前仓库 HEAD: `{current_head_sha}`",
+        *(["- 评审方式为原会话续评，独立性仅指跨厂商。"] if round_meta.get("with_context") else []),
         f"- 作者模型/厂商: `{board_meta.get('author_model') or 'unknown'}` (`{board_meta.get('author_vendor', 'unknown')}`)",
     ])
 

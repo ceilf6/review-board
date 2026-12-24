@@ -80,6 +80,7 @@ from .scheduling import (
     parse_utc_iso,
     seat_timeout,
 )
+from .session_review import check_frozen_context
 from .snapshots import SnapshotError, canonical_snapshot_worktree, find_repo_roots, state_root_tracked_worktree
 from .staging import complete_pending_cap_archives, load_redaction_manifest_strict
 
@@ -119,6 +120,8 @@ def _load_dispatch_reviewers_config(
 ) -> dict[str, Any]:
     """Explicit `--reviewers-config` > frozen per-round snapshot > path recorded at open (legacy rounds only)."""
     if args.reviewers_config:
+        if round_meta.get("with_context"):
+            raise ValueError("续评只允许使用本轮冻结配置，禁止在派发时覆盖")
         explicit_cfg_path = Path(args.reviewers_config).resolve()
         cfg, inherited_public, explicit_none = load_explicit_override_reviewers_config(
             SKILL_ROOT, explicit_cfg_path
@@ -399,6 +402,8 @@ def _run_dispatch_locked(
             running = spawn_seat(
                 seat_meta=srec,
                 seat_cfg=scfg,
+                review_session=rev_cfg.get("review_sessions", {}).get(skey),
+                review_snapshot=expected_snapshot_id,
                 skill_root=SKILL_ROOT,
                 state_root=state_root,
                 board_id=board_id,
@@ -548,6 +553,7 @@ def _run_dispatch_locked(
                 rev_cfg = rev_cfg_opt if rev_cfg_opt is not None else _load_dispatch_reviewers_config(
                     args, state_root, board_id, round_num, round_meta
                 )
+                check_frozen_context(rev_cfg, current, round_meta)
             except Exception as exc:
                 print(f"错误: 读取 reviewers 配置失败: {exc}", file=sys.stderr)
                 return 2

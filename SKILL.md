@@ -86,6 +86,31 @@ rb() {
 
 `open` 会自动执行隐私扫描并输出 `board_id`、`board_url`、`decision_mode`、`request_md` 与 `snapshot_worktree`（无原生会话的人工轮还会输出 `author_gate_token`）。若首次使用或需核对上下文，可先阅读 `request_md` 确认派发内容。
 
+### 可选的原会话续评
+
+用户要求“用原会话评审”“有上下文评审”时，在每轮 `open` 加 `--with-context`，并给讨论区一个独立的 `--id`。计划与代码评审都支持。默认仍开新会话，同一讨论区不可中途切换。会话绑定只在本机配置，使用 `git` 主工作树的真实绝对路径作键，关联工作树共用。将下例合入 `${REVIEW_BOARD_HOME:-$HOME/.review-board}/contexts.json`（权限 0600），用真实 UUID 替换占位符并核对项目归属。不要把 ID 放进仓库或评审材料。
+
+```json
+{
+  "/absolute/project": {
+    "codex": "<Codex thread UUID>",
+    "agy": "<agy conversation UUID>",
+    "claude": "<Claude session UUID>"
+  }
+}
+```
+
+```bash
+rb open docs/plans/input-validation.md --id validation-context --with-context \
+  --author-cli codex --author-model gpt-6.3-astra --wakeup wait
+rb dispatch validation-context --wakeup wait
+```
+
+- 默认按既有跨厂商规则选席，续评仅限绑定好的原生 `codex`、`agy`、`claude`。可用 `--seats` 指定子集。跨厂商票仍按原规则计算，带有项目历史的评审不能称为冷读。
+- 先让评审会话空闲，在收齐前不要同时从其他终端操作它。原会话将持久保留评审请求和可见回复，外部同步服务也可能收录，注意受众及敏感信息。历史对话不在快照隐私扫描范围内。已开终端未必自动刷新，必要时在原目录重新恢复同一会话。
+- Codex 续评可能将最近的工作目录与沙箱记为只读快照，快照会在 close 后清理。回到项目目录用 `codex resume -C "$PWD" <原会话 UUID>`，继续开发前核对权限，按项目需要选择沙箱。Claude 可在项目目录执行 `claude --resume <原会话 UUID>`，agy 用 `agy --conversation <原会话 UUID>`。若本地同一 ID 有多份日志，先确认归属。不要直接修改 CLI 数据库。
+- 每轮按本机绑定重新选取对应 UUID 并冻结，派发不可覆盖配置。无替补、无自动重试。先核对退出原因和原会话记录，再决定是否 `dispatch --retry-failed`，显式重试可能多写一轮。会话占用、CLI 不支持恢复或回执不匹配时排查原席位，禁止改成新会话代审。正常沿用 collect、裁决、check、close 流程。
+
 ### 2. 选择主动等待或后台唤醒（`dispatch`）
 
 **Codex 默认按主动等待操作。** 只要本回合会等待进程并主动汇总，每次 `open` 和每次 `dispatch` 都显式加 `--wakeup wait`，包括复审、恢复和 `--retry-failed`。即使工具返回后台进程 ID，只要本回合会继续等它，也用 wait。保留作者会话 ID。

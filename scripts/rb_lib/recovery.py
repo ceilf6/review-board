@@ -497,6 +497,12 @@ def recover_running_seat(
             shutil.rmtree(sdir_valid, ignore_errors=True)
         srec["staged_dir"] = None
 
+    if srec.get("session_fingerprint") and not manual_retry:
+        # Even absent receipts cannot prove that a persistent session wasn't written.
+        srec.update(status="failed", parse_state="incomplete", non_retryable=True,
+                    failure_reason="session_delivery_unknown", redaction_verified=True,
+                    finished_at=utc_now_iso())
+        return
     if not launch_allowed:
         srec["status"] = "pending"
         return

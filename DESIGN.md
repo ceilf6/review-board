@@ -234,6 +234,12 @@ review-board open --code --base origin/main --head HEAD --author-cli agy --autho
 | `mcode` | macOS 下经 `/usr/bin/sandbox-exec` 动态生成 Seatbelt 写沙箱（默认拒绝全部文件写入，仅放行每席位独立 `TMPDIR` 与运行态目录，显式封锁快照、讨论区、状态目录与 CLI 安装目录），内层执行 `mcode exec --input - --cwd <snapshot_wt> --model <model> --permission off`，并设置 `GIT_OPTIONAL_LOCKS=0`；默认配置下非 macOS 平台 fail-closed 跳过或拒绝（仅在席位配置显式开启测试开关 `allow_unsandboxed=true` 时允许无 Seatbelt 沙箱直跑，此时无 OS 写隔离保护） |
 | `dsh` | 子进程环境注入 `DSH_PERMISSION_MODE=read-only`（配合 `--profile headless --approval-policy never -` 防止无头交互挂起，并通过临时 `--patch` 固定模型及 `--dump-config` 探针核验生效模型；未显式导出 `DEEPSEEK_API_KEY` 时支持从本机密钥文件注入并纳入严格脱敏清单） |
 
+#### 原会话续评（可选）
+
+每轮显式使用 `open --with-context`，同一讨论区固定模式。仅从状态根的 `contexts.json` 按主工作树绝对路径读取本轮席位 UUID。用户负责确认会话归属。启动前检查本机原生存储中的存在性。会话 ID 只进入本机配置、私有冻结配置、临时脱敏清单及对应 CLI 参数，公开轮次元数据使用摘要核对。沿用选席和出口校验。禁用替补、自动重试及派发时覆盖配置。每个 UUID 的独占锁由监管进程持有，范围限于共用状态根的 review-board 派发，外部终端需用户保持空闲。
+
+沿用 §8.1 的输入与只读限制，模型直接给出 §5 Markdown 正文，保留可见回复。Codex 追加 `resume --json <UUID> -`，核验唯一的 `thread.started.thread_id` 并读取 `-o` 文件。Claude 使用 `--resume <UUID>`，agy 使用 `--conversation <UUID>`。两者均保留 JSON 外层回执，分别校验成功状态和 `session_id`、`conversation_id` 并提取 `result`、`response`。缺失或不一致判失败。校验发生于调用后，不能撤销 CLI 已写入的交互。工具不会复制历史或写会话数据库。
+
 ### 8.2 模型、厂商与出口校验三者解耦
 
 | 维度 | 用途 | 确定方式 |
@@ -327,7 +333,7 @@ CLI 名称仅作为同通道互斥依据（与作者相同 CLI 一律降级为 `
 
 ## 13. 明确不做的事项
 
-- **不做评审席位间多轮自由互辩**：每轮均为针对同一不可变快照的独立并行冷读评审，由作者集中核实裁决。
+- **不做评审席位间多轮自由互辩**：每轮均针对同一不可变快照并行评审，默认冷读，显式续评可参考原会话背景，由作者集中核实裁决。
 - **不做跨机器分布式调度或常驻守护进程**：本地回环看板服务仅随讨论区按需拉起，全部活跃轮次结算空闲后自动退出。
 - **不自动合并 PR / MR，也不自动修改业务仓库 `.gitignore`、全局 CLI 二进制或宿主配置文件**。
 

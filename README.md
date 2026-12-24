@@ -69,6 +69,10 @@ review-board open --code --id pr-42 --author-cli agy --author-model gemini-4-car
 
 - **跨轮全量 diff 锁定与点名席位防踢出**：`code` 模式跨轮复审默认锁定首轮有效基准提交（防止 `--base` 误漂移为上一轮 `HEAD` 退化为局部增量评审；`git rebase` 换基后须显式传 `--base <新基准> --allow-base-change` 并重算连续干净轮）。显式 `--seats` 指定的评审席位会跨轮持久化锁定（`pinned_seats`），严禁因单轮配额受限在后续轮次踢出（仅支持保留原席位追加或用户更换阵容时显式传 `--allow-seat-drop`）。`--max-inline-bytes` 默认 `400000` 字节，`code` 模式超出上限默认报错阻断（可按提示调大 `--max-inline-bytes` 或显式传 `--allow-truncated`）。
 
+## 让评审保留项目上下文
+
+`open --with-context` 可让 Codex、Claude Code、agy 续写各自的指定会话。默认仍启动新会话。详见 [原会话续评配置与操作](SKILL.md#可选的原会话续评)。使用前请让目标会话空闲，确认评审内容可以写入该会话和已绑定的同步服务。
+
 ## 本地评审看板与人工把关模式（`--attended`）
 
 默认无人值守（`auto`）与人工把关（`--attended`）共用同一个 `127.0.0.1` 本地回环评审看板（默认首选端口 `18420`，支持 `REVIEW_BOARD_WEB_PORT` 覆盖；根页面 `http://127.0.0.1:18420/board` 按主仓库聚合本机全部讨论区进度，单讨论区页 `/board/<id>` 内嵌返回总览链接与同仓方案/代码讨论区横向切换条；所有轮次结算空闲后自动退出，可通过 `review-board serve` 或 `review-board serve --board <id>` 按需恢复）：

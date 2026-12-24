@@ -38,6 +38,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_open.add_argument("--id", help="显式指定人类可读讨论区别名")
     p_open.add_argument("--out-of-scope", action="append", help="事前声明越界范围（分号分隔或多次传入）")
     p_open.add_argument("--seats", help="逗号分隔的自动派发席位（默认从 candidate_seats 自动选出与作者异构的席位）")
+    p_open.add_argument("--with-context", action="store_true", help="按本机 contexts.json 续写指定原会话（每轮显式开启，不替补、不自动重试）")
     p_open.add_argument("--no-fallback", action="store_true", help="禁用限流/失败时的自动替补席位")
     p_open.add_argument("--reviewers-config", help="自定义 reviewers.json 配置文件路径")
     p_open.add_argument("--expect", type=int, default=0, help="预留外部交互式 join 席位数量")
