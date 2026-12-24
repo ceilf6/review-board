@@ -54,6 +54,7 @@ def run_board(
         not in (
             "ANTIGRAVITY_CONVERSATION_ID",
             "CODEX_THREAD_ID",
+            "CLAUDE_CODE_SESSION_ID",
             "CLAUDE_SESSION_ID",
             "CLAUDECODE",
             "REVIEW_BOARD_RWP_SCRIPT",

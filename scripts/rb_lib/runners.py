@@ -40,6 +40,7 @@ from .egress_config import (
     write_dispatch_config_snapshot,
 )
 from .entrypoint import format_self_board_command
+from .session_review import fingerprint, session_error, session_markdown
 from .locks import atomic_write_json, atomic_write_text, utc_now_iso
 from .retry import is_model_unsupported_failure, is_transient_egress_failure
 from .parser import (
@@ -332,6 +333,8 @@ def spawn_seat(
     attempt_mono: float | None = None,
     seat_deadline_mono: float | None = None,
     protected_roots: tuple[Path, ...] = (),
+    review_session: str | None = None,
+    review_snapshot: str = "",
 ) -> RunningSeat:
     """Spawn a seat in a disk-persisted staging directory outside <board> until seal.
 
@@ -345,11 +348,12 @@ def spawn_seat(
     seat_meta["staged_dir"] = str(stage_dir)
 
     child_env = build_sanitized_seat_env(seat_cfg)
+    session_literals = [review_session] if review_session else []
     write_redaction_literals(
         stage_dir,
         seat_id,
-        collect_redaction_literals(seat_cfg, child_env),
-        collect_secret_literals(child_env),
+        collect_redaction_literals(seat_cfg, child_env) + session_literals,
+        collect_secret_literals(child_env) + session_literals,
     )
 
     if "egress" in seat_cfg:
@@ -409,26 +413,13 @@ def spawn_seat(
         mcode_tmp_dir=mcode_tmp_dir,
         protected_roots=(state_root, round_dir.parent, *protected_roots),
         search_path=child_env.get("PATH"),
+        review_session=review_session,
+        review_snapshot=review_snapshot,
     )
 
     dsh_dump_file = stage_dir / f"{seat_id}.dsh-dump.yml"
     dsh_probe_rc_file = stage_dir / f"{seat_id}.dsh-probe.rc"
     rwp_script = resolve_rwp_script(seat_cfg, global_rwp_script) if egress_policy == "run_with_proxy" else None
-    launch_argv = build_seat_wrapper_argv(
-        egress_policy=egress_policy,
-        rwp_script=rwp_script,
-        pgid_file=handle.pgid_file,
-        fd3_part=handle.fd3_part,
-        staged_stderr=handle.staged_stderr,
-        exit_rc_file=handle.exit_rc_file,
-        egress_log=handle.egress_log,
-        dsh_exe=dsh_exe if (kind == "dsh" and dsh_patch_file is not None) else None,
-        dsh_patch_file=dsh_patch_file if kind == "dsh" else None,
-        dsh_dump_file=dsh_dump_file,
-        dsh_probe_rc_file=dsh_probe_rc_file,
-        true_argv=true_argv,
-    )
-
     egress_fd_raw = os.open(str(handle.egress_log), os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_APPEND, 0o600)
     latest_egress_link = handle.egress_log.parent / f"{seat_id}.log"
     if latest_egress_link != handle.egress_log:
@@ -447,9 +438,33 @@ def spawn_seat(
     f_egress = os.fdopen(egress_fd_raw, "wb")
     open_handles: list[Any] = [f_egress]
     alive_lock_fd: int | None = None
+    session_lock_fd: int | None = None
 
     try:
         alive_lock_fd = open_high_alive_lock_fd(handle.alive_lock_file)
+        if review_session:
+            lock_dir = state_root / "session-locks"
+            lock_dir.mkdir(mode=0o700, exist_ok=True)
+            try:
+                session_lock_fd = open_high_alive_lock_fd(lock_dir / (fingerprint(review_session) + ".lock"))
+            except BlockingIOError as exc:
+                raise ValueError("原会话已有正在运行的评审") from exc
+        launch_argv = build_seat_wrapper_argv(
+            egress_policy=egress_policy,
+            rwp_script=rwp_script,
+            pgid_file=handle.pgid_file,
+            fd3_part=handle.fd3_part,
+            staged_stderr=handle.staged_stderr,
+            exit_rc_file=handle.exit_rc_file,
+            egress_log=handle.egress_log,
+            dsh_exe=dsh_exe if (kind == "dsh" and dsh_patch_file is not None) else None,
+            dsh_patch_file=dsh_patch_file if kind == "dsh" else None,
+            dsh_dump_file=dsh_dump_file,
+            dsh_probe_rc_file=dsh_probe_rc_file,
+            true_argv=true_argv,
+            session_lock_fd=session_lock_fd,
+        )
+
         if uses_stdin:
             f_stdin = open(round_dir / "input/request.md", "rb")
             open_handles.append(f_stdin)
@@ -464,10 +479,12 @@ def spawn_seat(
             stderr=subprocess.STDOUT,
             cwd=str(snapshot_wt),
             env=child_env,
-            pass_fds=(alive_lock_fd,),
+            pass_fds=tuple(fd for fd in (alive_lock_fd, session_lock_fd) if fd is not None),
             start_new_session=True,
         )
     finally:
+        if session_lock_fd is not None:
+            os.close(session_lock_fd)
         if alive_lock_fd is not None:
             try:
                 os.close(alive_lock_fd)
@@ -643,7 +660,10 @@ def _finalize_finished_seat_with_literals(
     seat["finished_at"] = utc_now_iso()
     fmt = seat_output_format(running.seat_cfg)
     seat["stderr_tail"] = _tail_text(running.staged_stderr, literals=literals)
-    if rc != 0 and not seat["stderr_tail"]:
+    if rc != 0 and seat.get("session_fingerprint"):
+        error = session_error(running.seat_cfg.get("kind", ""), running.fd3_part)
+        seat["stderr_tail"] = (seat["stderr_tail"] + "\n" + redact_text(error, literals)).strip()[-1200:]
+    elif rc != 0 and not seat["stderr_tail"]:
         if fmt == "claude-json":
             seat["stderr_tail"] = _claude_json_error_tail(running.fd3_part, literals=literals)
         else:
@@ -718,6 +738,11 @@ def _finalize_finished_seat_with_literals(
             _cleanup_parts(running)
         elif invalid_md_path.is_file() and invalid_md_path.stat().st_size > 0 and not running.fd3_part.is_file() and not running.codex_out_part.is_file():
             os.replace(invalid_md_path, running.staged_review)
+            _cleanup_parts(running)
+        elif seat.get("session_fingerprint"):
+            md_text = session_markdown(running.seat_cfg["kind"], seat["session_fingerprint"],
+                                       running.fd3_part, running.codex_out_part)
+            atomic_write_text(running.staged_review, md_text, mode=0o600)
             _cleanup_parts(running)
         elif fmt == "codex-json":
             source_part = (

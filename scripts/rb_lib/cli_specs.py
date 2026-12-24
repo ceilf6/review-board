@@ -26,6 +26,7 @@ STRIPPED_SEAT_ENV_KEYS = frozenset({
     "CLAUDECODE",
     "CODEX_THREAD_ID",
     "CLAUDE_SESSION_ID",
+    "CLAUDE_CODE_SESSION_ID",
     "ANTIGRAVITY_CONVERSATION_ID",
     "REVIEW_BOARD_AUTHOR_SESSION",
 })
@@ -251,6 +252,8 @@ def build_true_cli_command(
     mcode_tmp_dir: Path | None = None,
     protected_roots: tuple[Path, ...] = (),
     search_path: str | None = None,
+    review_session: str | None = None,
+    review_snapshot: str = "",
 ) -> tuple[list[str], bool]:
     kind = seat_cfg.get("kind", "command")
     model = str(seat_cfg.get("model") or "").strip()
@@ -275,7 +278,10 @@ def build_true_cli_command(
         ]
         if seat_cfg.get("format") == "codex-json":
             argv.extend(["--output-schema", str(skill_root / "assets/agy-review.schema.json")])
-        argv.extend(["-o", str(codex_out_part), "-"])
+        argv.extend(["-o", str(codex_out_part)])
+        if review_session:
+            argv.extend(["resume", "--json", review_session])
+        argv.append("-")
         return argv, True
 
     if kind == "agy":
@@ -313,6 +319,11 @@ def build_true_cli_command(
             f"请读取 {resolved_req_md} 中的完整评审请求与快照，在只读源码快照 {resolved_wt} 中最多定向抽样不超过 10 个最关键源码文件（切勿逐个遍历全仓文件以免超时），核对关键断言后立即收敛；"
             f"【权限红线】无头模式仅授权访问 {resolved_wt} 与 {resolved_inp} 两个目录，严禁对任何其他路径（包括原仓库主工作区路径）调用 read_file/list_dir/find_by_name/grep_search，否则会话会被立即强制中止，所有源码一律在 {resolved_wt}/<相对路径> 下读取；"
             "不要创建任何 artifact 或计划文档，不要加载 review-board 技能或执行任何命令，"
+        )
+        if review_session:
+            short_prompt = f"本轮原会话续评 {review_snapshot}，历史仅作背景。" + short_prompt
+        short_prompt += (
+            "仅按请求中的 Markdown 契约输出评审正文。" if review_session else
             "直接严格按 JSON Schema 输出评审结果（snapshot 字段必须原样回填请求中的 snapshot_id；"
             "若 verdict 为 '通过' 且无发现，findings 置为空数组，summary 置空字符串或简短核对说明）。"
         )
@@ -326,8 +337,7 @@ def build_true_cli_command(
             "plan",
             "--output-format",
             "json",
-            "--json-schema",
-            str(schema_path),
+            *(["--conversation", review_session] if review_session else ["--json-schema", str(schema_path)]),
             "--add-dir",
             resolved_inp,
             "--add-dir",
@@ -417,7 +427,9 @@ def build_true_cli_command(
             "--add-dir",
             str(snapshot_wt),
         ])
-        if seat_cfg.get("format") == "claude-json":
+        if review_session:
+            argv.extend(["--output-format", "json", "--resume", review_session])
+        elif seat_cfg.get("format") == "claude-json":
             schema = (skill_root / "assets/agy-review.schema.json").read_text(encoding="utf-8")
             argv.extend([
                 "--output-format", "json", "--json-schema", schema,
@@ -513,16 +525,21 @@ def build_seat_wrapper_argv(
     dsh_dump_file: Path,
     dsh_probe_rc_file: Path,
     true_argv: list[str],
+    session_lock_fd: int | None = None,
 ) -> list[str]:
     """Build the single unified bash supervisor argv supporting optional `run_with_proxy` and `dsh` config probe."""
     mode = "rwp" if egress_policy == "run_with_proxy" else "direct"
     has_probe = "1" if (dsh_exe is not None and dsh_patch_file is not None) else "0"
+    script = UNIFIED_OUTER_SCRIPT
+    if session_lock_fd is not None:
+        # Keep this lock in the waiting supervisor, never the CLI or its descendants.
+        script = script.replace('run_step "$@" ||', f'(exec {int(session_lock_fd)}>&- && run_step "$@") ||')
     return [
         "/bin/bash",
         "--noprofile",
         "--norc",
         "-c",
-        UNIFIED_OUTER_SCRIPT,
+        script,
         "_",
         mode,
         str(pgid_file),

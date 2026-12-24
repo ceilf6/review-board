@@ -52,7 +52,7 @@ rb() {
   - **无人值守（`--decision-mode auto`，默认）**：作者收齐意见后自行核实、裁决、修改、验证并推进复审；仅在 `cli_upgrade_hints` 非空或真实产品取舍标记 `升级站主` 时停下请用户介入。
   - **人工把关（`--attended` 或 `--decision-mode attended`）**：**仅在用户明确要求亲自介入、把关或确认每轮意见时启用**。每轮只要存在任何意见或需判断项（包括仅 1 条 `minor`/`nit` 或超额项），作者核实并预填建议后必须结束当前对话回合，等待用户在原会话明确确认后再放行推进。
   - **本地回环看板（`board_url`）**：两种模式均在 `open` 时自动启动或复用 `127.0.0.1` 本地看板服务（本机默认状态目录 `~/.review-board` 首选端口 `18420`，支持 `REVIEW_BOARD_WEB_PORT` 覆盖，冲突时回退空闲端口）并在 JSON 中返回 `board_url`（服务不可用时自动降级，不影响 CLI 推进）。访问根地址 `http://127.0.0.1:18420/board`（或 `/`）可按主仓库查看全机所有讨论区的三档运行态与同会话串联；具体讨论区 `/board/<board_id>` 内嵌返回总览链接与同仓讨论区横向切换条。`auto` 模式仅返回只读链接、不弹浏览器且无需作者额外写分析；`attended` 模式自动在系统浏览器打开对应页面（加 `--no-browser` 可抑制弹窗）。若服务空闲退出后需手动恢复或查询链接，执行 `rb serve`（返回 `/board` 总览链接）或 `rb serve --board <board>`（停止服务执行 `rb serve --stop`）。
-  - **无原生会话宿主标识（`author_gate_token`）**：当宿主环境不存在原生会话变量（如无 `CODEX_THREAD_ID` / `CLAUDE_SESSION_ID` / `ANTIGRAVITY_CONVERSATION_ID`）且进入 `attended` 模式时，`open`（或 `mode --attended`）会在 JSON 中返回 `author_gate_token`。作者须在同一讨论区的 `analyze`、`draft`、`release`、`mode` 及跨轮 `open` 命令原样带回 `--gate-token "<author_gate_token>"` 防止串轮；该标识仅供作者 CLI 自持核验，**切勿要求用户保管或输入**。
+  - **无原生会话宿主标识（`author_gate_token`）**：当宿主环境不存在原生会话变量（如无 `CODEX_THREAD_ID` / `CLAUDE_CODE_SESSION_ID` / `CLAUDE_SESSION_ID` / `ANTIGRAVITY_CONVERSATION_ID`）且进入 `attended` 模式时，`open`（或 `mode --attended`）会在 JSON 中返回 `author_gate_token`。作者须在同一讨论区的 `analyze`、`draft`、`release`、`mode` 及跨轮 `open` 命令原样带回 `--gate-token "<author_gate_token>"` 防止串轮；该标识仅供作者 CLI 自持核验，**切勿要求用户保管或输入**。
 
 - **评审方案文档（`plan` 模式）**：
   ```bash
@@ -85,6 +85,31 @@ rb() {
   - **内联体积上限与 `code` 截断护栏（默认 `400000` 字节）**：`--max-inline-bytes` 默认 `400000`（约 400KB，兼顾 `128k` 替补与 `200k~1M` 主力模型上下文）。由于 `code` 模式下收到截断补丁（`truncated:<N>`）的席位不计入跨厂商独立法定票，当全量 diff 超出上限时 `open --code` 默认在落盘前**直接报错阻断**并给出推荐的 `--max-inline-bytes <N>` 参数；仅在超大重构确需截断内联（由评审席位自行去只读 `snapshot_worktree` 与 `input/target.diff` 查阅完整补丁）时才显式传 `--allow-truncated`（或调大 `--max-inline-bytes`）。
 
 `open` 会自动执行隐私扫描并输出 `board_id`、`board_url`、`decision_mode`、`request_md` 与 `snapshot_worktree`（无原生会话的人工轮还会输出 `author_gate_token`）。若首次使用或需核对上下文，可先阅读 `request_md` 确认派发内容。
+
+### 可选的原会话续评
+
+用户要求“用原会话评审”“有上下文评审”时，在每轮 `open` 加 `--with-context`，并给讨论区一个独立的 `--id`。计划与代码评审都支持。默认仍开新会话，同一讨论区不可中途切换。会话绑定只在本机配置，使用 `git` 主工作树的真实绝对路径作键，关联工作树共用。将下例合入 `${REVIEW_BOARD_HOME:-$HOME/.review-board}/contexts.json`（权限 0600），用真实 UUID 替换占位符并核对项目归属。不要把 ID 放进仓库或评审材料。
+
+```json
+{
+  "/absolute/project": {
+    "codex": "<Codex thread UUID>",
+    "agy": "<agy conversation UUID>",
+    "claude": "<Claude session UUID>"
+  }
+}
+```
+
+```bash
+rb open docs/plans/input-validation.md --id validation-context --with-context \
+  --author-cli codex --author-model gpt-6.3-astra --wakeup wait
+rb dispatch validation-context --wakeup wait
+```
+
+- 默认按既有跨厂商规则选席，续评仅限绑定好的原生 `codex`、`agy`、`claude`。可用 `--seats` 指定子集。跨厂商票仍按原规则计算，带有项目历史的评审不能称为冷读。
+- 先让评审会话空闲，在收齐前不要同时从其他终端操作它。原会话将持久保留评审请求和可见回复，外部同步服务也可能收录，注意受众及敏感信息。历史对话不在快照隐私扫描范围内。已开终端未必自动刷新，必要时在原目录重新恢复同一会话。
+- Codex 续评可能将最近的工作目录与沙箱记为只读快照，快照会在 close 后清理。回到项目目录用 `codex resume -C "$PWD" <原会话 UUID>`，继续开发前核对权限，按项目需要选择沙箱。Claude 可在项目目录执行 `claude --resume <原会话 UUID>`，agy 用 `agy --conversation <原会话 UUID>`。若本地同一 ID 有多份日志，先确认归属。不要直接修改 CLI 数据库。
+- 每轮按本机绑定重新选取对应 UUID 并冻结，派发不可覆盖配置。无替补、无自动重试。先核对退出原因和原会话记录，再决定是否 `dispatch --retry-failed`，显式重试可能多写一轮。会话占用、CLI 不支持恢复或回执不匹配时排查原席位，禁止改成新会话代审。正常沿用 collect、裁决、check、close 流程。
 
 ### 2. 选择主动等待或后台唤醒（`dispatch`）
 
@@ -119,7 +144,7 @@ rb dispatch "$board" --wakeup wait
 **主动等待**时，确认已封轮后执行 `rb collect "$board" --round "$n"`。未封轮用 `rb status "$board"`。更换会话后优先恢复原会话。只需手工查看时可在无会话终端执行下列命令，不冒用作者身份、不登记消费回执。已关闭轮次只读历史文件。
 
 ```bash
-env -u REVIEW_BOARD_AUTHOR_SESSION -u CODEX_THREAD_ID -u CLAUDE_SESSION_ID -u ANTIGRAVITY_CONVERSATION_ID review-board collect "$board" --round "$n"
+env -u REVIEW_BOARD_AUTHOR_SESSION -u CODEX_THREAD_ID -u CLAUDE_CODE_SESSION_ID -u CLAUDE_SESSION_ID -u ANTIGRAVITY_CONVERSATION_ID review-board collect "$board" --round "$n"
 ```
 
 `collect` 输出包含 `decision_mode`、`awaiting_release`、`blocking_count`、`non_blocking_count`、`overflow_count`、`inbox_md` 与 `verdict_md`。阅读 `inbox.md`（按 `blocker > major > minor > nit` 排序截断，附稳定编号如 `r01-seat01-R1` 及疑似重复提示）后按模式分流：
